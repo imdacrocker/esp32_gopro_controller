@@ -201,6 +201,20 @@ static void handle_link_up(uint32_t ip)
     /* 3. Seed the recording-status cache from a state probe. */
     refresh_status();
 
+    /* DEBUG: dump the full Get Camera State JSON once at link-up. */
+    {
+        char *state = malloc(STATE_BUF_BYTES);
+        if (state) {
+            opengopro_http_query_state(path, sizeof(path));
+            int sc = http_get(ip, path, state, STATE_BUF_BYTES);
+            ESP_LOGI(TAG, "GET %s -> %d", path, sc);
+            if (sc == 200) {
+                ESP_LOGI(TAG, "camera state JSON:\n%s", state);
+            }
+            free(state);
+        }
+    }
+
     /* 4. Mark the slot ready so cam_core dispatches recording intent + the CAN
      *    status frame reports IDLE/RECORDING.  Safe here — we are NOT inside a
      *    vtable callback. */

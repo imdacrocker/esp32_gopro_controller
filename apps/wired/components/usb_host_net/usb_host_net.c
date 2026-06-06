@@ -12,6 +12,10 @@
 #include "esp_event.h"
 #include "lwip/ip4_addr.h"
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
 #include "usbh_core.h"
 
 #include "usb_host_net.h"
@@ -23,9 +27,29 @@ static const char *TAG = "usb_host_net";
  * our assigned address by replacing the last octet (docs/wired-variant-followup.md). */
 #define GOPRO_LAST_OCTET 51
 
+/* CherryUSB bus id for our single host controller (matches usbh_initialize). */
+#define USB_BUSID 0
+
+/* ---- Recovery watchdog tunables -----------------------------------------
+ * After a *brief* host absence (OTA flash + reboot) the GoPro's internal hub
+ * re-enumerates but its RNDIS network function never re-presents, so we get a
+ * hub with no camera behind it and the link never comes up.  The camera only
+ * clears that stale gadget state on a real VBUS drop (or a multi-minute idle).
+ *
+ * The watchdog detects "no camera link within a timeout" and cycles the whole
+ * CherryUSB stack: usbh_deinitialize() drops the ESP32 root-port VBUS (via
+ * dwc2_drivebus(bus,0)) and frees the ISR/PHY, and usbh_initialize() re-powers
+ * and re-enumerates from scratch — reproducing the "VBUS drop" cure
+ * automatically.  See memory project_wired_vbus_control. */
+#define WATCHDOG_BASE_MS     8000   /* good-case link-up is ~5.5 s; add margin */
+#define WATCHDOG_MAX_MS      32000  /* backoff cap between cycle attempts */
+#define WATCHDOG_STACK       3072
+#define WATCHDOG_PRIO        4
+
 static usb_host_net_link_cb_t s_on_link;
 static volatile uint32_t      s_camera_ip;   /* network byte order; 0 when down */
 static volatile bool          s_up;
+static SemaphoreHandle_t      s_linkup_sem;   /* given by on_got_ip on link up */
 
 /* ---- Diagnostics --------------------------------------------------------- */
 
@@ -120,8 +144,64 @@ static void on_got_ip(void *arg, esp_event_base_t base, int32_t event_id, void *
 
     s_camera_ip = gopro_be;
     s_up        = true;
+    if (s_linkup_sem) {
+        xSemaphoreGive(s_linkup_sem);   /* wake the recovery watchdog */
+    }
     if (s_on_link) {
         s_on_link(true, gopro_be);
+    }
+}
+
+/* ---- Recovery watchdog --------------------------------------------------- */
+
+/*
+ * Tear down and re-bring-up the CherryUSB host stack.  usbh_deinitialize()
+ * stops the hub thread, releases all ports and calls usb_hc_deinit(), which
+ * drops the ESP32 root-port VBUS (dwc2_drivebus(bus,0)) and frees the dwc2 ISR
+ * + USB PHY; usbh_initialize() re-powers VBUS and re-enumerates.
+ *
+ * HARDWARE NOTE (see memory project_wired_vbus_control): this only resets the
+ * camera when the ESP32 actually supplies its VBUS.  On the bench the camera is
+ * fed by an external powered hub, so this software cycle cannot drop camera
+ * power and may not recover it.  The final battery-less design must give the
+ * ESP32 a way to hard-kill GoPro VBUS (GPIO load switch) under INDEPENDENT
+ * control logic — deliberately NOT wired into this watchdog.
+ */
+static void usb_stack_cycle(void)
+{
+    ESP_LOGW(TAG, "no camera link — cycling USB host stack (drops root VBUS)");
+    usbh_deinitialize(USB_BUSID);
+    usbh_initialize(USB_BUSID, ESP_USBH_BASE, on_usb_event);
+}
+
+static void recovery_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        /* Phase 1: wait for a camera link, cycling the stack on each timeout
+         * with exponential backoff.  The first wait gives CherryUSB time to
+         * auto-enumerate a normal (re)connect before we force a cycle. */
+        uint32_t wait_ms = WATCHDOG_BASE_MS;
+        while (!s_up) {
+            if (xSemaphoreTake(s_linkup_sem, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+                break;   /* link came up */
+            }
+            if (s_up) break;   /* raced with on_got_ip */
+            usb_stack_cycle();
+            wait_ms = (wait_ms >= WATCHDOG_MAX_MS / 2) ? WATCHDOG_MAX_MS
+                                                       : wait_ms * 2;
+        }
+
+        ESP_LOGI(TAG, "camera link established — watchdog idle");
+
+        /* Phase 2: link is up; idle until it drops, then resume Phase 1 (with a
+         * fresh base timeout so a clean replug recovers without a forced cycle). */
+        while (s_up) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        /* Drain any stale give left over from the link we just lost. */
+        xSemaphoreTake(s_linkup_sem, 0);
+        ESP_LOGW(TAG, "camera link lost — watchdog re-armed");
     }
 }
 
@@ -138,8 +218,17 @@ void usb_host_net_init(usb_host_net_link_cb_t on_link)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,
                                                on_got_ip, NULL));
 
-    usbh_initialize(0, ESP_USBH_BASE, on_usb_event);
+    usbh_initialize(USB_BUSID, ESP_USBH_BASE, on_usb_event);
     ESP_LOGI(TAG, "USB host initialized — waiting for camera");
+
+    /* Recovery watchdog: forces a stack cycle if the camera never enumerates a
+     * usable link (the brief-host-bounce stale-gadget case).  Created last so
+     * the host stack and IP handler are already live. */
+    s_linkup_sem = xSemaphoreCreateBinary();
+    configASSERT(s_linkup_sem);
+    BaseType_t ok = xTaskCreate(recovery_task, "usbnet_wd", WATCHDOG_STACK,
+                                NULL, WATCHDOG_PRIO, NULL);
+    configASSERT(ok == pdPASS);
 }
 
 bool usb_host_net_is_up(void)
