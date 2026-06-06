@@ -25,6 +25,7 @@
 #include "camera_types.h"
 #include "gopro_model.h"
 #include "can_manager.h"
+#include "opengopro_http_api.h"
 #include "gopro_usb.h"
 
 static const char *TAG = "gopro_usb";
@@ -32,7 +33,6 @@ static const char *TAG = "gopro_usb";
 /* ---- Tunables ------------------------------------------------------------ */
 
 #define GOPRO_USB_SLOT            0
-#define GOPRO_HTTP_PORT           8080
 #define HTTP_TIMEOUT_MS           5000
 #define STATUS_POLL_INTERVAL_MS   3000   /* also serves as the keep-alive tick */
 #define STATE_BUF_BYTES           12288  /* full Open GoPro state JSON is several KB */
@@ -42,8 +42,8 @@ static const char *TAG = "gopro_usb";
 #define WORKER_CORE               0
 #define QUEUE_DEPTH               8
 
-/* Open GoPro status field IDs (camera state JSON "status" object). */
-#define GP_STATUS_ENCODING        "10"   /* 1 while recording */
+/* Path buffer for the Open GoPro HTTP builders (longest path is set_date_time). */
+#define PATH_BUF_BYTES            96
 
 /* ---- Command queue ------------------------------------------------------- */
 
@@ -84,7 +84,7 @@ static int http_get(uint32_t ip_be, const char *path, char *resp, size_t resp_sz
     const uint8_t *o = (const uint8_t *)&ip_be;
     char url[192];
     snprintf(url, sizeof(url), "http://%u.%u.%u.%u:%d%s",
-             o[0], o[1], o[2], o[3], GOPRO_HTTP_PORT, path);
+             o[0], o[1], o[2], o[3], OPENGOPRO_HTTP_PORT, path);
 
     esp_http_client_config_t cfg = {
         .url        = url,
@@ -132,7 +132,7 @@ static camera_recording_status_t parse_recording(const char *json)
     if (!root) return out;
     cJSON *st = cJSON_GetObjectItemCaseSensitive(root, "status");
     if (cJSON_IsObject(st)) {
-        cJSON *enc = cJSON_GetObjectItemCaseSensitive(st, GP_STATUS_ENCODING);
+        cJSON *enc = cJSON_GetObjectItemCaseSensitive(st, OPENGOPRO_STATUS_ENCODING);
         if (cJSON_IsNumber(enc)) {
             out = enc->valueint ? CAMERA_RECORDING_ACTIVE : CAMERA_RECORDING_IDLE;
         }
@@ -148,7 +148,9 @@ static void refresh_status(void)
     if (!s_ctx.camera_ip) return;
     char *buf = malloc(STATE_BUF_BYTES);
     if (!buf) return;
-    int status = http_get(s_ctx.camera_ip, "/gopro/camera/state", buf, STATE_BUF_BYTES);
+    char path[PATH_BUF_BYTES];
+    opengopro_http_query_state(path, sizeof(path));
+    int status = http_get(s_ctx.camera_ip, path, buf, STATE_BUF_BYTES);
     if (status == 200) {
         camera_recording_status_t rs = parse_recording(buf);
         if (rs != CAMERA_RECORDING_UNKNOWN) {
@@ -163,14 +165,18 @@ static void handle_link_up(uint32_t ip)
     s_ctx.camera_ip = ip;
     s_ctx.cached    = CAMERA_RECORDING_UNKNOWN;
 
+    char path[PATH_BUF_BYTES];
+
     /* 1. Take control of the camera over the wired link. */
-    int rc = http_get(ip, "/gopro/camera/control/wired_usb?p=1", NULL, 0);
+    opengopro_http_control_wired_usb(path, sizeof(path), true);
+    int rc = http_get(ip, path, NULL, 0);
     ESP_LOGI(TAG, "enable wired control -> %d", rc);
 
     /* 2. Identify the model (best-effort) and warn if it's not USB-capable. */
     char *info = malloc(INFO_BUF_BYTES);
     if (info) {
-        if (http_get(ip, "/gopro/camera/info", info, INFO_BUF_BYTES) == 200) {
+        opengopro_http_query_info(path, sizeof(path));
+        if (http_get(ip, path, info, INFO_BUF_BYTES) == 200) {
             cJSON *root = cJSON_Parse(info);
             cJSON *infoo = root ? cJSON_GetObjectItemCaseSensitive(root, "info") : NULL;
             cJSON *mn = infoo ? cJSON_GetObjectItemCaseSensitive(infoo, "model_number") : NULL;
@@ -215,8 +221,8 @@ static void handle_link_down(void)
 static void handle_shutter(bool start)
 {
     if (!s_ctx.camera_ip) return;
-    const char *path = start ? "/gopro/camera/shutter/start"
-                             : "/gopro/camera/shutter/stop";
+    char path[PATH_BUF_BYTES];
+    opengopro_http_control_shutter(path, sizeof(path), start);
     int rc = http_get(s_ctx.camera_ip, path, NULL, 0);
     ESP_LOGI(TAG, "shutter %s -> %d", start ? "start" : "stop", rc);
     /* Confirm/correct the optimistic cache the vtable set. */
@@ -238,11 +244,8 @@ static void handle_sync_time(void)
     struct tm tmv;
     gmtime_r(&local, &tmv);
 
-    char path[128];
-    snprintf(path, sizeof(path),
-             "/gopro/camera/set_date_time?date=%04d_%02d_%02d&time=%02d_%02d_%02d",
-             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    char path[PATH_BUF_BYTES];
+    opengopro_http_settings_date_time(path, sizeof(path), &tmv);
     int rc = http_get(s_ctx.camera_ip, path, NULL, 0);
     ESP_LOGI(TAG, "set_date_time -> %d", rc);
 }
@@ -261,7 +264,9 @@ static void worker_task(void *arg)
         case CMD_SYNC_TIME:   handle_sync_time();      break;
         case CMD_STATUS_POLL:
             if (s_ctx.camera_ip) {
-                http_get(s_ctx.camera_ip, "/gopro/camera/keep_alive", NULL, 0);
+                char path[PATH_BUF_BYTES];
+                opengopro_http_control_keep_alive(path, sizeof(path));
+                http_get(s_ctx.camera_ip, path, NULL, 0);
                 refresh_status();
             }
             break;
