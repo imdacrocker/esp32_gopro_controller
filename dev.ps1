@@ -49,6 +49,25 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Make builds work from any fresh shell. Each PowerShell invocation starts
+# clean (no persisted env), so idf.py is usually not on PATH. If it's missing,
+# source the IDF export script ourselves instead of failing. Override the IDF
+# location with $env:IDF_EXPORT_PS1 if it ever moves off C:\esp\v6.0.1.
+function Ensure-IdfEnv {
+    if (Get-Command idf.py -ErrorAction SilentlyContinue) { return }
+    $export = if ($env:IDF_EXPORT_PS1) { $env:IDF_EXPORT_PS1 } `
+              else { "C:\esp\v6.0.1\esp-idf\export.ps1" }
+    if (-not (Test-Path $export)) {
+        throw "idf.py not on PATH and IDF export script not found at $export. " +
+              "Set `$env:IDF_EXPORT_PS1 to your esp-idf\export.ps1, or source it manually."
+    }
+    Write-Host "Sourcing IDF environment: $export"
+    & $export | Out-Null
+    if (-not (Get-Command idf.py -ErrorAction SilentlyContinue)) {
+        throw "Sourced $export but idf.py still not on PATH."
+    }
+}
+
 # Per-variant default OTA/web-UI target. Both variants currently expose the
 # web UI on the shared SoftAP at 10.71.79.1; the table is the single place to
 # change if a variant ever serves it elsewhere. An explicit -ip always wins.
@@ -134,6 +153,7 @@ function Stamp-ProductVariant {
 }
 
 function Build {
+    Ensure-IdfEnv
     Stamp-ProductVariant
     # Force __DATE__/__TIME__ in esp_app_desc to refresh every build.
     # ESP-IDF v6.0.1's esp_app_format/CMakeLists.txt has no force-rebuild
@@ -145,7 +165,7 @@ function Build {
     if (Test-Path $appDescObj) { Remove-Item -Force $appDescObj }
     idf.py -C $proj build
 }
-function Monitor { idf.py -C $proj -p (Resolve-Port) monitor }
+function Monitor { Ensure-IdfEnv; idf.py -C $proj -p (Resolve-Port) monitor }
 
 function Sha256OfFile($path) {
     return (Get-FileHash -Algorithm SHA256 $path).Hash.ToLower()

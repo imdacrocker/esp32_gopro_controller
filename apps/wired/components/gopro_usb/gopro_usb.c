@@ -215,6 +215,38 @@ static void handle_link_up(uint32_t ip)
         }
     }
 
+    /* DEBUG: probe what this camera actually serves over HTTP.  The Hero9 runs an
+     * older Open GoPro API version than Hero12/13 and exposes a different subset
+     * of endpoints, so we sweep a table of known modern + legacy paths and log
+     * the status code for each (200 = supported, 404 = not).  /gopro/version's
+     * body also reveals the camera's Open GoPro API version.  Remove once the
+     * Hero9's supported surface is known. */
+    {
+        static const char *const k_probe_paths[] = {
+            "/gopro/version",
+            "/gopro/camera/info",
+            "/gopro/camera/state",
+            "/gopro/camera/get_date_time",
+            "/gopro/camera/presets/get",
+            "/gopro/media/list",
+            "/gopro/webcam/version",
+            "/gp/gpControl",            /* legacy gpControl root (full info+status) */
+            "/gp/gpControl/info",       /* legacy hardware info */
+            "/gp/gpControl/status",     /* legacy status map */
+            "/gp/gpMediaList",          /* legacy media list */
+        };
+        char *body = malloc(INFO_BUF_BYTES);
+        for (size_t i = 0; i < sizeof(k_probe_paths) / sizeof(k_probe_paths[0]); i++) {
+            const char *p = k_probe_paths[i];
+            int pc = http_get(ip, p, body, body ? INFO_BUF_BYTES : 0);
+            ESP_LOGI(TAG, "PROBE %-28s -> %d", p, pc);
+            if (pc == 200 && body) {
+                ESP_LOGI(TAG, "  body: %s", body);
+            }
+        }
+        free(body);
+    }
+
     /* 4. Mark the slot ready so cam_core dispatches recording intent + the CAN
      *    status frame reports IDLE/RECORDING.  Safe here — we are NOT inside a
      *    vtable callback. */

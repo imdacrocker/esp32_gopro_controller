@@ -31,6 +31,8 @@ set(GOPRO_INC     "${GOPRO_DIR}/include")
 set(OTA_IO_INC    "${REPO_ROOT}/components/ota_io/include")
 set(OGP_HTTP_DIR  "${REPO_ROOT}/components/opengopro_http_api")
 set(OGP_HTTP_INC  "${OGP_HTTP_DIR}/include")
+set(GPC_HTTP_DIR  "${REPO_ROOT}/components/gpcontrol_http_api")
+set(GPC_HTTP_INC  "${GPC_HTTP_DIR}/include")
 
 enable_testing()
 
@@ -39,7 +41,7 @@ function(add_host_test name test_src)
     add_executable(${name} ${test_src} ${ARGN})
     target_include_directories(${name} PRIVATE
         "${CAM_CORE_INC}" "${CAM_MGR_INC}" "${GOPRO_INC}" "${OTA_IO_INC}"
-        "${OGP_HTTP_INC}")
+        "${OGP_HTTP_INC}" "${GPC_HTTP_INC}")
     target_link_libraries(${name} PRIVATE unity)
     target_compile_options(${name} PRIVATE -Wall -Wextra)
     add_test(NAME ${name} COMMAND ${name})
@@ -66,3 +68,9 @@ add_host_test(test_opengopro_http_api
     "${OGP_HTTP_DIR}/control.c"
     "${OGP_HTTP_DIR}/query.c"
     "${OGP_HTTP_DIR}/settings.c")
+
+add_host_test(test_gpcontrol_http_api
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_gpcontrol_http_api.c"
+    "${GPC_HTTP_DIR}/control.c"
+    "${GPC_HTTP_DIR}/query.c"
+    "${GPC_HTTP_DIR}/settings.c")

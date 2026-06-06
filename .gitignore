@@ -60,7 +60,8 @@ managed_components/
 build/
 
 /.vscode
-/.claude
+/.claude/*
+!/.claude/settings.json
 /apps/recovery/.vscode
 /apps/wireless/.vscode
 
