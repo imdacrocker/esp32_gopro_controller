@@ -214,11 +214,58 @@ function FlashUsb {
     python -m esptool --chip esp32s3 -p $p -b 921600 write_flash $usbOffset $bin
 }
 
+# Native host C toolchain for the tests/host Unity suite. These are scoop
+# packages (gcc/cmake/ninja) and live on the persistent user PATH, but a shell
+# whose environment was captured before they were installed won't see them yet
+# — so prepend their dirs here. Self-healing and idempotent; new shells that
+# already have them on PATH are unaffected.
+function Ensure-HostToolchain {
+    $scoop   = if ($env:SCOOP) { $env:SCOOP } else { "$env:USERPROFILE\scoop" }
+    $gccBin  = Join-Path $scoop "apps\gcc\current\bin"
+    $shims   = Join-Path $scoop "shims"
+    foreach ($d in @($gccBin, $shims)) {
+        if ((Test-Path $d) -and (($env:Path -split ';') -notcontains $d)) {
+            $env:Path = "$d;$env:Path"
+        }
+    }
+    foreach ($tool in "gcc","cmake","ninja") {
+        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+            throw "Host test toolchain incomplete: '$tool' not found. " +
+                  "Install with:  scoop install gcc cmake ninja"
+        }
+    }
+}
+
+function HostTest {
+    # Native host unit tests — completely independent of the ESP-IDF build.
+    # Do NOT source the IDF env here: IDF puts the xtensa cross-compiler ahead
+    # on PATH, which can't produce a runnable host binary.
+    Ensure-HostToolchain
+    $buildDir = Join-Path $repo "tests\host\build"
+    # A build cache created under a different toolchain/path root (e.g. a prior
+    # WSL /mnt/c run) makes CMake error out — start clean if the compiler moved.
+    $cache = Join-Path $buildDir "CMakeCache.txt"
+    if (Test-Path $cache) {
+        $cc = Select-String -Path $cache -Pattern '^CMAKE_C_COMPILER:.*=(.*)$' -EA SilentlyContinue
+        if ($cc -and $cc.Matches[0].Groups[1].Value -notmatch 'gcc') {
+            Write-Host "Stale host build cache ($($cc.Matches[0].Groups[1].Value)); wiping $buildDir"
+            Remove-Item -Recurse -Force $buildDir
+        }
+    }
+    cmake -S (Join-Path $repo "tests\host") -B $buildDir -G Ninja
+    if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+    cmake --build $buildDir
+    if ($LASTEXITCODE -ne 0) { throw "host test build failed" }
+    ctest --test-dir $buildDir --output-on-failure
+    if ($LASTEXITCODE -ne 0) { throw "host tests failed" }
+}
+
 switch ($cmd) {
     "build"     { Build }
     "flash"     { Build; FlashOta }
     "flash-usb" { FlashUsb }
     "monitor"   { Monitor }
+    "host-test" { HostTest }
     "all"       { Build; FlashOta; Monitor }
-    default     { Write-Host "usage: .\dev.ps1 [build|flash|flash-usb|monitor|all] [-App wireless|recovery] [-Product <variant>] [-ip IP] [-port COMn]" }
+    default     { Write-Host "usage: .\dev.ps1 [build|flash|flash-usb|monitor|host-test|all] [-App wireless|recovery] [-Product <variant>] [-ip IP] [-port COMn]" }
 }
