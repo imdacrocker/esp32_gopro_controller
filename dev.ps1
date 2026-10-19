@@ -107,21 +107,29 @@ function Stamp-ProductVariant {
     # Stamp CONFIG_PRODUCT_VARIANT into the relevant sdkconfig.defaults so
     # /api/version reports the right slug and any variant-conditional code
     # paths take the matching branch. Idempotent: if the key is already
-    # there with the right value, the file is left alone.
+    # there with the right value, the file is left alone byte-for-byte.
+    #
+    # Raw .NET file I/O on purpose: Add-Content glues the key onto the last
+    # line when the file lacks a trailing newline, Set-Content adds a stray
+    # CRLF, and PS 5.1's default ANSI encoding mangles the UTF-8 comments.
     $targets = @(
         (Join-Path $repo "apps\$Product\sdkconfig.defaults"),
         (Join-Path $repo "apps\recovery\sdkconfig.defaults")
     )
     $desired = "CONFIG_PRODUCT_VARIANT=`"$Product`""
+    $pattern = '(?m)^CONFIG_PRODUCT_VARIANT=[^\r\n]*'   # stop before CR so CRLF files keep it
+    $utf8    = New-Object System.Text.UTF8Encoding $false
     foreach ($f in $targets) {
         if (-not (Test-Path $f)) { continue }
-        $content = Get-Content $f -Raw
-        if ($content -match '(?m)^CONFIG_PRODUCT_VARIANT=.*$') {
-            $new = [regex]::Replace($content, '(?m)^CONFIG_PRODUCT_VARIANT=.*$', $desired)
-            if ($new -ne $content) { Set-Content -Path $f -Value $new -NoNewline:$false }
+        $content = [IO.File]::ReadAllText($f, $utf8)
+        if ($content -cmatch $pattern) {
+            $new = [regex]::Replace($content, $pattern, $desired)
         } else {
-            Add-Content -Path $f -Value $desired
+            $eol = if ($content.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $sep = if ($content.Length -gt 0 -and -not $content.EndsWith("`n")) { $eol } else { "" }
+            $new = $content + $sep + $desired + $eol
         }
+        if ($new -cne $content) { [IO.File]::WriteAllText($f, $new, $utf8) }
     }
 }
 
