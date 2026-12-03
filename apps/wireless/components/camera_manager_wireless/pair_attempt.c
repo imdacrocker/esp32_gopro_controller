@@ -38,6 +38,30 @@ static pair_attempt_info_t s_info;
 static uint16_t            s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static esp_timer_handle_t  s_watchdog;
 
+/* True once gopro_on_encrypted() registered a brand-new slot for THIS
+ * attempt.  Only such a slot is ever removed on failure — a known camera's
+ * slot is never touched. */
+static bool                s_slot_created;
+
+/* Every failure (fail, cancel, watchdog) ends in one rollback, deferred to
+ * the esp_timer task: fail() is often called from NimBLE host-task callbacks
+ * where terminating links and removing slots (timer deletes, locks) is not
+ * safe.  The snapshot is separate from s_info so a new begin() cannot race
+ * it; begin() is refused while a rollback is pending. */
+typedef struct {
+    bool                     pending;
+    pair_attempt_transport_t transport;
+    pair_attempt_error_t     err;
+    uint16_t                 conn_handle;
+    uint8_t                  addr[6];
+    bool                     slot_created;
+} rollback_t;
+
+static rollback_t          s_rb;
+static esp_timer_handle_t  s_rb_timer;
+
+static void rollback_cb(void *arg);
+
 static inline void lock(void)   { xSemaphoreTake(s_mutex, portMAX_DELAY); }
 static inline void unlock(void) { xSemaphoreGive(s_mutex); }
 
@@ -60,21 +84,11 @@ static bool is_terminal(pair_attempt_state_t s)
 static void watchdog_cb(void *arg)
 {
     (void)arg;
-    /* Runs on the esp_timer task — must not hold the pair_attempt mutex
-     * across NimBLE calls.  Reuse pair_attempt_cancel() for cleanup, then
-     * overwrite the error code so the UI sees TIMEOUT instead of CANCELLED. */
     if (!pair_attempt_in_flight()) return;
 
     ESP_LOGW(TAG, "watchdog fired — aborting stalled pair attempt");
-    pair_attempt_cancel();
-
-    lock();
-    s_info.error_code = PAIR_ERROR_HANDSHAKE_TIMEOUT;
-    strncpy(s_info.error_message,
-            "Camera did not finish pairing in time",
-            sizeof(s_info.error_message) - 1);
-    s_info.error_message[sizeof(s_info.error_message) - 1] = '\0';
-    unlock();
+    pair_attempt_fail(PAIR_ERROR_HANDSHAKE_TIMEOUT,
+                      "Camera did not finish pairing in time");
 }
 
 static void watchdog_arm(void)
@@ -122,12 +136,14 @@ esp_err_t pair_attempt_begin(const uint8_t addr[6], uint8_t addr_type,
     ensure_init();
 
     lock();
-    if (s_info.state != PAIR_ATTEMPT_IDLE && !is_terminal(s_info.state)) {
+    if ((s_info.state != PAIR_ATTEMPT_IDLE && !is_terminal(s_info.state)) ||
+        s_rb.pending) {
         unlock();
         return ESP_ERR_INVALID_STATE;
     }
 
     memset(&s_info, 0, sizeof(s_info));
+    s_slot_created = false;
     s_info.state      = PAIR_ATTEMPT_CONNECTING;
     s_info.transport  = transport;
     s_info.addr_type  = addr_type;
@@ -179,13 +195,14 @@ void pair_attempt_advance(pair_attempt_state_t new_state)
     ESP_LOGI(TAG, "advance → %d", (int)new_state);
 }
 
-void pair_attempt_fail(pair_attempt_error_t err, const char *message)
+/* Move a live attempt to FAILED and queue its rollback.  Returns false if
+ * the attempt was already terminal or idle (first cause wins). */
+static bool finish_failed(pair_attempt_error_t err, const char *message)
 {
-    if (!s_mutex) return;
     lock();
     if (is_terminal(s_info.state) || s_info.state == PAIR_ATTEMPT_IDLE) {
         unlock();
-        return;
+        return false;
     }
     s_info.state      = PAIR_ATTEMPT_FAILED;
     s_info.error_code = err;
@@ -195,12 +212,110 @@ void pair_attempt_fail(pair_attempt_error_t err, const char *message)
     } else {
         s_info.error_message[0] = '\0';
     }
+
+    s_rb.pending      = true;
+    s_rb.transport    = s_info.transport;
+    s_rb.err          = err;
+    s_rb.conn_handle  = s_conn_handle;
+    s_rb.slot_created = s_slot_created;
+    memcpy(s_rb.addr, s_info.addr, 6);
     unlock();
 
     watchdog_disarm();
 
-    ESP_LOGW(TAG, "fail: code=%d msg='%s'", (int)err,
-             message ? message : "");
+    if (!s_rb_timer) {
+        esp_timer_create_args_t args = {
+            .callback        = rollback_cb,
+            .arg             = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name            = "pair_rb",
+        };
+        if (esp_timer_create(&args, &s_rb_timer) != ESP_OK) {
+            ESP_LOGW(TAG, "rollback timer create failed — rolling back inline");
+            rollback_cb(NULL);
+            return true;
+        }
+    }
+    esp_timer_start_once(s_rb_timer, 1000);   /* ~now, on the esp_timer task */
+    return true;
+}
+
+/*
+ * The single cleanup for every failed attempt.  Runs on the esp_timer task.
+ *
+ * BLE: drop the link (or abort the connect), then remove the slot only if
+ * this attempt created it and it never completed its first pair.  Removing
+ * the slot also purges its bond (camera_manager_remove_slot →
+ * ble_core_purge_unknown_bonds).  Idempotent: if another path already
+ * removed the slot, find_by_mac misses and nothing happens.
+ *
+ * WiFi RC: the slot is registered (first_pair_complete=true) up front, so
+ * remove it on cancel/timeout — as before — but not on SLOTS_FULL, where
+ * the MAC may belong to an existing slot.
+ */
+static void rollback_cb(void *arg)
+{
+    (void)arg;
+    lock();
+    rollback_t rb = s_rb;
+    unlock();
+    if (!rb.pending) return;
+
+    if (rb.transport == PAIR_TRANSPORT_BLE) {
+        if (rb.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+            int rc = ble_gap_conn_cancel();
+            if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_ENOTCONN) {
+                ESP_LOGW(TAG, "rollback: ble_gap_conn_cancel rc=%d", rc);
+            }
+        } else {
+            int rc = ble_gap_terminate(rb.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (rc != 0 && rc != BLE_HS_ENOTCONN) {
+                ESP_LOGW(TAG, "rollback: ble_gap_terminate(%u) rc=%d",
+                         (unsigned)rb.conn_handle, rc);
+            }
+        }
+
+        if (rb.slot_created) {
+            int slot = camera_manager_find_by_mac(rb.addr);
+            camera_slot_info_t info;
+            if (slot >= 0 &&
+                camera_manager_get_slot_info(slot, &info) == ESP_OK &&
+                !info.first_pair_complete) {
+                ESP_LOGI(TAG, "rollback: removing unfinished slot %d", slot);
+                camera_manager_remove_slot(slot);
+            }
+        }
+    } else if (rb.transport == PAIR_TRANSPORT_WIFI_RC &&
+               (rb.err == PAIR_ERROR_CANCELLED ||
+                rb.err == PAIR_ERROR_HANDSHAKE_TIMEOUT)) {
+        int slot = camera_manager_find_by_mac(rb.addr);
+        if (slot >= 0) {
+            ESP_LOGI(TAG, "rollback: removing RC slot %d", slot);
+            camera_manager_remove_slot(slot);
+        }
+    }
+
+    lock();
+    s_rb.pending = false;
+    unlock();
+}
+
+void pair_attempt_fail(pair_attempt_error_t err, const char *message)
+{
+    if (!s_mutex) return;
+    if (finish_failed(err, message)) {
+        ESP_LOGW(TAG, "fail: code=%d msg='%s'", (int)err, message ? message : "");
+    }
+}
+
+void pair_attempt_mark_slot_created(void)
+{
+    if (!s_mutex) return;
+    lock();
+    if (s_info.state != PAIR_ATTEMPT_IDLE && !is_terminal(s_info.state)) {
+        s_slot_created = true;
+    }
+    unlock();
 }
 
 void pair_attempt_set_model(camera_model_t model)
@@ -244,83 +359,9 @@ void pair_attempt_set_conn_handle(uint16_t conn_handle)
 esp_err_t pair_attempt_cancel(void)
 {
     if (!s_mutex) return ESP_ERR_INVALID_STATE;
-
-    /* Snapshot the state we need to act on, then mark FAILED so any racing
-     * advance(SUCCESS) from the BLE host task becomes a no-op.  Don't hold
-     * the mutex while calling NimBLE — keep the critical section short. */
-    pair_attempt_state_t      prev_state;
-    pair_attempt_transport_t  transport;
-    uint16_t                  conn_handle;
-    uint8_t                   addr[6];
-
-    lock();
-    if (s_info.state == PAIR_ATTEMPT_IDLE || is_terminal(s_info.state)) {
-        unlock();
+    if (!finish_failed(PAIR_ERROR_CANCELLED, "Pairing cancelled by user")) {
         return ESP_ERR_INVALID_STATE;
     }
-    prev_state  = s_info.state;
-    transport   = s_info.transport;
-    conn_handle = s_conn_handle;
-    memcpy(addr, s_info.addr, 6);
-
-    s_info.state      = PAIR_ATTEMPT_FAILED;
-    s_info.error_code = PAIR_ERROR_CANCELLED;
-    strncpy(s_info.error_message, "Pairing cancelled by user",
-            sizeof(s_info.error_message) - 1);
-    s_info.error_message[sizeof(s_info.error_message) - 1] = '\0';
-    unlock();
-
-    watchdog_disarm();
-
-    ESP_LOGI(TAG, "cancel (%s): was state=%d conn=%u",
-             transport == PAIR_TRANSPORT_WIFI_RC ? "wifi-rc" : "ble",
-             (int)prev_state, (unsigned)conn_handle);
-
-    if (transport == PAIR_TRANSPORT_BLE) {
-        /* Always try to abort an in-flight connect — no-op (BLE_HS_ENOTCONN)
-         * if we're past the connect phase. */
-        int rc = ble_gap_conn_cancel();
-        if (rc != 0 && rc != BLE_HS_ENOTCONN) {
-            ESP_LOGW(TAG, "ble_gap_conn_cancel rc=%d", rc);
-        }
-
-        /* If L2 came up, drop the link.  The disconnect callback will run on
-         * the NimBLE host task and clean up driver state. */
-        if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-            rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-            if (rc != 0) {
-                ESP_LOGW(TAG, "ble_gap_terminate(%u) rc=%d",
-                         (unsigned)conn_handle, rc);
-            }
-        }
-
-        /* If a slot was registered during PROVISIONING and never reached
-         * first_pair_complete, remove it.  Mirrors the frozen-model cleanup
-         * path in readiness.c — without this, a slot with model=UNKNOWN sits
-         * in RAM (not NVS-saved) until reboot. */
-        if (prev_state == PAIR_ATTEMPT_PROVISIONING) {
-            int slot = camera_manager_find_by_mac(addr);
-            if (slot >= 0) {
-                camera_slot_info_t info;
-                if (camera_manager_get_slot_info(slot, &info) == ESP_OK &&
-                    !info.first_pair_complete) {
-                    ESP_LOGI(TAG, "cancel: removing unfinished slot %d", slot);
-                    camera_manager_remove_slot(slot);
-                }
-            }
-        }
-    } else if (transport == PAIR_TRANSPORT_WIFI_RC) {
-        /* RC slots are registered (and first_pair_complete=true) immediately
-         * by gopro_wifi_rc_add_camera() — there's no multi-step handshake to
-         * roll back to.  On cancel/timeout, remove the slot unconditionally
-         * so a never-responding device doesn't leave a phantom camera in NVS.
-         * The driver's teardown vtable disarms keepalive/WoL timers. */
-        int slot = camera_manager_find_by_mac(addr);
-        if (slot >= 0) {
-            ESP_LOGI(TAG, "cancel: removing RC slot %d", slot);
-            camera_manager_remove_slot(slot);
-        }
-    }
-
+    ESP_LOGI(TAG, "cancel: rollback queued");
     return ESP_OK;
 }

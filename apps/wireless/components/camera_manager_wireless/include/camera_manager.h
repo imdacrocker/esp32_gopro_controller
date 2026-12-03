@@ -297,12 +297,16 @@ esp_err_t camera_manager_clear_first_pair_complete(int slot);
  * Returns ESP_OK on success.  Returns ESP_ERR_INVALID_STATE if a non-terminal
  * attempt is already in flight (caller should respond with HTTP 409).
  *
- * transport selects the cleanup path used by pair_attempt_cancel():
- *   - PAIR_TRANSPORT_BLE: ble_gap_conn_cancel + ble_gap_terminate; remove slot
- *     only if it was registered during PROVISIONING and never reached
- *     first_pair_complete.
- *   - PAIR_TRANSPORT_WIFI_RC: remove the registered slot by MAC (RC slots are
- *     committed at register time, so the cleanup path is unconditional).
+ * Also returns ESP_ERR_INVALID_STATE while the previous attempt's rollback
+ * is still pending (it runs within ~1 ms of the failure).
+ *
+ * transport selects what the failure rollback cleans up (see
+ * pair_attempt_fail):
+ *   - PAIR_TRANSPORT_BLE: abort the connect or drop the link; remove the slot
+ *     only if this attempt created it (pair_attempt_mark_slot_created) and it
+ *     never reached first_pair_complete.  Removing it also purges its bond.
+ *   - PAIR_TRANSPORT_WIFI_RC: on cancel or timeout, remove the slot by MAC
+ *     (RC slots are committed at register time).
  *   addr_type is BLE-specific; pass 0 for RC. */
 esp_err_t pair_attempt_begin(const uint8_t addr[6], uint8_t addr_type,
                               pair_attempt_transport_t transport);
@@ -327,9 +331,19 @@ bool pair_attempt_addr_matches(const uint8_t addr[6]);
 /* Driver-side transitions.  All forward-only and idempotent — calling
  * advance() with the current or an earlier state is a no-op.  fail() only
  * sets FAILED if the current state is non-terminal, so a real cause set
- * before an inevitable BLE-disconnect cleanup is preserved. */
+ * before an inevitable BLE-disconnect cleanup is preserved.
+ *
+ * Every failure — fail(), cancel() and the 20 s watchdog — runs the same
+ * rollback (see pair_attempt_begin), deferred to the esp_timer task so it is
+ * safe to call fail() from NimBLE callbacks.  Callers need not terminate the
+ * link or remove the slot themselves; doing so anyway is harmless. */
 void pair_attempt_advance(pair_attempt_state_t new_state);
 void pair_attempt_fail(pair_attempt_error_t err, const char *message);
+
+/* Called by the BLE driver when it registers a brand-new slot for the
+ * in-flight attempt's camera, so the rollback knows that slot is its own to
+ * remove.  No-op if no attempt is in flight. */
+void pair_attempt_mark_slot_created(void);
 
 /* Record the model number once it has been read from the camera. */
 void pair_attempt_set_model(camera_model_t model);
@@ -348,10 +362,7 @@ void pair_attempt_set_conn_handle(uint16_t conn_handle);
 /* Abort an in-flight pair attempt:
  *   - Sets state = FAILED, error_code = CANCELLED (so any racing
  *     advance(SUCCESS) from the BLE thread becomes a no-op).
- *   - Calls ble_gap_conn_cancel() to abort an in-flight connect.
- *   - If a conn_handle was recorded, calls ble_gap_terminate() on it.
- *   - If a slot was registered during PROVISIONING and never reached
- *     first_pair_complete, removes it from camera_manager.
+ *   - Queues the same rollback as pair_attempt_fail().
  *
  * Returns ESP_OK if a cancel was issued, ESP_ERR_INVALID_STATE if no
  * non-terminal attempt was in flight. */

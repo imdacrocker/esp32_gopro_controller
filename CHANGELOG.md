@@ -56,6 +56,13 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   store evicts its oldest bond instead of blocking pairing; capacity is
   raised to 6 (above the 4-camera limit); and a failed security initiate
   drops the link immediately so the failure is reported at once.
+- **BLE: a pairing that failed partway left a phantom camera behind.** If the
+  camera disconnected or stopped answering after bonding but before setup
+  finished, its new slot stayed in RAM and the controller kept trying to
+  reconnect it until reboot; only cancel and the 20 s watchdog cleaned up.
+  Every failure — disconnect, timeout, cancel, watchdog — now runs one
+  rollback: it drops the link and removes the slot (and its bond) if that
+  pair attempt created it. Known cameras' slots are never touched.
 - **BLE cameras never had their date/time set.** The `SetDateTime` (0x0D)
   packet sent over BLE split the value into separate date and time parameters
   with a type byte in front of each, but GoPro TLV commands have no

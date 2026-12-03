@@ -105,6 +105,10 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
             return;
         }
         ESP_LOGI(TAG, "registered new camera in slot %d conn=%d", slot, conn_handle);
+        if (is_active_pair) {
+            /* Ours to remove if this attempt fails before first pair. */
+            pair_attempt_mark_slot_created();
+        }
 
         /* Carry the advertised name (e.g. "GP50553313") forward as the slot's
          * display name.  Discovery cache holds the value until the next scan. */
