@@ -10,6 +10,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "open_gopro_ble_internal.h"
+#include "camera_manager_ble.h"   /* camera_manager_on_ble_bond_ok */
 #include "shutdown_manager.h"
 
 static const char *TAG = "gopro_ble/pair";
@@ -121,6 +122,10 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
     if (is_active_pair) {
         pair_attempt_advance(PAIR_ATTEMPT_PROVISIONING);
     }
+
+    /* Link encrypted: reset the bond-failure streak and clear any re-pair
+     * flag on this slot. */
+    camera_manager_on_ble_bond_ok(addr.val);
 
     gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
     if (!ctx) {

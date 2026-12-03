@@ -43,6 +43,12 @@ extern volatile bool g_port_initialized;
 void ble_core_purge_unknown_bonds_now(void);
 
 /*
+ * Initialise the per-connection encryption-timeout guards.  Call once from
+ * ble_core_init() after nimble_port_init().  Defined in ble_connect.c.
+ */
+void ble_core_enc_guard_init(void);
+
+/*
  * GAP event handler for all connection-lifecycle events.
  * Defined in ble_connect.c, registered as the callback for ble_gap_connect().
  */

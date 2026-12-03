@@ -68,6 +68,22 @@ typedef enum {
     PAIR_ERROR_INTERNAL,           /* Catch-all */
 } pair_attempt_error_t;
 
+/* ---- Re-pair flag ----
+ *
+ * Set when a reconnect to an already-paired BLE camera could not be
+ * encrypted.  The slot is never removed automatically: it stays, flagged,
+ * until the user removes it (or a later reconnect encrypts after all).
+ */
+typedef enum {
+    CAMERA_REPAIR_NONE = 0,
+    CAMERA_REPAIR_KEY_REJECTED,   /* camera refused our stored key */
+    CAMERA_REPAIR_NO_RESPONSE,    /* camera never answered the encryption request */
+} camera_repair_reason_t;
+
+/* Consecutive NO_RESPONSE failures before a slot is flagged.  KEY_REJECTED
+ * is definitive and flags on the first occurrence. */
+#define CAMERA_REPAIR_NO_RESPONSE_THRESHOLD 3
+
 /* ---- Public slot info struct (§9) ---- */
 typedef struct {
     int               index;
@@ -95,6 +111,11 @@ typedef struct {
      * the AP entirely" (→ "disconnected") for RC slots whose wifi_status
      * has been demoted from READY by the keepalive silence watchdog. */
     bool              wifi_associated;
+    /* Re-pair flag (see camera_repair_reason_t).  Persisted in NVS. */
+    bool                   needs_repair;
+    camera_repair_reason_t repair_reason;
+    uint16_t               bond_failures;        /* lifetime count, persisted */
+    uint32_t               last_bond_fail_time;  /* time(NULL) at last failure; 0 = never */
 } camera_slot_info_t;
 
 /* ---- Pair-attempt info exposed via /api/pair/status ---- */

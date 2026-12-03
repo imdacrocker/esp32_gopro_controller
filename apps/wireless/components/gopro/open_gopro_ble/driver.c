@@ -316,6 +316,8 @@ void open_gopro_ble_init(void)
         .is_known_addr             = camera_manager_is_known_ble_addr,
         .has_disconnected_cameras  = camera_manager_has_disconnected_cameras,
         .is_shutdown_active        = shutdown_manager_is_active,
+        .on_bond_failed            = camera_manager_on_ble_bond_failed,
+        .should_reconnect          = camera_manager_should_reconnect_ble_addr,
     };
     ble_core_register_callbacks(&cbs);
 

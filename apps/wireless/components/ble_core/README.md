@@ -79,6 +79,18 @@ typedef bool (*ble_core_is_known_addr_cb_t)(ble_addr_t addr);
 
 // Return true if any paired camera is currently disconnected — gates background scan
 typedef bool (*ble_core_has_disconnected_cameras_cb_t)(void);
+
+// A reconnect to a bonded peer could not be encrypted (fires only for peers
+// that had a stored bond when the link came up — never first-time pairing).
+//   BLE_CORE_BOND_FAIL_KEY_REJECTED — peer refused our key; local bond deleted
+//   BLE_CORE_BOND_FAIL_NO_RESPONSE  — not encrypted within 15 s; link dropped,
+//                                     bond kept
+typedef void (*ble_core_on_bond_failed_cb_t)(ble_addr_t addr,
+                                              ble_core_bond_fail_reason_t reason);
+
+// Return false to stop the background scan auto-connecting to a known peer
+// (e.g. one flagged as needing re-pair).  Does not affect the bond purge.
+typedef bool (*ble_core_should_reconnect_cb_t)(ble_addr_t addr);
 ```
 
 ### Callback Registration
@@ -92,6 +104,9 @@ typedef struct {
     ble_core_on_notify_rx_cb_t              on_notify_rx;
     ble_core_is_known_addr_cb_t             is_known_addr;
     ble_core_has_disconnected_cameras_cb_t  has_disconnected_cameras;
+    ble_core_is_shutdown_active_cb_t        is_shutdown_active;
+    ble_core_on_bond_failed_cb_t            on_bond_failed;
+    ble_core_should_reconnect_cb_t          should_reconnect;
 } ble_core_callbacks_t;
 
 void ble_core_register_callbacks(const ble_core_callbacks_t *cbs);

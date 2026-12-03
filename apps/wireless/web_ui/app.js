@@ -519,7 +519,30 @@ const STATUS_LABEL = {
     connecting:   'Connecting…',
     idle:         'Idle',
     recording:    'Recording',
+    needs_repair: 'Needs Re-pair',
 };
+
+/* Shown on a card flagged needs_repair.  The camera is never removed
+ * automatically — Remove is the only action offered. */
+const REPAIR_REASON_TEXT = {
+    key_rejected: 'Bonding failed: the camera no longer recognizes this controller.',
+    no_response:  'Bonding failed: the camera stopped answering this controller’s reconnect requests.',
+};
+const REPAIR_HINT = 'This usually happens after "Reset Connections" on the camera. '
+                  + 'Remove it here, then pair it again.';
+
+function makeRepairNotice(cam) {
+    if (!cam.needs_repair) return '';
+    const why = REPAIR_REASON_TEXT[cam.repair_reason]
+             || 'Bonding failed: this camera needs to be paired again.';
+    const n = cam.bond_failures || 0;
+    const count = n > 1 ? ` (${n} failed reconnects)` : '';
+    return `<div class="cam-repair-notice">
+        <div class="cam-repair-why">${why}${count}</div>
+        <div class="cam-repair-hint">${REPAIR_HINT}</div>
+        <button class="cam-repair-remove" data-slot="${cam.slot}">Remove camera</button>
+    </div>`;
+}
 
 const STATUS_ICON = {
     disconnected: `<span class="status-icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="5.2"/><line x1="3.5" y1="10.5" x2="10.5" y2="3.5"/></svg></span>`,
@@ -527,6 +550,7 @@ const STATUS_ICON = {
     recording:    `<span class="status-icon recording-icon"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg></span>`,
     connecting:   `<span class="status-icon connecting-icon"></span>`,
     pairing:      `<span class="status-icon connecting-icon"></span>`,
+    needs_repair: `<span class="status-icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 1.8 L12.8 12 H1.2 Z"/><line x1="7" y1="5.6" x2="7" y2="8.4"/><circle cx="7" cy="10.2" r="0.4" fill="currentColor"/></svg></span>`,
 };
 
 function makeBadge(status) {
@@ -584,6 +608,7 @@ function renderCameraCards(cameras) {
             </div>
             ${modelLine}
             ${nameLine}
+            ${makeRepairNotice(cam)}
             <div class="cam-footer">
                 ${makeShutterBtn(cam)}
             </div>`;
@@ -1536,6 +1561,7 @@ function renderModalPairedCameras(cameras) {
                 ${nameLine}
                 ${modelLine}
                 ${addrLine}
+                ${cam.needs_repair ? '<div class="modal-paired-meta cam-repair-why">Bonding failed — remove and pair again</div>' : ''}
             </div>
             <button class="remove-btn" data-slot="${cam.slot}" data-rc="${isRc}">Remove</button>`;
         list.appendChild(row);
@@ -1552,6 +1578,19 @@ document.getElementById('paired-list').addEventListener('click', e => {
     apiFetch('POST', '/api/remove-camera', { slot })
         .then(refreshModalPairedCameras)
         .catch(() => {});
+});
+
+// Remove button on a camera card flagged needs_repair.  Same confirm-then-
+// remove path as the paired-cameras list; nothing is removed without it.
+document.getElementById('cam-status-list').addEventListener('click', e => {
+    const btn = e.target.closest('.cam-repair-remove');
+    if (!btn) return;
+    const slot = parseInt(btn.dataset.slot);
+    if (!confirm('Remove this camera? You can pair it again afterwards.')) return;
+    btn.disabled = true;
+    apiFetch('POST', '/api/remove-camera', { slot })
+        .then(() => { refreshCameraStatus(); refreshModalPairedCameras(); })
+        .catch(() => { btn.disabled = false; });
 });
 
 /* ---- Startup ------------------------------------------------------------- */

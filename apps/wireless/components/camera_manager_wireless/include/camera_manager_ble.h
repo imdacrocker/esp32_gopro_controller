@@ -18,3 +18,22 @@
  * open_gopro_ble_init().  Signature must match ble_core_is_known_addr_cb_t.
  */
 bool camera_manager_is_known_ble_addr(ble_addr_t addr);
+
+/*
+ * ble_core on_bond_failed callback.  Counts the failure and, per
+ * CAMERA_REPAIR_NO_RESPONSE_THRESHOLD, flags the slot as needing re-pair
+ * (persisted).  Ignored for peers without a slot or whose first pairing has
+ * not completed — the pair_attempt flow owns those.  Never removes a slot.
+ */
+#include "ble_core.h"
+void camera_manager_on_ble_bond_failed(ble_addr_t addr,
+                                       ble_core_bond_fail_reason_t reason);
+
+/*
+ * Call when a BLE link to a paired camera encrypts.  Resets the consecutive
+ * failure count and clears a re-pair flag if one was set.
+ */
+void camera_manager_on_ble_bond_ok(const uint8_t mac[6]);
+
+/* ble_core should_reconnect callback: false for slots flagged needs_repair. */
+bool camera_manager_should_reconnect_ble_addr(ble_addr_t addr);

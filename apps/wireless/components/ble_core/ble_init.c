@@ -45,6 +45,7 @@ void ble_core_init(void)
     nimble_port_init();
     g_port_initialized = true;
     ble_core_scan_init();
+    ble_core_enc_guard_init();
 
     ble_hs_cfg.sync_cb  = on_sync;
     ble_hs_cfg.reset_cb = on_reset;

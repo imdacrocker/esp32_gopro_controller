@@ -30,6 +30,33 @@ typedef bool (*ble_core_has_disconnected_cameras_cb_t)(void);
  */
 typedef bool (*ble_core_is_shutdown_active_cb_t)(void);
 
+/*
+ * Why a reconnect to an already-bonded camera could not be encrypted.
+ *   KEY_REJECTED — the camera refused our stored key (AUTH_FAIL /
+ *                  PINKEY_MISSING).  Almost always means the camera forgot
+ *                  us, e.g. after "Reset Connections".  ble_core deletes the
+ *                  local bond in this case.
+ *   NO_RESPONSE  — the link came up but encryption did not complete within
+ *                  BLE_CORE_ENC_TIMEOUT_MS.  The bond is kept.
+ */
+typedef enum {
+    BLE_CORE_BOND_FAIL_KEY_REJECTED = 1,
+    BLE_CORE_BOND_FAIL_NO_RESPONSE  = 2,
+} ble_core_bond_fail_reason_t;
+
+/* Fires on the NimBLE host task, only for peers that had a stored bond when
+ * the link came up (i.e. reconnects, never first-time pairing).  Nullable. */
+typedef void (*ble_core_on_bond_failed_cb_t)(ble_addr_t addr,
+                                              ble_core_bond_fail_reason_t reason);
+
+/*
+ * Returns false to stop the background scan from auto-connecting to a known
+ * peer (e.g. one flagged as needing re-pair).  Nullable — NULL means every
+ * known peer is reconnected.  Unlike is_known_addr this does not affect the
+ * bond purge.
+ */
+typedef bool (*ble_core_should_reconnect_cb_t)(ble_addr_t addr);
+
 typedef struct {
     ble_core_on_disc_cb_t                   on_disc;
     ble_core_on_connected_cb_t              on_connected;
@@ -39,6 +66,8 @@ typedef struct {
     ble_core_is_known_addr_cb_t             is_known_addr;
     ble_core_has_disconnected_cameras_cb_t  has_disconnected_cameras;
     ble_core_is_shutdown_active_cb_t        is_shutdown_active;
+    ble_core_on_bond_failed_cb_t            on_bond_failed;
+    ble_core_should_reconnect_cb_t          should_reconnect;
 } ble_core_callbacks_t;
 
 /*

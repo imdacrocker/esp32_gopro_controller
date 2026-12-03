@@ -11,6 +11,21 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 ## [Unreleased]
 
 ### Added
+- **"Needs re-pair" flag for cameras whose bond fails** — when a reconnect to
+  an already-paired BLE camera can't be encrypted, the camera card now shows
+  a *Needs Re-pair* badge, a one-line reason ("the camera no longer
+  recognizes this controller" or "the camera stopped answering"), a hint
+  that this usually follows *Reset Connections* on the camera, and a
+  **Remove camera** button as the only action. Nothing is removed
+  automatically. Flagged cameras are not auto-reconnected, so they no
+  longer loop silently in the background scan. A rejected key flags at once;
+  an unanswered encryption request (new 15 s guard on reconnects) flags
+  after 3 in a row. The flag, reason, lifetime failure count and last-failure
+  time persist in NVS (appended to the camera record — no re-pair needed on
+  upgrade), are exposed by `/api/paired-cameras` (`needs_repair`,
+  `repair_reason`, `bond_failures`, `last_bond_fail_time`), and every
+  failure logs a `WARN` line with the reason and counts. The flag clears if
+  a later link to that camera encrypts.
 - **Wired (USB) product variant** — a second sibling firmware for connecting
   a single Hero10+ camera over USB instead of BLE/WiFi-RC. The ESP32-S3 acts
   as a USB host; the camera presents as a CDC-NCM/RNDIS network gadget and
