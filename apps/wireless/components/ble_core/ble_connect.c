@@ -227,8 +227,9 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
 
     /* ---------------------------------------------------------------------- */
     case BLE_GAP_EVENT_REPEAT_PAIRING:
-        /* Camera has a bond but the ESP32 does not (e.g. after NVS erase).
-           Delete the camera's stale entry so NimBLE retries fresh pairing. */
+        /* The ESP32 still has a bond for this peer, but the camera is asking
+           to pair again (it lost its keys, e.g. after a camera-side reset).
+           Delete our stale bond so NimBLE retries with fresh pairing. */
         if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
             ble_gap_unpair(&desc.peer_id_addr);
         }
