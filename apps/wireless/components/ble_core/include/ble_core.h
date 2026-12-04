@@ -30,6 +30,33 @@ typedef bool (*ble_core_has_disconnected_cameras_cb_t)(void);
  */
 typedef bool (*ble_core_is_shutdown_active_cb_t)(void);
 
+/*
+ * Why a reconnect to an already-bonded camera could not be encrypted.
+ *   KEY_REJECTED — the camera refused our stored key (AUTH_FAIL /
+ *                  PINKEY_MISSING).  Almost always means the camera forgot
+ *                  us, e.g. after "Reset Connections".  ble_core deletes the
+ *                  local bond in this case.
+ *   NO_RESPONSE  — the link came up but encryption did not complete within
+ *                  BLE_CORE_ENC_TIMEOUT_MS.  The bond is kept.
+ */
+typedef enum {
+    BLE_CORE_BOND_FAIL_KEY_REJECTED = 1,
+    BLE_CORE_BOND_FAIL_NO_RESPONSE  = 2,
+} ble_core_bond_fail_reason_t;
+
+/* Fires on the NimBLE host task, only for peers that had a stored bond when
+ * the link came up (i.e. reconnects, never first-time pairing).  Nullable. */
+typedef void (*ble_core_on_bond_failed_cb_t)(ble_addr_t addr,
+                                              ble_core_bond_fail_reason_t reason);
+
+/*
+ * Returns false to stop the background scan from auto-connecting to a known
+ * peer (e.g. one flagged as needing re-pair).  Nullable — NULL means every
+ * known peer is reconnected.  Unlike is_known_addr this does not affect the
+ * bond purge.
+ */
+typedef bool (*ble_core_should_reconnect_cb_t)(ble_addr_t addr);
+
 typedef struct {
     ble_core_on_disc_cb_t                   on_disc;
     ble_core_on_connected_cb_t              on_connected;
@@ -39,6 +66,8 @@ typedef struct {
     ble_core_is_known_addr_cb_t             is_known_addr;
     ble_core_has_disconnected_cameras_cb_t  has_disconnected_cameras;
     ble_core_is_shutdown_active_cb_t        is_shutdown_active;
+    ble_core_on_bond_failed_cb_t            on_bond_failed;
+    ble_core_should_reconnect_cb_t          should_reconnect;
 } ble_core_callbacks_t;
 
 /*
@@ -89,13 +118,21 @@ esp_err_t ble_core_gatt_write(uint16_t conn_handle, uint16_t attr_handle,
                                const uint8_t *data, uint16_t len);
 
 /*
- * Walk the NimBLE peer-security store and delete any bond whose address is
- * not in keep[0..keep_count-1].
+ * Delete every NimBLE bond whose peer the is_known_addr callback does not
+ * recognise (i.e. bonds left behind by cameras that are no longer in
+ * camera_manager).  Matching is by address value, like is_known_addr.
  *
- * MUST be called before ble_core_init() — not safe after the NimBLE host
- * task has started.
+ * The bond store holds only CONFIG_BT_NIMBLE_MAX_BONDS entries, and NimBLE
+ * refuses to start pairing with a new peer once it is full, so stale bonds
+ * must not be allowed to accumulate.
+ *
+ * Runs automatically once the host syncs (the store is only loaded from NVS
+ * during ble_core_init, so it cannot run earlier).  Call it again after a
+ * camera is removed.  Safe to call from any task — posted to the NimBLE
+ * event queue; a no-op before ble_core_init().  No-op if is_known_addr is
+ * NULL.
  */
-void ble_core_purge_unknown_bonds(const ble_addr_t keep[], int keep_count);
+void ble_core_purge_unknown_bonds(void);
 
 /*
  * Terminate the active connection to addr (if any) and delete its bond.

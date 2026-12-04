@@ -432,6 +432,32 @@ button {
 .status-badge.connecting   { color: #1d6fdb; }
 .status-badge.idle         { color: #248a3d; }
 .status-badge.recording    { color: #c0271f; }
+.status-badge.needs_repair { color: #b26a00; }
+
+/* Re-pair notice on a camera card whose reconnect could not be encrypted. */
+.cam-repair-notice {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-left: 3px solid #e67e22;
+  background: rgba(230, 126, 34, 0.10);
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.cam-repair-why  { font-weight: 600; color: #8a4b00; }
+.cam-repair-hint { margin-top: 2px; color: #555; }
+.cam-repair-remove {
+  margin-top: 8px;
+  padding: 5px 12px;
+  border: 1px solid #c0392b;
+  border-radius: 4px;
+  background: transparent;
+  color: #c0392b;
+  font-size: 13px;
+  cursor: pointer;
+}
+.cam-repair-remove:hover    { background: #c0392b; color: #fff; }
+.cam-repair-remove:disabled { opacity: 0.5; cursor: default; }
 
 /* Pulsing recording dot. */
 .status-badge.recording .recording-icon svg circle {

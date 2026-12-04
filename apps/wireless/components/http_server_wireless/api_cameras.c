@@ -80,7 +80,8 @@ static const char *model_name_str(camera_model_t model)
  *   idle         — wifi_status == READY, !is_recording
  *   recording    — wifi_status == READY,  is_recording
  *
- * BLE — four states:
+ * BLE — six states:
+ *   needs_repair — reconnect could not be encrypted; flagged until removed
  *   disconnected — ble_status == NONE
  *   pairing      — ble_status != NONE, wifi_status != READY, !first_pair_complete
  *   connecting   — ble_status != NONE, wifi_status != READY,  first_pair_complete
@@ -102,11 +103,25 @@ static const char *camera_status_str(const camera_slot_info_t *info)
         return info->wifi_associated ? "connecting" : "disconnected";
     }
 
+    /* Reconnect could not be encrypted — flagged until the user removes it. */
+    if (info->needs_repair) {
+        return "needs_repair";
+    }
+
     /* BLE camera: choose label based on whether this is initial pairing. */
     if (info->ble_status == CAM_BLE_NONE) {
         return "disconnected";
     }
     return info->first_pair_complete ? "connecting" : "pairing";
+}
+
+static const char *repair_reason_str(camera_repair_reason_t r)
+{
+    switch (r) {
+    case CAMERA_REPAIR_KEY_REJECTED: return "key_rejected";
+    case CAMERA_REPAIR_NO_RESPONSE:  return "no_response";
+    default:                         return "none";
+    }
 }
 
 static const char *pair_state_str(pair_attempt_state_t s)
@@ -153,8 +168,8 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
 {
     int count = camera_manager_get_slot_count();
 
-    /* Each slot JSON entry is at most ~200 bytes; 4 slots + brackets = ~900. */
-    const size_t BUF_SIZE = 1024;
+    /* Each slot JSON entry is at most ~330 bytes; 4 slots + brackets = ~1.4k. */
+    const size_t BUF_SIZE = 1536;
     char *buf = malloc(BUF_SIZE);
     if (!buf) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
@@ -192,7 +207,11 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
             "\"type\":\"%s\","
             "\"addr\":\"%s\","
             "\"ip\":\"%s\","
-            "\"status\":\"%s\""
+            "\"status\":\"%s\","
+            "\"needs_repair\":%s,"
+            "\"repair_reason\":\"%s\","
+            "\"bond_failures\":%u,"
+            "\"last_bond_fail_time\":%lu"
             "}",
             first ? "" : ",",
             external, external,
@@ -201,7 +220,11 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
             type,
             mac_str,
             ip_str,
-            status);
+            status,
+            info.needs_repair ? "true" : "false",
+            repair_reason_str(info.repair_reason),
+            (unsigned)info.bond_failures,
+            (unsigned long)info.last_bond_fail_time);
 
         if (n < 0 || (size_t)n >= BUF_SIZE - pos) {
             /* Truncation — stop here rather than emit corrupt JSON. */

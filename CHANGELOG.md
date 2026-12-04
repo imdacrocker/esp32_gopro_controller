@@ -11,6 +11,21 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 ## [Unreleased]
 
 ### Added
+- **"Needs re-pair" flag for cameras whose bond fails** — when a reconnect to
+  an already-paired BLE camera can't be encrypted, the camera card now shows
+  a *Needs Re-pair* badge, a one-line reason ("the camera no longer
+  recognizes this controller" or "the camera stopped answering"), a hint
+  that this usually follows *Reset Connections* on the camera, and a
+  **Remove camera** button as the only action. Nothing is removed
+  automatically. Flagged cameras are not auto-reconnected, so they no
+  longer loop silently in the background scan. A rejected key flags at once;
+  an unanswered encryption request (new 15 s guard on reconnects) flags
+  after 3 in a row. The flag, reason, lifetime failure count and last-failure
+  time persist in NVS (appended to the camera record — no re-pair needed on
+  upgrade), are exposed by `/api/paired-cameras` (`needs_repair`,
+  `repair_reason`, `bond_failures`, `last_bond_fail_time`), and every
+  failure logs a `WARN` line with the reason and counts. The flag clears if
+  a later link to that camera encrypts.
 - **Wired (USB) product variant** — a second sibling firmware for connecting
   a single Hero10+ camera over USB instead of BLE/WiFi-RC. The ESP32-S3 acts
   as a USB host; the camera presents as a CDC-NCM/RNDIS network gadget and
@@ -44,6 +59,25 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   they remain unsupported pending hardware verification.
 
 ### Fixed
+- **BLE: new cameras could not be paired once three had ever been bonded.**
+  The NimBLE bond store held only 3 bonds, removing a camera never deleted
+  its bond, and the startup stale-bond purge was never wired up — so after a
+  few pair/remove cycles (or a camera "Reset Connections", which gives it a
+  new address) the store filled up. NimBLE then refused to start pairing:
+  `ble_gap_security_initiate()` failed silently, the link sat unencrypted,
+  and the pair attempt timed out after 20 s with "Camera did not finish
+  pairing in time". Now: bonds for cameras that are no longer configured are
+  purged when the BLE host starts and whenever a camera is removed; a full
+  store evicts its oldest bond instead of blocking pairing; capacity is
+  raised to 6 (above the 4-camera limit); and a failed security initiate
+  drops the link immediately so the failure is reported at once.
+- **BLE: a pairing that failed partway left a phantom camera behind.** If the
+  camera disconnected or stopped answering after bonding but before setup
+  finished, its new slot stayed in RAM and the controller kept trying to
+  reconnect it until reboot; only cancel and the 20 s watchdog cleaned up.
+  Every failure — disconnect, timeout, cancel, watchdog — now runs one
+  rollback: it drops the link and removes the slot (and its bond) if that
+  pair attempt created it. Known cameras' slots are never touched.
 - **BLE cameras never had their date/time set.** The `SetDateTime` (0x0D)
   packet sent over BLE split the value into separate date and time parameters
   with a type byte in front of each, but GoPro TLV commands have no

@@ -26,7 +26,7 @@ REQUIRES: bt, nvs_flash
 
 `ble_core_register_callbacks()` must be called before `ble_core_init()` if any callbacks are needed.
 
-`ble_core_purge_unknown_bonds()` must be called before `ble_core_init()` (NimBLE bond store is not safe to modify after the host starts).
+`ble_core_purge_unknown_bonds()` runs automatically once the host syncs; it is a no-op if called before `ble_core_init()` (the bond store is only loaded from NVS during init).
 
 ---
 
@@ -79,6 +79,18 @@ typedef bool (*ble_core_is_known_addr_cb_t)(ble_addr_t addr);
 
 // Return true if any paired camera is currently disconnected — gates background scan
 typedef bool (*ble_core_has_disconnected_cameras_cb_t)(void);
+
+// A reconnect to a bonded peer could not be encrypted (fires only for peers
+// that had a stored bond when the link came up — never first-time pairing).
+//   BLE_CORE_BOND_FAIL_KEY_REJECTED — peer refused our key; local bond deleted
+//   BLE_CORE_BOND_FAIL_NO_RESPONSE  — not encrypted within 15 s; link dropped,
+//                                     bond kept
+typedef void (*ble_core_on_bond_failed_cb_t)(ble_addr_t addr,
+                                              ble_core_bond_fail_reason_t reason);
+
+// Return false to stop the background scan auto-connecting to a known peer
+// (e.g. one flagged as needing re-pair).  Does not affect the bond purge.
+typedef bool (*ble_core_should_reconnect_cb_t)(ble_addr_t addr);
 ```
 
 ### Callback Registration
@@ -92,6 +104,9 @@ typedef struct {
     ble_core_on_notify_rx_cb_t              on_notify_rx;
     ble_core_is_known_addr_cb_t             is_known_addr;
     ble_core_has_disconnected_cameras_cb_t  has_disconnected_cameras;
+    ble_core_is_shutdown_active_cb_t        is_shutdown_active;
+    ble_core_on_bond_failed_cb_t            on_bond_failed;
+    ble_core_should_reconnect_cb_t          should_reconnect;
 } ble_core_callbacks_t;
 
 void ble_core_register_callbacks(const ble_core_callbacks_t *cbs);
@@ -173,12 +188,14 @@ Safe to call from any task (HTTP handler, `camera_manager` timers, CAN RX task).
 #### `ble_core_purge_unknown_bonds`
 
 ```c
-void ble_core_purge_unknown_bonds(const ble_addr_t keep[], int keep_count);
+void ble_core_purge_unknown_bonds(void);
 ```
 
-Delete any NVS bond whose address is **not** present in `keep[]`. Call once at startup (before `ble_core_init()`) to remove stale bonds when cameras are removed from `camera_manager`.
+Delete every NVS bond whose peer `is_known_addr` does not recognise (matched by address value). Runs automatically from `on_sync`, once NimBLE has loaded the bond store from NVS; `camera_manager_remove_slot()` calls it again so a removed camera's bond is dropped right away.
 
-**Not thread-safe.** Must be called before `ble_core_init()`.
+The store holds only `CONFIG_BT_NIMBLE_MAX_BONDS` entries, and NimBLE will not start pairing a new peer while it is full, so stale bonds must not accumulate.
+
+Safe to call from any task (posted to the NimBLE event queue). No-op before `ble_core_init()` or when `is_known_addr` is NULL.
 
 ---
 
@@ -276,7 +293,9 @@ on_disconnected(conn_handle, addr, reason)
 | Key mismatch (`BLE_HS_HCI_ERR(BLE_ERR_AUTH_FAIL)` or `BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING)`) | Bond purged via `ble_gap_unpair()`; peer must re-pair |
 | Any other encryption-change failure (link timeouts, transient SMP errors, controller hiccups) | Bond preserved; disconnect triggers reconnect scan |
 | Camera has bond, ESP32 NVS erased (`BLE_GAP_EVENT_REPEAT_PAIRING`) | ESP32 purges camera's stale entry; retries fresh pairing |
-| Bond not in `camera_manager` keep-list | Purged by `ble_core_purge_unknown_bonds()` at startup |
+| Bond for a peer `camera_manager` doesn't know | Purged by `ble_core_purge_unknown_bonds()` on host sync and after a camera is removed |
+| Bond store full when pairing a new camera | `ble_store_util_status_rr` evicts the oldest bond so pairing can proceed |
+| `ble_gap_security_initiate()` fails | Logged as warning; link terminated so the pair attempt fails immediately instead of stalling |
 
 **SMP configuration** (set in `ble_init.c`):
 

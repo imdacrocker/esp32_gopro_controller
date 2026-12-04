@@ -10,6 +10,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "open_gopro_ble_internal.h"
+#include "camera_manager_ble.h"   /* camera_manager_on_ble_bond_ok */
 #include "shutdown_manager.h"
 
 static const char *TAG = "gopro_ble/pair";
@@ -105,6 +106,10 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
             return;
         }
         ESP_LOGI(TAG, "registered new camera in slot %d conn=%d", slot, conn_handle);
+        if (is_active_pair) {
+            /* Ours to remove if this attempt fails before first pair. */
+            pair_attempt_mark_slot_created();
+        }
 
         /* Carry the advertised name (e.g. "GP50553313") forward as the slot's
          * display name.  Discovery cache holds the value until the next scan. */
@@ -117,6 +122,10 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
     if (is_active_pair) {
         pair_attempt_advance(PAIR_ATTEMPT_PROVISIONING);
     }
+
+    /* Link encrypted: reset the bond-failure streak and clear any re-pair
+     * flag on this slot. */
+    camera_manager_on_ble_bond_ok(addr.val);
 
     gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
     if (!ctx) {

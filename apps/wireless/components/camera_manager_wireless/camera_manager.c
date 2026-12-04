@@ -1,12 +1,14 @@
 #include "camera_manager.h"
 #include "camera_manager_ble.h"   /* ble_addr_t, BLE_HS_CONN_HANDLE_NONE */
 #include "cam_core.h"
+#include "ble_core.h"              /* ble_core_purge_unknown_bonds */
 #include "esp_log.h"
 #include "esp_netif_ip_addr.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <string.h>
+#include <time.h>
 #include <assert.h>
 
 static const char *TAG = "camera_manager";
@@ -44,6 +46,11 @@ typedef struct {
     uint32_t       last_ip;
     bool           is_configured;
     bool           first_pair_complete;
+    /* Appended: re-pair flag (zero in legacy records). */
+    uint8_t        needs_repair;
+    uint8_t        repair_reason;
+    uint16_t       bond_failures;
+    uint32_t       last_bond_fail_time;
 } camera_nv_record_t;
 
 /* Internal per-slot state.
@@ -63,6 +70,13 @@ typedef struct {
     uint32_t          last_ip;
     bool              is_configured;
     bool              first_pair_complete;
+    bool              needs_repair;
+    uint8_t           repair_reason;       /* camera_repair_reason_t */
+    uint16_t          bond_failures;
+    uint32_t          last_bond_fail_time;
+
+    /* RAM only: consecutive NO_RESPONSE failures since the last good link. */
+    uint8_t           no_response_streak;
 
     /* BLE (§7.2) */
     cam_ble_status_t  ble_status;
@@ -497,6 +511,14 @@ static esp_err_t load_slot_from_nvs(int slot)
     sl->last_ip             = rec.last_ip;
     sl->is_configured       = rec.is_configured;
     sl->first_pair_complete = rec.first_pair_complete;
+    sl->needs_repair        = rec.needs_repair != 0;
+    sl->repair_reason       = rec.repair_reason;
+    sl->bond_failures       = rec.bond_failures;
+    sl->last_bond_fail_time = rec.last_bond_fail_time;
+    if (sl->needs_repair) {
+        ESP_LOGW(TAG, "slot %d: flagged as needing re-pair (reason %d, %u failure(s))",
+                 slot, sl->repair_reason, sl->bond_failures);
+    }
     sl->ble_handle          = BLE_HS_CONN_HANDLE_NONE;
     /* Recording intent isn't persisted — cam_core's slot record is
      * zero-initialized at struct allocation, which leaves desired at
@@ -521,6 +543,10 @@ static esp_err_t save_slot_to_nvs(int slot)
         .last_ip             = sl->last_ip,
         .is_configured       = sl->is_configured,
         .first_pair_complete = sl->first_pair_complete,
+        .needs_repair        = sl->needs_repair ? 1 : 0,
+        .repair_reason       = sl->repair_reason,
+        .bond_failures       = sl->bond_failures,
+        .last_bond_fail_time = sl->last_bond_fail_time,
     };
     strncpy(rec.name, sl->name, sizeof(rec.name) - 1);
     memcpy(rec.mac, sl->mac, 6);
@@ -649,6 +675,10 @@ esp_err_t camera_manager_get_slot_info(int slot, camera_slot_info_t *out)
     out->ip_addr             = sl->ip_addr;
     out->first_pair_complete = sl->first_pair_complete;
     out->wifi_associated     = sl->wifi_associated;
+    out->needs_repair        = sl->needs_repair;
+    out->repair_reason       = (camera_repair_reason_t)sl->repair_reason;
+    out->bond_failures       = sl->bond_failures;
+    out->last_bond_fail_time = sl->last_bond_fail_time;
     memcpy(out->mac, sl->mac, 6);
     strncpy(out->name, sl->name, sizeof(out->name) - 1);
     out->name[sizeof(out->name) - 1] = '\0';
@@ -759,6 +789,11 @@ esp_err_t camera_manager_remove_slot(int slot)
         if (was_ready[j]) cam_core_slot_set_ready(j - 1, true);
     }
 
+    /* The camera is no longer known, so its BLE bond is now stale — drop it
+     * (async, on the NimBLE host task) so removed cameras don't fill the
+     * bond store and block pairing new ones. */
+    ble_core_purge_unknown_bonds();
+
     ESP_LOGI(TAG, "slot %d: removed; %d slot(s) remain", slot, s_slot_count);
     return ESP_OK;
 }
@@ -854,6 +889,95 @@ bool camera_manager_is_known_ble_addr(ble_addr_t addr)
     return camera_manager_find_by_mac(addr.val) >= 0;
 }
 
+bool camera_manager_should_reconnect_ble_addr(ble_addr_t addr)
+{
+    int slot = camera_manager_find_by_mac(addr.val);
+    if (slot < 0) return false;
+    lock();
+    bool ok = !s_slots[slot].needs_repair;
+    unlock();
+    return ok;
+}
+
+static const char *repair_reason_str(uint8_t r)
+{
+    switch (r) {
+    case CAMERA_REPAIR_KEY_REJECTED: return "camera rejected stored key";
+    case CAMERA_REPAIR_NO_RESPONSE:  return "camera did not answer encryption request";
+    default:                         return "none";
+    }
+}
+
+void camera_manager_on_ble_bond_failed(ble_addr_t addr,
+                                       ble_core_bond_fail_reason_t reason)
+{
+    int slot = camera_manager_find_by_mac(addr.val);
+    if (slot < 0) return;
+
+    camera_repair_reason_t r = (reason == BLE_CORE_BOND_FAIL_KEY_REJECTED)
+                               ? CAMERA_REPAIR_KEY_REJECTED
+                               : CAMERA_REPAIR_NO_RESPONSE;
+    lock();
+    camera_slot_t *sl = &s_slots[slot];
+    if (!sl->first_pair_complete) {
+        unlock();   /* still in the add-camera flow — pair_attempt reports it */
+        return;
+    }
+
+    sl->bond_failures++;
+    sl->last_bond_fail_time = (uint32_t)time(NULL);
+    bool flag_now = false;
+    if (r == CAMERA_REPAIR_KEY_REJECTED) {
+        flag_now = true;
+    } else if (++sl->no_response_streak >= CAMERA_REPAIR_NO_RESPONSE_THRESHOLD) {
+        flag_now = true;
+    }
+    bool newly_flagged = flag_now && !sl->needs_repair;
+    if (flag_now) {
+        sl->needs_repair  = true;
+        sl->repair_reason = (uint8_t)r;
+    }
+    uint16_t total  = sl->bond_failures;
+    uint8_t  streak = sl->no_response_streak;
+    bool     flagged = sl->needs_repair;
+    esp_err_t err = (sl->model != CAMERA_MODEL_UNKNOWN) ? save_slot_to_nvs(slot) : ESP_OK;
+    unlock();
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "slot %d: NVS save of bond-failure state failed: %s",
+                 slot, esp_err_to_name(err));
+    }
+    ESP_LOGW(TAG, "slot %d: bond failure — %s (streak %u, total %u)%s",
+             slot, repair_reason_str(r), streak, total,
+             newly_flagged ? " — FLAGGED: needs re-pair, auto-reconnect paused"
+                           : flagged ? " — already flagged" : "");
+}
+
+void camera_manager_on_ble_bond_ok(const uint8_t mac[6])
+{
+    int slot = camera_manager_find_by_mac(mac);
+    if (slot < 0) return;
+
+    lock();
+    camera_slot_t *sl = &s_slots[slot];
+    sl->no_response_streak = 0;
+    bool was_flagged = sl->needs_repair;
+    esp_err_t err = ESP_OK;
+    if (was_flagged) {
+        sl->needs_repair  = false;
+        sl->repair_reason = CAMERA_REPAIR_NONE;
+        if (sl->model != CAMERA_MODEL_UNKNOWN) err = save_slot_to_nvs(slot);
+    }
+    unlock();
+
+    if (was_flagged) {
+        ESP_LOGI(TAG, "slot %d: link encrypted — re-pair flag cleared", slot);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "slot %d: NVS save failed: %s", slot, esp_err_to_name(err));
+    }
+}
+
 bool camera_manager_has_disconnected_cameras(void)
 {
     /* `requires_ble` lives in cam_core; everything else (`is_configured`,
@@ -867,6 +991,7 @@ bool camera_manager_has_disconnected_cameras(void)
     for (int i = 0; i < s_slot_count; i++) {
         camera_slot_t *sl = &s_slots[i];
         if (sl->is_configured &&
+            !sl->needs_repair &&   /* flagged slots are not auto-reconnected */
             sl->ble_status != CAM_BLE_CONNECTED &&
             sl->ble_status != CAM_BLE_READY &&
             cam_core_slot_requires_ble(i)) {

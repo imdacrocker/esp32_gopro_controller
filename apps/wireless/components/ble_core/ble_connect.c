@@ -1,5 +1,6 @@
 #include "ble_core_internal.h"
 
+#include "sdkconfig.h"
 #include "nimble/nimble_port.h"
 #include "host/ble_hs.h"
 #include "host/ble_gap.h"
@@ -16,6 +17,10 @@ static const char *TAG = "ble_core";
    with headroom to spare. */
 #define NOTIFY_BUF_SIZE 517
 
+/* How long a reconnect to a bonded peer may stay unencrypted before it is
+   reported as BLE_CORE_BOND_FAIL_NO_RESPONSE and dropped. */
+#define BLE_CORE_ENC_TIMEOUT_MS 15000
+
 /* ---------------------------------------------------------------------------
  * Helpers
  * -------------------------------------------------------------------------*/
@@ -28,6 +33,97 @@ static bool is_bond_invalid_error(int status)
 {
     return status == BLE_HS_HCI_ERR(BLE_ERR_AUTH_FAIL)   ||
            status == BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING);
+}
+
+/* ---------------------------------------------------------------------------
+ * Encryption-timeout guard
+ *
+ * When a bonded camera reconnects, ble_gap_security_initiate() asks it to
+ * resume encryption with the stored key.  If the camera never answers, no
+ * ENC_CHANGE event ever arrives and the link would sit unencrypted
+ * indefinitely.  One callout per connection catches that: it is armed on
+ * CONNECT for peers with a stored bond and stopped on ENC_CHANGE or
+ * DISCONNECT.  If it fires, the failure is reported and the link dropped.
+ * First-time pairing (no bond yet) is not guarded here — pair_attempt has
+ * its own watchdog for that.
+ * -------------------------------------------------------------------------*/
+typedef struct {
+    struct ble_npl_callout co;
+    uint16_t               conn_handle;
+    ble_addr_t             addr;
+    bool                   armed;
+} enc_guard_t;
+
+static enc_guard_t s_enc_guards[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
+
+static void report_bond_failed(ble_addr_t addr, ble_core_bond_fail_reason_t reason)
+{
+    ESP_LOGW(TAG, "bond failed for %02x:%02x:%02x:%02x:%02x:%02x: %s",
+             addr.val[5], addr.val[4], addr.val[3],
+             addr.val[2], addr.val[1], addr.val[0],
+             reason == BLE_CORE_BOND_FAIL_KEY_REJECTED ? "key rejected"
+                                                       : "no response");
+    if (g_cbs.on_bond_failed) {
+        g_cbs.on_bond_failed(addr, reason);
+    }
+}
+
+static void enc_guard_fire(struct ble_npl_event *ev)
+{
+    enc_guard_t *g = ble_npl_event_get_arg(ev);
+    if (!g->armed) return;
+    g->armed = false;
+
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(g->conn_handle, &desc) != 0 || desc.sec_state.encrypted) {
+        return;   /* link already gone, or encrypted after all */
+    }
+    ESP_LOGW(TAG, "encryption not established within %d ms: handle=%u — terminating",
+             BLE_CORE_ENC_TIMEOUT_MS, g->conn_handle);
+    report_bond_failed(g->addr, BLE_CORE_BOND_FAIL_NO_RESPONSE);
+    ble_gap_terminate(g->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+}
+
+void ble_core_enc_guard_init(void)
+{
+    for (int i = 0; i < (int)ARRAY_SIZE(s_enc_guards); i++) {
+        s_enc_guards[i].armed = false;
+        ble_npl_callout_init(&s_enc_guards[i].co, nimble_port_get_dflt_eventq(),
+                             enc_guard_fire, &s_enc_guards[i]);
+    }
+}
+
+static void enc_guard_arm(uint16_t conn_handle, ble_addr_t addr)
+{
+    for (int i = 0; i < (int)ARRAY_SIZE(s_enc_guards); i++) {
+        enc_guard_t *g = &s_enc_guards[i];
+        if (g->armed) continue;
+        g->conn_handle = conn_handle;
+        g->addr        = addr;
+        g->armed       = true;
+        ble_npl_callout_reset(&g->co, ble_npl_time_ms_to_ticks32(BLE_CORE_ENC_TIMEOUT_MS));
+        return;
+    }
+    ESP_LOGW(TAG, "no free encryption guard for handle=%u", conn_handle);
+}
+
+static void enc_guard_stop(uint16_t conn_handle)
+{
+    for (int i = 0; i < (int)ARRAY_SIZE(s_enc_guards); i++) {
+        enc_guard_t *g = &s_enc_guards[i];
+        if (g->armed && g->conn_handle == conn_handle) {
+            g->armed = false;
+            ble_npl_callout_stop(&g->co);
+        }
+    }
+}
+
+static bool peer_has_bond(const ble_addr_t *peer)
+{
+    struct ble_store_key_sec   key = { 0 };
+    struct ble_store_value_sec val;
+    key.peer_addr = *peer;
+    return ble_store_read_peer_sec(&key, &val) == 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -49,6 +145,11 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
             /* Only deliver the callback if we can resolve the descriptor —
                guards against a garbage peer_id_addr if the conn vanished. */
             if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
+                /* Reconnect to a bonded peer: guard against the camera never
+                   answering the encryption request. */
+                if (peer_has_bond(&desc.peer_id_addr)) {
+                    enc_guard_arm(event->connect.conn_handle, desc.peer_id_addr);
+                }
                 if (g_cbs.on_connected) {
                     g_cbs.on_connected(event->connect.conn_handle, desc.peer_id_addr);
                 }
@@ -58,7 +159,16 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
             }
             /* Immediately attempt to resume encryption using stored LTK,
                or begin first-time SMP pairing if no bond exists. */
-            ble_gap_security_initiate(event->connect.conn_handle);
+            int sec_rc = ble_gap_security_initiate(event->connect.conn_handle);
+            if (sec_rc != 0 && sec_rc != BLE_HS_EALREADY) {
+                /* No ENC_CHANGE event follows a failed initiate, so the link
+                   would sit unencrypted until something times out.  Drop it
+                   now so the failure surfaces immediately. */
+                ESP_LOGW(TAG, "security initiate failed: handle=%u rc=%d — terminating",
+                         event->connect.conn_handle, sec_rc);
+                ble_gap_terminate(event->connect.conn_handle,
+                                  BLE_ERR_REM_USER_CONN_TERM);
+            }
         } else {
             ESP_LOGW(TAG, "connect failed: status=%d", event->connect.status);
             start_scan_if_needed();
@@ -70,6 +180,7 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "disconnected: handle=%u reason=%d",
                  event->disconnect.conn.conn_handle,
                  event->disconnect.reason);
+        enc_guard_stop(event->disconnect.conn.conn_handle);
         /* Fire callback while conn_handle is still valid so the higher layer
            can look up the slot by handle before clearing it. */
         if (g_cbs.on_disconnected) {
@@ -83,6 +194,7 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
 
     /* ---------------------------------------------------------------------- */
     case BLE_GAP_EVENT_ENC_CHANGE:
+        enc_guard_stop(event->enc_change.conn_handle);
         if (event->enc_change.status == 0) {
             ESP_LOGI(TAG, "encrypted: handle=%u", event->enc_change.conn_handle);
             if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0) {
@@ -100,8 +212,12 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
                 /* Key mismatch — purge bond so the next connection performs
                    fresh SMP pairing rather than re-failing with stale keys. */
                 if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0) {
-                    ble_gap_unpair(&desc.peer_id_addr);
+                    ble_addr_t peer = desc.peer_id_addr;
+                    ble_gap_unpair(&peer);
                     ESP_LOGW(TAG, "stale bond deleted (key mismatch)");
+                    /* Tell the app so it can flag the camera for re-pair.
+                       The camera slot itself is never removed here. */
+                    report_bond_failed(peer, BLE_CORE_BOND_FAIL_KEY_REJECTED);
                 }
             }
             /* Otherwise: bond preserved; the subsequent
@@ -111,8 +227,9 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
 
     /* ---------------------------------------------------------------------- */
     case BLE_GAP_EVENT_REPEAT_PAIRING:
-        /* Camera has a bond but the ESP32 does not (e.g. after NVS erase).
-           Delete the camera's stale entry so NimBLE retries fresh pairing. */
+        /* The ESP32 still has a bond for this peer, but the camera is asking
+           to pair again (it lost its keys, e.g. after a camera-side reset).
+           Delete our stale bond so NimBLE retries with fresh pairing. */
         if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
             ble_gap_unpair(&desc.peer_id_addr);
         }
@@ -141,14 +258,19 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
 }
 
 /* ---------------------------------------------------------------------------
- * ble_core_purge_unknown_bonds
+ * ble_core_purge_unknown_bonds — runs on the NimBLE host task
  *
- * Must be called before ble_core_init().  Walks the NimBLE peer-security
- * store and deletes any bond not in keep[].
+ * Deletes every bond whose peer is_known_addr() does not recognise.  Matching
+ * is by address value (is_known_addr ignores the address type), so no
+ * address type needs to be persisted alongside the camera record.
  * -------------------------------------------------------------------------*/
-void ble_core_purge_unknown_bonds(const ble_addr_t keep[], int keep_count)
+void ble_core_purge_unknown_bonds_now(void)
 {
-    ble_addr_t bonded[CONFIG_BT_NIMBLE_MAX_CONNECTIONS + 1];
+    if (!g_cbs.is_known_addr) {
+        return;   /* no way to tell known from stale — keep everything */
+    }
+
+    ble_addr_t bonded[CONFIG_BT_NIMBLE_MAX_BONDS];
     int        bond_count = 0;
 
     int rc = ble_store_util_bonded_peers(bonded, &bond_count,
@@ -158,20 +280,44 @@ void ble_core_purge_unknown_bonds(const ble_addr_t keep[], int keep_count)
         return;
     }
 
+    int purged = 0;
     for (int i = 0; i < bond_count; i++) {
-        bool known = false;
-        for (int j = 0; j < keep_count; j++) {
-            if (bonded[i].type == keep[j].type &&
-                memcmp(bonded[i].val, keep[j].val, sizeof(bonded[i].val)) == 0) {
-                known = true;
-                break;
-            }
+        if (g_cbs.is_known_addr(bonded[i])) {
+            continue;
         }
-        if (!known) {
-            ESP_LOGI(TAG, "purging unknown bond");
-            ble_gap_unpair(&bonded[i]);
-        }
+        ESP_LOGI(TAG, "purging bond for unknown peer %02x:%02x:%02x:%02x:%02x:%02x",
+                 bonded[i].val[5], bonded[i].val[4], bonded[i].val[3],
+                 bonded[i].val[2], bonded[i].val[1], bonded[i].val[0]);
+        /* Also terminates the link if this peer happens to be connected. */
+        ble_gap_unpair(&bonded[i]);
+        purged++;
     }
+
+    ESP_LOGI(TAG, "bond store: %d bond(s), %d purged, capacity %d",
+             bond_count, purged, CONFIG_BT_NIMBLE_MAX_BONDS);
+}
+
+static void do_purge_unknown_bonds(struct ble_npl_event *ev)
+{
+    ble_core_purge_unknown_bonds_now();
+    ble_npl_event_deinit(ev);
+    free(ev);
+}
+
+void ble_core_purge_unknown_bonds(void)
+{
+    /* Before init there is no event queue — and nothing to purge yet: the
+     * store is loaded during init and on_sync purges it then. */
+    if (!g_port_initialized) {
+        return;
+    }
+    struct ble_npl_event *ev = calloc(1, sizeof(*ev));
+    if (!ev) {
+        ESP_LOGW(TAG, "purge: event alloc failed");
+        return;
+    }
+    ble_npl_event_init(ev, do_purge_unknown_bonds, NULL);
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), ev);
 }
 
 /* ---------------------------------------------------------------------------

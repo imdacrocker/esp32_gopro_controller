@@ -92,6 +92,8 @@ static int scan_event_cb(struct ble_gap_event *event, void *arg)
             if (!s_connecting &&
                 g_cbs.is_known_addr &&
                 g_cbs.is_known_addr(event->disc.addr) &&
+                !(g_cbs.should_reconnect &&
+                  !g_cbs.should_reconnect(event->disc.addr)) &&
                 !(g_cbs.is_shutdown_active && g_cbs.is_shutdown_active())) {
 
                 s_connecting = true;
