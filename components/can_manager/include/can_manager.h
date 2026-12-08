@@ -63,8 +63,17 @@ typedef struct {
 void can_manager_register_callbacks(const can_manager_callbacks_t *cbs);
 
 /*
+ * Initialize the UTC/clock store ONLY: timezone offset, the UTC mutex, and the
+ * NVS-restored time anchor. No TWAI hardware is touched. Variants without a CAN
+ * transceiver (e.g. the wired/USB app) call this so the manual time-set and
+ * camera time-sync paths work standalone. Idempotent; can_manager_init() calls
+ * it internally, so callers that run the full init must NOT also call this.
+ */
+void can_manager_utc_init(void);
+
+/*
  * Start the TWAI driver, RX task, TX timer, and 5 s watchdog.
- * Load timezone offset from NVS.
+ * Load timezone offset from NVS (via can_manager_utc_init()).
  * Must be called after cam_core_init() (and after camera_manager_init()
  * in the wireless app, which is what invokes cam_core_init()).
  */

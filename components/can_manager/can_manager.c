@@ -630,11 +630,13 @@ void can_manager_register_callbacks(const can_manager_callbacks_t *cbs)
     s_cbs = *cbs;
 }
 
-void can_manager_init(void)
+void can_manager_utc_init(void)
 {
+    if (s_utc_mutex) {
+        return;  /* already initialized (idempotent) */
+    }
+
     load_tz_offset();
-    load_bitrate();
-    load_channels();
 
     s_utc_mutex = xSemaphoreCreateMutex();
     configASSERT(s_utc_mutex);
@@ -643,6 +645,13 @@ void can_manager_init(void)
      * is marked valid but NOT session-synced — live sync flag flips only on
      * a real 0x602 frame or a manual web-UI set this session. */
     load_utc_from_nvs();
+}
+
+void can_manager_init(void)
+{
+    can_manager_utc_init();
+    load_bitrate();
+    load_channels();
 
     s_rx_queue = xQueueCreate(RX_QUEUE_DEPTH, sizeof(can_rx_item_t));
     configASSERT(s_rx_queue);
@@ -763,6 +772,13 @@ esp_err_t can_manager_set_manual_utc_ms(uint64_t utc_ms)
 {
     if (utc_ms < UTC_MIN_VALID_MS) {
         return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Variants without a CAN bus (e.g. the wired/USB app) never run
+     * can_manager_init(), so the mutex and UTC anchor are uninitialized.
+     * Mirror the guard in can_manager_get_utc_ms()/_utc_is_session_synced(). */
+    if (!s_utc_mutex) {
+        return ESP_ERR_INVALID_STATE;
     }
 
     xSemaphoreTake(s_utc_mutex, portMAX_DELAY);

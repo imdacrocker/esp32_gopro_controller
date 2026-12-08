@@ -136,10 +136,14 @@ void app_main(void)
         .on_shutdown_request_arg  = NULL,
     };
     can_manager_register_callbacks(&can_cbs);
-    /* TEMPORARY: CAN disabled — dev board has no CAN transceiver, so the TWAI
-     * controller hits bus-off immediately and loops on recovery. Re-enable
-     * (uncomment) once the custom board with a transceiver is available. */
+    /* TEMPORARY: CAN/TWAI bus disabled — dev board has no CAN transceiver, so
+     * the TWAI controller hits bus-off immediately and loops on recovery.
+     * Re-enable the full init (can_manager_init) once the custom board with a
+     * transceiver is available. Until then we still bring up the UTC/clock
+     * store (no hardware) so the web-UI manual time-set and camera time-sync
+     * paths work. */
     (void)can_cbs;
+    can_manager_utc_init();
     /* can_manager_init(); */
 
     ESP_LOGI(TAG, "wired controller boot complete — USB host up, awaiting camera");

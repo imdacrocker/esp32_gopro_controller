@@ -33,6 +33,9 @@ set(OGP_HTTP_DIR  "${REPO_ROOT}/components/opengopro_http_api")
 set(OGP_HTTP_INC  "${OGP_HTTP_DIR}/include")
 set(GPC_HTTP_DIR  "${REPO_ROOT}/components/gpcontrol_http_api")
 set(GPC_HTTP_INC  "${GPC_HTTP_DIR}/include")
+# Wired-USB driver: cmdmap header + source live at the component root (internal,
+# not under include/), so this test points directly at the component dir.
+set(GOPRO_USB_DIR "${REPO_ROOT}/apps/wired/components/gopro_usb")
 
 enable_testing()
 
@@ -74,3 +77,9 @@ add_host_test(test_gpcontrol_http_api
     "${GPC_HTTP_DIR}/control.c"
     "${GPC_HTTP_DIR}/query.c"
     "${GPC_HTTP_DIR}/settings.c")
+
+add_host_test(test_gopro_usb_cmdmap
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_gopro_usb_cmdmap.c"
+    "${GOPRO_USB_DIR}/gopro_usb_cmdmap.c")
+# cmdmap.h sits at the gopro_usb component root, not in an include/ dir.
+target_include_directories(test_gopro_usb_cmdmap PRIVATE "${GOPRO_USB_DIR}")

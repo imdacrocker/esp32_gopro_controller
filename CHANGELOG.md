@@ -90,6 +90,16 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   `SetDateTime` is now logged — a rejection appears as a warning instead of a
   `DEBUG`-only line. Wi-Fi RC and wired cameras use a separate HTTP path and
   were not affected.
+- **Wired: manual time-set no longer crashes, and the camera clock only updates
+  from a trusted UTC.** Posting a time from the web UI on the wired variant
+  asserted (NULL UTC mutex) because the variant disables the CAN bus, and
+  `can_manager_init()` — which creates the mutex and loads the time anchor — was
+  never called. The UTC/clock store now initializes independently of the TWAI
+  hardware (new `can_manager_utc_init()`), and `can_manager_set_manual_utc_ms()`
+  guards against an uninitialized store. Separately, the camera is no longer
+  sent a stale NVS-restored time on connect: `gopro_usb` now pushes SetDateTime
+  only when UTC was live-synced this session by a 0x602 CAN frame or a web-UI
+  set.
 - **OTA: a failed re-upload could leave a stale "upload succeeded" flag.**
   The app/UI upload handlers now clear their success flag at the start of each
   attempt, before the inactive partition is erased. Previously, retrying an
