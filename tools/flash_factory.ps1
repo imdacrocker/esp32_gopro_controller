@@ -25,7 +25,7 @@
 #   <repo>\apps\recovery\
 #
 # Requires the IDF environment to be sourced first:
-#   & 'C:\esp\v6.0.1\esp-idf\export.ps1'
+#   & 'C:\esp\v6.1.1\esp-idf\export.ps1'
 #
 # Serial port auto-detected by USB VID/PID — pass -port COMn to override.
 

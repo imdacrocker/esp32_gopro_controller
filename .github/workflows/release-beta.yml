@@ -68,14 +68,14 @@ jobs:
       - name: Build ${{ matrix.variant }} app
         uses: espressif/esp-idf-ci-action@v1
         with:
-          esp_idf_version: v6.0.1
+          esp_idf_version: v6.1.1
           target: esp32s3
           path: apps/${{ matrix.variant }}
 
       - name: Build recovery app (variant-stamped)
         uses: espressif/esp-idf-ci-action@v1
         with:
-          esp_idf_version: v6.0.1
+          esp_idf_version: v6.1.1
           target: esp32s3
           path: apps/recovery
 

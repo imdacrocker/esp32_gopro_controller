@@ -37,7 +37,7 @@
 # for full board provisioning.
 #
 # Requires the IDF environment to be sourced first:
-#   & 'C:\esp\v6.0.1\esp-idf\export.ps1'
+#   & 'C:\esp\v6.1.1\esp-idf\export.ps1'
 
 param(
     [Parameter(Position=0)] [string]$cmd = "all",
@@ -136,7 +136,7 @@ function Stamp-ProductVariant {
 function Build {
     Stamp-ProductVariant
     # Force __DATE__/__TIME__ in esp_app_desc to refresh every build.
-    # ESP-IDF v6.0.1's esp_app_format/CMakeLists.txt has no force-rebuild
+    # ESP-IDF's esp_app_format/CMakeLists.txt has no force-rebuild
     # rule on esp_app_desc.c, so incremental builds reuse the cached .obj
     # and the embedded compile timestamp stays stale — defeating the
     # "Built" row in the web UI as a flash-took-effect signal.
