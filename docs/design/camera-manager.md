@@ -2409,7 +2409,7 @@ The following are explicitly NOT in the unit test plan — they are validated ma
 ## 24. Open Items
 
 The following will be designed in subsequent sessions:
-- **Live telemetry:** Battery percentage, storage remaining, and other camera-reported values. Will be polled via the same BLE Query channel mechanism as the recording-status poll (`GetStatusValue` with additional status IDs), cached in the slot, and added to `camera_slot_info_t`.
+- **Live telemetry:** Battery percentage, storage remaining, and other camera-reported values. Will be polled via the same BLE Query channel mechanism as the recording-status poll (`GetStatusValue` with additional status IDs), cached in the slot, and added to `camera_slot_info_t`. **Designed in [`camera-telemetry.md`](camera-telemetry.md)** (battery level, charging state, and SD-card space/health for BLE cameras, broadcast on two new CAN channels) — not yet implemented.
 - **Pre-Hero 9 BLE control:** Hero6, Hero7, Hero8 are enumerated in `gopro_model_uses_ble_control()` and use the legacy wireless/pair/complete handshake (see §5.3–5.4). Hero7 is verified on hardware (firmware HD7.01.01.90.71); Hero6 and Hero8 are listed on the assumption they share the same legacy pairing model — verify on hardware and adjust the predicate if not. Hero5 is reportedly functional but currently absent pending verification.
 - **Additional `gopro_model.h` capability helpers:** Further behavioral differences (BLE feature support per generation, status poll intervals, etc.) documented as cameras are tested.
 
