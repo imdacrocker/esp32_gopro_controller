@@ -101,7 +101,7 @@ $ui      = Join-Path $proj "build\storage.bin"   # variant-app only
 
 # USB-flash offset: variant app goes to ota_0, recovery to factory. Offsets
 # come from partitions.csv (shared by all apps), so they're variant-agnostic.
-$usbOffset = if ($App -eq "recovery") { "0x20000" } else { "0xE0000" }
+$usbOffset = if ($App -eq "recovery") { "0x20000" } else { "0x120000" }
 
 function Stamp-ProductVariant {
     # Stamp CONFIG_PRODUCT_VARIANT into the relevant sdkconfig.defaults so

@@ -108,10 +108,13 @@ jobs:
 
       - name: Merge factory image
         # One-shot image flashable at 0x0 — what ESP Launchpad and
-        # flash_factory.ps1 consume for fresh-board provisioning. Layout
-        # mirrors partitions.csv; the stamped ota_data_initial.bin above
-        # makes the device land in the variant app on first boot (factory
-        # recovery still serves as the bootloader's failsafe).
+        # flash_factory.ps1 consume for fresh-board provisioning. Offsets
+        # come from partitions.csv and must be kept in step with it and with
+        # flash_factory.ps1. The stamped ota_data_initial.bin above makes the
+        # device land in the variant app on first boot (factory recovery
+        # still serves as the bootloader's failsafe). The `assets` partition
+        # at 0x5A0000 is deliberately absent: it carries large static data
+        # shipped by its own OTA asset update, not in the factory image.
         run: |
           python -m pip install --quiet esptool
           python -m esptool --chip esp32s3 merge-bin \
@@ -121,8 +124,8 @@ jobs:
             0x008000 apps/${{ matrix.variant }}/build/partition_table/partition-table.bin \
             0x00F000 release/ota_data_initial.bin \
             0x020000 apps/recovery/build/esp32_gopro_canbus_recovery.bin \
-            0x0E0000 apps/${{ matrix.variant }}/build/esp32_gopro_canbus_${{ matrix.variant }}.bin \
-            0x290000 apps/${{ matrix.variant }}/build/storage.bin
+            0x120000 apps/${{ matrix.variant }}/build/esp32_gopro_canbus_${{ matrix.variant }}.bin \
+            0x520000 apps/${{ matrix.variant }}/build/storage.bin
 
       - name: Create immutable release
         # Prerelease=true until release-promote.yml flips it to stable.

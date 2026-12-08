@@ -124,10 +124,12 @@ python "$PSScriptRoot\release\make_factory_otadata.py" `
 #   0x000000  bootloader.bin
 #   0x008000  partition-table.bin
 #   0x00F000  ota_data_initial.bin   — stamped above to select ota_0
-#   0x020000  recovery (factory)     — 768 KB
-#   0x0E0000  variant app (ota_0)    — 1.69 MB
-#   0x290000  storage (LittleFS)     — 3 MB
-#   0x590000  ota_1                  — left blank, populated on first OTA
+#   0x020000  recovery (factory)     — 1 MB
+#   0x120000  variant app (ota_0)    — 2 MB
+#   0x320000  ota_1                  — left blank, populated on first OTA
+#   0x520000  storage (LittleFS)     — 512 KB
+#   0x5A0000  assets (LittleFS)      — 1.75 MB, static data; not written here
+#                                      (ships via its own OTA asset update)
 Write-Host "Merging factory image -> $factory"
 python -m esptool --chip esp32s3 merge-bin `
     -o $factory `
@@ -136,8 +138,8 @@ python -m esptool --chip esp32s3 merge-bin `
     0x008000 (Join-Path $appBld "partition_table\partition-table.bin") `
     0x00F000 (Join-Path $appBld "ota_data_initial.bin") `
     0x020000 (Join-Path $recBld "esp32_gopro_canbus_recovery.bin") `
-    0x0E0000 $appBin `
-    0x290000 (Join-Path $appBld "storage.bin")
+    0x120000 $appBin `
+    0x520000 (Join-Path $appBld "storage.bin")
 
 $p = Resolve-Port
 Write-Host "Flashing $p ..."
