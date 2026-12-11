@@ -37,12 +37,12 @@ Shared code lives in top-level `components/`; per-app code in `apps/<x>/componen
 ```
 
 `dev.ps1` **auto-sources the IDF environment** (`Ensure-IdfEnv`): if `idf.py`
-isn't on PATH it sources `C:\esp\v6.0.1\esp-idf\export.ps1` for you. Override the
+isn't on PATH it sources `C:\esp\v6.1.1\esp-idf\export.ps1` for you. Override the
 location with `$env:IDF_EXPORT_PS1` if IDF moves. This is why a fresh shell can
 build with zero setup — don't manually source export.ps1 before calling dev.ps1.
 
 If you ever need a raw `idf.py` outside the wrapper, source the env first:
-`& 'C:\esp\v6.0.1\esp-idf\export.ps1'`.
+`& 'C:\esp\v6.1.1\esp-idf\export.ps1'`.
 
 ## Host-side unit tests (no hardware)
 
