@@ -36,6 +36,23 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Assert-LastExitCode {
+    # Native commands (idf.py, esptool, python) report failure ONLY through
+    # $LASTEXITCODE. A non-zero exit neither stops the script nor trips
+    # $ErrorActionPreference above — that governs PowerShell errors, not
+    # process exit codes. Without this check the script ran straight on to
+    # print "Factory provisioning complete" after esptool had failed to open
+    # the serial port, so a run that wrote nothing to the board looked like a
+    # success. Call this after every external command.
+    param([Parameter(Mandatory)] [string]$What)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ""
+        Write-Host "ERROR: $What failed (exit code $LASTEXITCODE)." -ForegroundColor Red
+        Write-Host "Aborting -- the board has NOT been provisioned." -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+}
+
 # Auto-detect the ESP32 serial port by USB VID/PID — same matcher used by
 # dev.ps1 (and by the ESP-IDF VS Code extension under the hood). Covers the
 # ESP32-S3 native USB-JTAG/Serial device plus the two USB-UART bridges
@@ -108,8 +125,10 @@ Stamp-ProductVariant
 
 Write-Host "Building $Product app: $appProj"
 idf.py -C $appProj build
+Assert-LastExitCode "Building the $Product app"
 Write-Host "Building recovery:     $recProj"
 idf.py -C $recProj build
+Assert-LastExitCode "Building the recovery app"
 
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
@@ -119,6 +138,7 @@ if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out
 Write-Host "Stamping ota_data_initial.bin to select ota_0"
 python "$PSScriptRoot\release\make_factory_otadata.py" `
     (Join-Path $appBld "ota_data_initial.bin")
+Assert-LastExitCode "Stamping ota_data_initial.bin"
 
 # Partition layout (see partitions.csv at repo root):
 #   0x000000  bootloader.bin
@@ -140,10 +160,12 @@ python -m esptool --chip esp32s3 merge-bin `
     0x020000 (Join-Path $recBld "esp32_gopro_canbus_recovery.bin") `
     0x120000 $appBin `
     0x520000 (Join-Path $appBld "storage.bin")
+Assert-LastExitCode "Merging the factory image"
 
 $p = Resolve-Port
 Write-Host "Flashing $p ..."
 python -m esptool --chip esp32s3 -p $p -b 921600 write-flash 0x0 $factory
+Assert-LastExitCode "Flashing $p"
 
 Write-Host ""
 Write-Host "Factory provisioning complete ($Product). Power-cycle the board."
