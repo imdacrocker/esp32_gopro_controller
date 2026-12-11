@@ -52,11 +52,11 @@ $ErrorActionPreference = "Stop"
 # Make builds work from any fresh shell. Each PowerShell invocation starts
 # clean (no persisted env), so idf.py is usually not on PATH. If it's missing,
 # source the IDF export script ourselves instead of failing. Override the IDF
-# location with $env:IDF_EXPORT_PS1 if it ever moves off C:\esp\v6.0.1.
+# location with $env:IDF_EXPORT_PS1 if it ever moves off C:\esp\v6.1.1.
 function Ensure-IdfEnv {
     if (Get-Command idf.py -ErrorAction SilentlyContinue) { return }
     $export = if ($env:IDF_EXPORT_PS1) { $env:IDF_EXPORT_PS1 } `
-              else { "C:\esp\v6.0.1\esp-idf\export.ps1" }
+              else { "C:\esp\v6.1.1\esp-idf\export.ps1" }
     if (-not (Test-Path $export)) {
         throw "idf.py not on PATH and IDF export script not found at $export. " +
               "Set `$env:IDF_EXPORT_PS1 to your esp-idf\export.ps1, or source it manually."
