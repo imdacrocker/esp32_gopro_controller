@@ -71,4 +71,22 @@ CONFIG_LOG_RING_SIZE_KB=64
 CONFIG_ESP_WIFI_RX_IRAM_OPT=y
 CONFIG_TWAI_ISR_IN_IRAM=y
 
+# ---- PSRAM (ESP32-S3-WROOM-1 N8R8: 8 MB quad flash + 8 MB OCTAL PSRAM) ----
+#
+# Octal PSRAM uses GPIO33-37 for the extra MSPI data lines. Those are not
+# exposed on the N8R8 module, and this project only drives GPIO6/7 (CAN) plus
+# the fixed native-USB pins, so there is no pin conflict.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# CAPS_ALLOC, not MALLOC: PSRAM is reachable only via an explicit
+# heap_caps_malloc(..., MALLOC_CAP_SPIRAM). Plain malloc() keeps returning
+# internal DRAM exactly as it does today, so no existing BLE / WiFi / httpd
+# allocation silently moves to slower, non-DMA-capable memory. Features that
+# want the big heap ask for it by name (e.g. the timezone database — see
+# docs/design/auto-timezone.md §5.4).
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+
 CONFIG_PRODUCT_VARIANT="wireless"
