@@ -128,6 +128,7 @@ static const char *CHANNEL_JSON_KEYS[CAN_CH_COUNT] = {
     [CAN_CH_CAM_STATUS]    = "cam_status",
     [CAN_CH_GPS_UTC]       = "gps_utc",
     [CAN_CH_SHUTDOWN_REQ]  = "shutdown_req",
+    [CAN_CH_CAM_TELEMETRY] = "cam_telemetry",
 };
 
 static cJSON *build_can_response(void)
@@ -247,7 +248,8 @@ static esp_err_t handler_post_can(httpd_req_t *req)
 {
     if (reject_if_shutting_down(req) != ESP_OK) return ESP_FAIL;
 
-    /* Generous buffer for the full-shape body (~200 bytes when pretty-printed). */
+    /* Generous buffer for the full-shape body (~250 bytes when pretty-printed
+     * with all CAN_CH_COUNT channels present). */
     char body[512];
     if (read_body(req, body, sizeof(body)) < 0) return ESP_FAIL;
 
@@ -304,15 +306,53 @@ static esp_err_t handler_post_can(httpd_req_t *req)
     }
     cJSON_Delete(root);
 
-    /* §5.6 — collision check on the merged set.  Cross-IDE same-ID collision
-     * is intentional (see design §8.6); compare (extended, id) as a tuple. */
+    /*
+     * Span-aware range check, before the collision check so the user gets the
+     * specific reason.  CAN_CH_CAM_TELEMETRY is a base owning
+     * can_manager_channel_span() consecutive ids, so a base near the top of
+     * the id space is invalid even though the base itself is a legal
+     * identifier (camera-telemetry.md §6.2).
+     */
+    for (int i = 0; i < CAN_CH_COUNT; i++) {
+        uint8_t span = can_manager_channel_span((can_channel_id_t)i);
+        if (span <= 1) continue;
+        uint32_t limit = merged[i].extended ? 0x1FFFFFFFu : 0x7FFu;
+        if (merged[i].id + (uint32_t)span - 1u > limit) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "%s: base 0x%X leaves no room for its %u-id block "
+                     "(max base 0x%X)",
+                     CHANNEL_JSON_KEYS[i], (unsigned)merged[i].id,
+                     (unsigned)span, (unsigned)(limit - span + 1u));
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
+            return ESP_FAIL;
+        }
+    }
+
+    /*
+     * §5.6 — collision check on the merged set.  Cross-IDE same-ID collision
+     * is intentional (see design §8.6); compare (extended, id) as a tuple.
+     *
+     * Compares RANGES, not single ids: the telemetry channel occupies a whole
+     * block, so a cam_status of 0x612 against a telemetry base of 0x610 is a
+     * genuine collision that an id-equality test would wave through, and the
+     * frames would then fight over the identifier on the bus.
+     */
     for (int i = 0; i < CAN_CH_COUNT; i++) {
         for (int j = i + 1; j < CAN_CH_COUNT; j++) {
-            if (merged[i].id == merged[j].id &&
-                merged[i].extended == merged[j].extended) {
-                char msg[80];
-                snprintf(msg, sizeof(msg), "channel id collision: %s and %s",
-                         CHANNEL_JSON_KEYS[i], CHANNEL_JSON_KEYS[j]);
+            if (merged[i].extended != merged[j].extended) continue;
+
+            uint32_t i_lo = merged[i].id;
+            uint32_t i_hi = i_lo + can_manager_channel_span((can_channel_id_t)i) - 1u;
+            uint32_t j_lo = merged[j].id;
+            uint32_t j_hi = j_lo + can_manager_channel_span((can_channel_id_t)j) - 1u;
+
+            if (i_lo <= j_hi && j_lo <= i_hi) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "channel id collision: %s (0x%X-0x%X) and %s (0x%X-0x%X)",
+                         CHANNEL_JSON_KEYS[i], (unsigned)i_lo, (unsigned)i_hi,
+                         CHANNEL_JSON_KEYS[j], (unsigned)j_lo, (unsigned)j_hi);
                 httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
                 return ESP_FAIL;
             }
