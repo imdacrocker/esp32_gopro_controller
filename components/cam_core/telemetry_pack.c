@@ -83,3 +83,22 @@ void telemetry_pack_camera(const camera_telemetry_t *tele,
     out[4] = (uint8_t)(tele->rec_min_remaining & 0xFFu);
     out[5] = (uint8_t)((tele->rec_min_remaining >> 8) & 0xFFu);
 }
+
+camera_sd_state_t telemetry_sd_state_from_gopro(uint8_t raw)
+{
+    /*
+     * An explicit lookup, not arithmetic: raw 8 maps to 6, and raw 5-7 are
+     * undefined by GoPro.  Anything unrecognised — 0xFF (the signed -1)
+     * included — falls through to UNKNOWN, so a firmware that invents a new
+     * card state reports "no data" rather than a confident wrong state.
+     */
+    switch (raw) {
+    case CAMERA_SD_RAW_OK:           return CAMERA_SD_OK;
+    case CAMERA_SD_RAW_FULL:         return CAMERA_SD_FULL;
+    case CAMERA_SD_RAW_REMOVED:      return CAMERA_SD_REMOVED;
+    case CAMERA_SD_RAW_FORMAT_ERROR: return CAMERA_SD_FORMAT_ERROR;
+    case CAMERA_SD_RAW_BUSY:         return CAMERA_SD_BUSY;
+    case CAMERA_SD_RAW_SWAPPED:      return CAMERA_SD_SWAPPED;
+    default:                         return CAMERA_SD_UNKNOWN;
+    }
+}

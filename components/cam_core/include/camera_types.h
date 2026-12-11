@@ -159,6 +159,26 @@ typedef enum {
     CAMERA_SD_SWAPPED      = 6,
 } camera_sd_state_t;
 
+/*
+ * GoPro status 33 (`PRIMARY_STORAGE`) raw wire values, mapped onto the enum
+ * above by telemetry_sd_state_from_gopro().  Kept beside that enum rather
+ * than in the BLE component's spec header so the mapping and its host tests
+ * share one source of truth.
+ *
+ * Two traps the remap exists to handle:
+ *   - The camera's "unknown" is the signed -1, which arrives as 0xFF.
+ *   - Raw 0 means OK, and must never be confused with CAMERA_SD_UNKNOWN == 0.
+ * Raw 8 → 6 also makes the remap non-contiguous, so it is a lookup rather
+ * than arithmetic.  Raw 5, 6 and 7 are undefined by GoPro.
+ */
+#define CAMERA_SD_RAW_OK            0x00u
+#define CAMERA_SD_RAW_FULL          0x01u
+#define CAMERA_SD_RAW_REMOVED       0x02u
+#define CAMERA_SD_RAW_FORMAT_ERROR  0x03u
+#define CAMERA_SD_RAW_BUSY          0x04u
+#define CAMERA_SD_RAW_SWAPPED       0x08u
+#define CAMERA_SD_RAW_UNKNOWN       0xFFu  /* the signed -1 on the wire */
+
 typedef struct {
     /* 0-100, or CAMERA_BATT_PCT_UNKNOWN.  GoPro status 70. */
     uint8_t           batt_pct;
@@ -218,6 +238,16 @@ bool reorder_is_valid_permutation(const int *order, int count, int domain_size);
  * No side effects, no platform dependencies (§23.2).
  */
 uint16_t telemetry_minutes_from_seconds(uint32_t seconds);
+
+/*
+ * Map a GoPro status-33 raw byte onto camera_sd_state_t (§4.3).  Any value
+ * GoPro does not define — including the 0xFF that is its signed -1 — becomes
+ * CAMERA_SD_UNKNOWN, so an unrecognised card state is reported as "no data"
+ * rather than as a confident wrong state.  Lives here rather than in the BLE
+ * status parser so the remap is host-testable; the parser calls it.
+ * No side effects, no platform dependencies (§23.2).
+ */
+camera_sd_state_t telemetry_sd_state_from_gopro(uint8_t raw);
 
 /*
  * Pack one camera's telemetry plus its recording state into the 8-byte CAN

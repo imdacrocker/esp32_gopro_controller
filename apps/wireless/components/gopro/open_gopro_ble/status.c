@@ -25,15 +25,37 @@ static const char *TAG = "gopro_ble/status";
 static void band_bridge_signal(uint8_t value);
 
 /*
- * GetStatusValue request payload (3 bytes):
- *   [0] 0x02     GPBS header (general, len=2)
+ * GetStatusValue request payload (9 bytes):
+ *   [0] 0x08     GPBS header (general, len=8)
  *   [1] 0x13     cmd_id = GetStatusValue
- *   [2] 0x0A     status_id = Encoding (0 = idle, 1 = recording)
+ *   [2] 0x0A     Encoding            — recording flag (pre-existing)
+ *   [3] 0x02     InternalBatteryBars — charging bit only (§4.4)
+ *   [4] 0x06     Overheating
+ *   [5] 0x21     PrimaryStorage      — SD health
+ *   [6] 0x23     RemainingVideoTime  — 4 B BE seconds
+ *   [7] 0x46     InternalBatteryPct
+ *   [8] 0x55     Cold
+ *
+ * One request for all seven rather than seven requests: the camera answers
+ * with whichever entries it knows, so this costs no extra round trips and
+ * degrades by omission on older generations.
+ *
+ * The request fits the 20-byte payload of even an unnegotiated 23-byte MTU.
+ * The *response* does not — seven entries plus the TLV header run to about
+ * 26 bytes — so unlike the single-status response this one may arrive
+ * fragmented across GPBS continuation packets.  query.c already reassembles
+ * those, which is why the parser below sees one contiguous body.
  */
-static const uint8_t k_get_status_pkt[3] = {
-    0x02u,
+static const uint8_t k_get_status_pkt[9] = {
+    0x08u,
     GOPRO_QUERY_GET_STATUS_VALUE,
     GOPRO_STATUS_ID_ENCODING_ACTIVE,
+    GOPRO_STATUS_ID_BATTERY_BARS,
+    GOPRO_STATUS_ID_OVERHEATING,
+    GOPRO_STATUS_ID_PRIMARY_STORAGE,
+    GOPRO_STATUS_ID_REMAINING_VIDEO,
+    GOPRO_STATUS_ID_BATTERY_PERCENT,
+    GOPRO_STATUS_ID_COLD,
 };
 
 static void on_status_poll_timer(void *arg)
@@ -80,6 +102,47 @@ void gopro_status_poll_stop(gopro_ble_ctx_t *ctx)
     ESP_LOGD(TAG, "slot %d: status poll stopped", ctx->slot);
 }
 
+void gopro_telemetry_reset(gopro_ble_ctx_t *ctx)
+{
+    if (!ctx) return;
+    atomic_store(&ctx->tele_batt_pct,    (uint8_t)CAMERA_BATT_PCT_UNKNOWN);
+    atomic_store(&ctx->tele_charging,    false);
+    atomic_store(&ctx->tele_overheating, false);
+    atomic_store(&ctx->tele_cold,        false);
+    atomic_store(&ctx->tele_sd_state,    (uint8_t)CAMERA_SD_UNKNOWN);
+    atomic_store(&ctx->tele_rec_min,     (uint16_t)CAMERA_REC_MIN_UNKNOWN);
+    atomic_store(&ctx->tele_seen_mask,   (uint8_t)0u);
+}
+
+/*
+ * Assemble a big-endian integer from a status entry's value bytes.
+ *
+ * Spec widths are in open_gopro_ble_spec.h, but the parser trusts the
+ * camera's own length byte instead (§4.1): a generation that reports
+ * RemainingVideoTime in two bytes is then still read correctly, and one that
+ * reports it in eight is rejected rather than silently truncated.
+ */
+static bool be_value(const uint8_t *p, uint8_t len, uint32_t *out)
+{
+    if (len == 0 || len > 4) return false;
+    uint32_t v = 0;
+    for (uint8_t i = 0; i < len; i++) {
+        v = (v << 8) | p[i];
+    }
+    *out = v;
+    return true;
+}
+
+/* Log each telemetry status the first time this camera reports it, so the
+ * log shows the real per-generation telemetry surface after bring-up. */
+static void note_seen(gopro_ble_ctx_t *ctx, uint8_t bit, const char *name)
+{
+    uint8_t prev = atomic_fetch_or(&ctx->tele_seen_mask, bit);
+    if (!(prev & bit)) {
+        ESP_LOGI(TAG, "slot %d: telemetry status reported: %s", ctx->slot, name);
+    }
+}
+
 /*
  * Response body layout (after the [cmd_id, status] TLV header has been
  * stripped by the caller):
@@ -87,8 +150,10 @@ void gopro_status_poll_stop(gopro_ble_ctx_t *ctx)
  *   for each requested status:
  *     [id (1B), len (1B), value (len B)]
  *
- * We requested only status ID 10, so the body should be either empty (if the
- * camera couldn't supply it) or [0x0A, 0x01, 0x00|0x01].
+ * Entries arrive only for statuses the camera actually knows, in no
+ * guaranteed order, so this is a walk rather than a fixed decode.  A status
+ * the camera omits leaves its cached value untouched — which for a camera
+ * that never reports it means the unknown sentinel stays, exactly as wanted.
  */
 void gopro_status_handle_response(gopro_ble_ctx_t *ctx,
                                    const uint8_t *body, uint16_t body_len)
@@ -112,6 +177,76 @@ void gopro_status_handle_response(gopro_ble_ctx_t *ctx,
             }
         } else if (id == GOPRO_STATUS_ID_WIRELESS_BAND && len >= 1) {
             band_bridge_signal(body[pos]);
+
+        /* ---- Telemetry (§7.3) ---------------------------------------- */
+
+        } else if (id == GOPRO_STATUS_ID_BATTERY_PERCENT && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_BATT_PCT, "battery %");
+            uint8_t pct = body[pos];
+            /*
+             * Anything outside 0-100 is not a percentage, so report it as
+             * unknown rather than clamping to 100 — clamping would claim a
+             * full battery on exactly the reading we cannot interpret, and
+             * 0xFF would land on the unknown sentinel anyway.
+             */
+            if (pct > 100u) {
+                ESP_LOGW(TAG, "slot %d: battery %% out of range (%u) → unknown",
+                         ctx->slot, (unsigned)pct);
+                pct = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
+            }
+            atomic_store(&ctx->tele_batt_pct, pct);
+
+        } else if (id == GOPRO_STATUS_ID_BATTERY_BARS && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_BARS, "battery bars/charging");
+            /* Read ONLY for the charging sentinel — the bar level is
+             * deliberately discarded, since the percentage comes from
+             * status 70 and is unaffected by charging state (§4.4). */
+            bool charging = (body[pos] == GOPRO_BATTERY_BARS_CHARGING);
+            if (charging != atomic_exchange(&ctx->tele_charging, charging)) {
+                ESP_LOGI(TAG, "slot %d: charging → %s",
+                         ctx->slot, charging ? "yes" : "no");
+            }
+
+        } else if (id == GOPRO_STATUS_ID_PRIMARY_STORAGE && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_SD, "SD state");
+            camera_sd_state_t sd = telemetry_sd_state_from_gopro(body[pos]);
+            uint8_t prev = atomic_exchange(&ctx->tele_sd_state, (uint8_t)sd);
+            if ((uint8_t)sd != prev) {
+                ESP_LOGI(TAG, "slot %d: SD state → %d (raw 0x%02X)",
+                         ctx->slot, (int)sd, body[pos]);
+            }
+
+        } else if (id == GOPRO_STATUS_ID_REMAINING_VIDEO && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_REMAINING, "remaining video time");
+            uint32_t secs = 0;
+            if (be_value(&body[pos], len, &secs)) {
+                atomic_store(&ctx->tele_rec_min,
+                             telemetry_minutes_from_seconds(secs));
+            } else {
+                ESP_LOGW(TAG, "slot %d: RemainingVideoTime len=%u unusable",
+                         ctx->slot, (unsigned)len);
+            }
+
+        } else if (id == GOPRO_STATUS_ID_OVERHEATING && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_OVERHEAT, "overheating");
+            bool hot = (body[pos] != 0);
+            if (hot != atomic_exchange(&ctx->tele_overheating, hot)) {
+                /* The transition that explains a camera stopping, so it is
+                 * logged loudly in both directions (§4.5). */
+                if (hot) {
+                    ESP_LOGW(TAG, "slot %d: OVERHEATING asserted", ctx->slot);
+                } else {
+                    ESP_LOGI(TAG, "slot %d: overheating cleared", ctx->slot);
+                }
+            }
+
+        } else if (id == GOPRO_STATUS_ID_COLD && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_COLD, "cold");
+            bool cold = (body[pos] != 0);
+            if (cold != atomic_exchange(&ctx->tele_cold, cold)) {
+                ESP_LOGI(TAG, "slot %d: cold → %s",
+                         ctx->slot, cold ? "yes" : "no");
+            }
         }
         pos += len;
     }

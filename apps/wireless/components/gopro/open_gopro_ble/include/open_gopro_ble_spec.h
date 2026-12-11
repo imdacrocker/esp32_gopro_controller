@@ -263,6 +263,40 @@ static const uint8_t k_gopro_keepalive_pkt[4] = {
 #define GOPRO_WIRELESS_BAND_2_4GHZ       0x00u
 #define GOPRO_WIRELESS_BAND_5GHZ         0x01u
 
+/* ---- Telemetry statuses (camera-telemetry.md §4.1) ----------------------- *
+ *
+ * Polled alongside ENCODING in the same GetStatusValue request.  IDs and
+ * widths come from GoPro's auto-generated statuses.py in gopro/OpenGoPro —
+ * the published status page 404s, so the generated SDK source is the
+ * reference.  Multi-byte values are BIG-endian on the wire.
+ *
+ * A camera that does not know an ID omits its entry from the response rather
+ * than erroring, so requesting all of these is safe on every generation; the
+ * parser simply never sees the entries an older camera lacks.
+ */
+#define GOPRO_STATUS_ID_BATTERY_BARS      0x02u  /* 1 B: 0-3 bars, 4 = charging */
+#define GOPRO_STATUS_ID_OVERHEATING       0x06u  /* 1 B: bool */
+#define GOPRO_STATUS_ID_PRIMARY_STORAGE   0x21u  /* 1 B: SD enum, see below */
+#define GOPRO_STATUS_ID_REMAINING_VIDEO   0x23u  /* 4 B BE: seconds */
+#define GOPRO_STATUS_ID_BATTERY_PERCENT   0x46u  /* 1 B: 0-100 */
+#define GOPRO_STATUS_ID_COLD              0x55u  /* 1 B: bool */
+
+/*
+ * Status 2 sentinel.  `INTERNAL_BATTERY_BARS` is the camera's own charging
+ * indicator: 0-3 are bar counts, and 4 means "charging" — at which point the
+ * bar level is simply unavailable.  That is why the percentage is read
+ * separately from status 70, which is unaffected by charging state (§4.4).
+ */
+#define GOPRO_BATTERY_BARS_CHARGING       0x04u
+
+/*
+ * Status 33 (`PRIMARY_STORAGE`) raw values live in camera_types.h as
+ * CAMERA_SD_RAW_*, next to the camera_sd_state_t they map onto, because the
+ * remap is pure logic covered by host tests — which cannot include this
+ * app-private header.  status.c just calls
+ * telemetry_sd_state_from_gopro(raw); see camera-telemetry.md §4.3.
+ */
+
 /* Recording status poll cadence — matches RC-emulation poll. */
 #define GOPRO_STATUS_POLL_INTERVAL_MS  5000u
 

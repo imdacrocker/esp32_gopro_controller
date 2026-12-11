@@ -71,6 +71,71 @@ void test_minutes_clamps_to_max_not_unknown(void)
     TEST_ASSERT_NOT_EQUAL_UINT16((uint16_t)CAMERA_REC_MIN_UNKNOWN, huge);
 }
 
+/* ---- SD remap: telemetry_sd_state_from_gopro ----------------------------- */
+
+void test_sd_remap_defined_values(void)
+{
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_OK,
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_OK));
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_FULL,
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_FULL));
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_REMOVED,
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_REMOVED));
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_FORMAT_ERROR,
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_FORMAT_ERROR));
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_BUSY,
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_BUSY));
+    /* The non-contiguous one: raw 8 → 6, which arithmetic would get wrong. */
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_SWAPPED,
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_SWAPPED));
+}
+
+void test_sd_remap_raw_ok_is_not_unknown(void)
+{
+    /*
+     * The whole reason the enum is renumbered rather than passed through.
+     * GoPro's raw 0 means "card OK"; our 0 means "no data". If these ever
+     * collapse, every healthy card silently reports as unknown.
+     */
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_OK, telemetry_sd_state_from_gopro(0x00u));
+    TEST_ASSERT_NOT_EQUAL_INT(CAMERA_SD_UNKNOWN,
+                              telemetry_sd_state_from_gopro(0x00u));
+}
+
+void test_sd_remap_minus_one_is_unknown(void)
+{
+    /* GoPro's unknown is the signed -1, arriving as 0xFF. It must not become
+     * state 255, which would be meaningless in the frame's one byte. */
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_UNKNOWN,
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_UNKNOWN));
+    TEST_ASSERT_EQUAL_INT(CAMERA_SD_UNKNOWN,
+        telemetry_sd_state_from_gopro(0xFFu));
+}
+
+void test_sd_remap_undefined_values_are_unknown(void)
+{
+    /* 5, 6 and 7 are gaps in GoPro's enum, and everything above 8 is
+     * unallocated. All must read as "no data", never as a real state. */
+    const uint8_t undefined[] = { 5u, 6u, 7u, 9u, 10u, 0x20u, 0x7Fu, 0x80u, 0xFEu };
+    for (unsigned i = 0; i < sizeof(undefined) / sizeof(undefined[0]); i++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "raw=%u", (unsigned)undefined[i]);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(CAMERA_SD_UNKNOWN,
+            telemetry_sd_state_from_gopro(undefined[i]), msg);
+    }
+}
+
+void test_sd_remap_output_always_fits_one_byte(void)
+{
+    /* Exhaustive over the whole input domain — it is only 256 values, and
+     * the frame gives this field exactly one byte. */
+    for (unsigned raw = 0; raw <= 0xFFu; raw++) {
+        camera_sd_state_t s = telemetry_sd_state_from_gopro((uint8_t)raw);
+        TEST_ASSERT_TRUE_MESSAGE((int)s >= 0 && (int)s <= (int)CAMERA_SD_SWAPPED,
+                                 "remap produced an out-of-range state");
+    }
+}
+
 /* ---- Packing: the all-unknown frame -------------------------------------- */
 
 void test_all_unknown_packs_sentinels(void)
@@ -301,6 +366,11 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_minutes_truncates_and_never_overstates);
     RUN_TEST(test_minutes_clamps_to_max_not_unknown);
+    RUN_TEST(test_sd_remap_defined_values);
+    RUN_TEST(test_sd_remap_raw_ok_is_not_unknown);
+    RUN_TEST(test_sd_remap_minus_one_is_unknown);
+    RUN_TEST(test_sd_remap_undefined_values_are_unknown);
+    RUN_TEST(test_sd_remap_output_always_fits_one_byte);
     RUN_TEST(test_all_unknown_packs_sentinels);
     RUN_TEST(test_null_telemetry_still_yields_wellformed_frame);
     RUN_TEST(test_zero_is_distinct_from_unknown);
