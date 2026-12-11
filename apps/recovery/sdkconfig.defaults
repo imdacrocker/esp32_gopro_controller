@@ -37,7 +37,13 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
 CONFIG_LOG_TIMESTAMP_SOURCE_RTOS=y
 
-# ---- Size budget: recovery image must fit in the 512 KB factory partition ----
+# PSRAM is deliberately NOT enabled here, unlike the wireless/wired apps. The
+# module has it (N8R8), but recovery needs no large buffers and the PSRAM init
+# path is dead weight against the size budget below. Recovery runs fine under a
+# bootloader built by a PSRAM-enabled app: on the S3, PSRAM is brought up by
+# esp_psram_init() during app startup, not by the bootloader.
+
+# ---- Size budget: recovery image must fit the 1 MB factory partition ----
 #
 # Optimize for size, not debug ergonomics.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
