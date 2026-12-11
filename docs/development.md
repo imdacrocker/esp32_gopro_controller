@@ -4,7 +4,7 @@ How to build, flash, and iterate on the firmware.
 
 ## Prerequisites
 
-- **ESP-IDF v6.0.1** (the project pins this version explicitly in the workflows)
+- **ESP-IDF v6.1.1** (the project pins this version explicitly in the workflows)
 - **Target:** `esp32s3`
 - **PowerShell** (`dev.ps1` and `flash_factory.ps1` are PS scripts)
 - **`curl.exe`** (ships with Windows 10/11) for the OTA upload helpers
@@ -12,7 +12,7 @@ How to build, flash, and iterate on the firmware.
 Source the IDF environment once per shell:
 
 ```powershell
-& 'C:\esp\v6.0.1\esp-idf\export.ps1'
+& 'C:\esp\v6.1.1\esp-idf\export.ps1'
 ```
 
 ---

@@ -30,7 +30,7 @@ Treat this as the source of truth — companion to [`camera-manager.md`](camera-
 
 ## 2. Architecture overview
 
-Two ESP-IDF projects share `partitions.csv`. Recovery lives in the `factory` partition (512 KB, dependency-free, embedded HTML, no LittleFS). Main app lives in `ota_0` (1.94 MB) with the web UI in the `storage` LittleFS partition (3 MB). The bootloader picks `ota_0` if `otadata` says so and the image is valid; otherwise falls back to `factory` automatically.
+All ESP-IDF projects in the monorepo share `partitions.csv`. Recovery lives in the `factory` partition (1 MB, dependency-free, embedded HTML, no LittleFS). The variant app lives in `ota_0`/`ota_1` (2 MB each) with the web UI in the `storage` LittleFS partition (512 KB). The bootloader picks whichever OTA slot `otadata` last marked valid if the image is valid; otherwise it falls back to `factory` automatically.
 
 The browser is the only thing that ever talks to the public internet. The ESP32 makes no outbound TCP connections — it stays a SoftAP. A Cloudflare Worker fronts GitHub Releases purely to add CORS headers so the browser can `fetch()` from a page served by the device.
 
@@ -100,16 +100,25 @@ Replaces the existing single-app `partitions.csv`. 8 MB flash on ESP32-S3.
 nvs         data  nvs       0x009000   0x006000   24 KB — NVS, unchanged
 otadata     data  ota       0x00F000   0x002000   8 KB — which OTA slot is active
 phy_init    data  phy       0x011000   0x001000   4 KB — PHY init data
-factory     app   factory   0x020000   0x080000   512 KB — recovery app
-ota_0       app   ota_0     0x0A0000   0x1F0000   1.94 MB — main app
-storage     data  spiffs    0x290000   0x300000   3 MB — LittleFS (web UI for main app)
-# free space 0x590000 .. 0x800000 = ~2.4 MB — reserved for future ota_1 (A/B updates)
+factory     app   factory   0x020000   0x100000   1 MB — recovery app
+ota_0       app   ota_0     0x120000   0x200000   2 MB — variant app slot A
+ota_1       app   ota_1     0x320000   0x200000   2 MB — variant app slot B
+storage     data  spiffs    0x520000   0x080000   512 KB — LittleFS (web UI)
+assets      data  spiffs    0x5A0000   0x1C0000   1.75 MB — LittleFS (static data)
+# free space 0x760000 .. 0x800000 = 640 KB — reserved for future use
 ```
 
 Notes:
-- `factory` is the *recovery* image, not the main app. Naming follows ESP-IDF convention: `factory` = the always-present fallback.
+- `factory` is the *recovery* image, not the variant app. Naming follows ESP-IDF convention: `factory` = the always-present fallback.
 - `otadata` size 8 KB (two 4 KB sectors) is required for the bootloader's redundant-write scheme.
-- The free 2.4 MB at the end is intentional. Adding `ota_1` later is purely a partition-table change; firmware code already uses the OTA APIs that handle multi-slot.
+- App partitions must stay 64 KB (`0x10000`) aligned.
+- `storage` is sized to the web UI and no larger. It ships over OTA as a **partition-sized** LittleFS image (§5 pairs `app.bin` with `storage.bin`), so unused space in it is downloaded and uploaded on every UI update.
+- `assets` is a **general-purpose** read-only LittleFS partition for bulk static data that is not tied to an app release — reference databases, lookup tables and similar. It is deliberately not named or sized for any one feature. It exists so that such data rides neither in `storage` (adding its full size to every UI update) nor in the app image (consuming both OTA slots). Conventions: one subdirectory per tenant (`/assets/tz/` for the timezone feature), read-only at runtime, and **versioned independently of `app.version`** — this data tracks upstream release cycles such as IANA tzdata, not firmware releases. Later features needing bulk data add a subdirectory rather than a partition.
+- `nvs` stays at `0x009000` across layout changes, so BLE bonds and settings survive a repartition.
+
+Sizing is measured against ESP-IDF v6.1.1 builds: recovery 751,248 B (72% of `factory`), wireless 1,434,048 B plus ~60 KB of timezone code (71% of an OTA slot), web UI ~150 KB (29% of `storage`), timezone data ~1.13 MB (62% of `assets`).
+
+**Changing these offsets requires a full `esptool write-flash`, not an OTA.** Flash `ota_data_initial.bin` as part of it so `otadata` cannot point at a slot that moved.
 
 ---
 
@@ -564,7 +573,7 @@ No "you're up to date" or "older version" copy — if the user clicks Install on
 Out of scope for the initial implementation. Listed here so they're not forgotten.
 
 - **Hardware force-recovery button.** Free GPIO + button + boot-time check → `esp_ota_set_boot_partition(factory)`. Closes the last brick scenario (main app marks valid then crashes). Requires hardware revision.
-- **`ota_1` slot for true A/B updates.** Free space at `0x590000` is reserved. Adding it is a partition-table change plus minor firmware tweaks (`esp_ota_get_next_update_partition` already handles multi-slot).
+- ~~**`ota_1` slot for true A/B updates.**~~ Done — `ota_1` is in the live table at `0x320000` (§3). `esp_ota_get_next_update_partition` handled multi-slot already, so no firmware change was needed.
 - **Ed25519 signing of manifests.** Additive — older firmware ignores new `sig` field. Add if threat model changes (e.g., open CAN bus on a vehicle).
 - **Anti-rollback eFuse counter.** Once release format stabilizes. One-way operation, defer until confident.
 - **Telemetry / phone-home update checks.** Requires AP+STA mode on the ESP32, which has tradeoffs (channel sharing, credential storage). Defer indefinitely.
@@ -715,8 +724,8 @@ python -m esptool --chip esp32s3 -p $port -b 921600 write_flash `
     0x000000 "$main\bootloader\bootloader.bin" `
     0x008000 "$main\partition_table\partition-table.bin" `
     0x020000 "$rec\esp32_gopro_canbus_recovery.bin" `
-    0x0A0000 "$main\esp32_gopro_canbus_controller_v2.bin" `
-    0x290000 "$main\storage.bin"
+    0x120000 "$main\esp32_gopro_canbus_controller_v2.bin" `
+    0x520000 "$main\storage.bin"
 
 # NOTE: this appendix is an early sketch; the live script lives at
 # tools/flash_factory.ps1 and additionally stamps ota_data_initial.bin
