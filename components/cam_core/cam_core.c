@@ -410,6 +410,61 @@ camera_can_state_t cam_core_get_can_state(int idx)
                                             : CAMERA_CAN_STATE_IDLE;
 }
 
+/* All-unknown telemetry: what an absent, unready or telemetry-less slot
+ * reports.  Explicit sentinels rather than a zeroed struct, because zero
+ * means "0% battery, 0 minutes left" — which reads as an emergency on a
+ * dash instead of "no data".  See camera-telemetry.md §5.2. */
+static void telemetry_set_unknown(camera_telemetry_t *out)
+{
+    out->batt_pct          = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
+    out->charging          = false;
+    out->overheating       = false;
+    out->cold              = false;
+    out->overheat_latched  = false;
+    out->sd_state          = CAMERA_SD_UNKNOWN;
+    out->rec_min_remaining = (uint16_t)CAMERA_REC_MIN_UNKNOWN;
+}
+
+void cam_core_get_telemetry(int idx, camera_telemetry_t *out)
+{
+    if (!out) return;
+
+    telemetry_set_unknown(out);
+    if (!valid_idx(idx)) return;
+
+    lock();
+
+    cam_core_slot_t *sl = s_slots[idx];
+    if (sl) {
+        /*
+         * Gate the live fields on `ready` exactly as cam_core_get_can_state
+         * does, so a slot reporting DISCONNECTED on the status frame never
+         * also reports a confident battery percentage.
+         *
+         * The driver is called with the lock held — permitted, because the
+         * vtable contract requires get_telemetry to be non-blocking, and
+         * required here anyway since the latch update below touches `sl`.
+         * This matches cam_core_get_can_state rather than the
+         * snapshot-then-unlock-then-call pattern that REVIEW[cam_core:C1]
+         * flags on the shutdown helpers.
+         */
+        if (sl->ready && sl->driver && sl->driver->get_telemetry) {
+            sl->driver->get_telemetry(sl->driver_ctx, out);
+
+            /* Fold the live observation into the sticky flag.  A clean
+             * report from the camera is the ONLY thing that clears it — a
+             * disconnect must not, or the overheat disappears from the log
+             * at the very sample that explains the stop (§5.3). */
+            sl->overheat_latched = out->overheating;
+        }
+
+        /* Reported whether or not the slot is ready — that is the point. */
+        out->overheat_latched = sl->overheat_latched;
+    }
+
+    unlock();
+}
+
 /* ================================================================
  * Shutdown helpers
  * ================================================================ */

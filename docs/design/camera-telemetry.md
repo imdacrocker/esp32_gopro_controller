@@ -956,14 +956,17 @@ Gate the live fields on `sl->ready` exactly as `cam_core_get_can_state` does,
 so a slot reporting `CAMERA_CAN_STATE_DISCONNECTED` on `0x601` never shows a
 confident battery percentage. The latch is the single deliberate exception.
 
-**Known pre-existing hazard, deliberately matched not fixed:**
-`cam_core_get_can_state` carries `REVIEW[cam_core:C1]`, flagging that it
-snapshots the driver pointer, unlocks, then calls — a TOCTOU against a
-concurrent teardown. `cam_core_get_telemetry` calls *under* the lock (which
-the vtable's non-blocking contract permits) rather than replicating the
-flagged pattern, and the latch update requires the lock anyway. Noted here so
-review doesn't read the asymmetry as an oversight; fixing C1 itself stays out
-of scope.
+**On locking, and a nearby pre-existing marker.** `cam_core_get_telemetry`
+calls the driver *under* the lock. That is permitted — the vtable contract
+requires `get_telemetry` to be non-blocking — and it is required here anyway,
+since the latch update touches the slot record. It also matches what
+`cam_core_get_can_state` already does.
+
+The `REVIEW[cam_core:C1]` marker in `cam_core.c` flags the
+snapshot-then-unlock-then-call pattern on the **shutdown helpers**
+(`cam_core_invoke_sleep`, `cam_core_invoke_terminate_link`,
+`cam_core_teardown_slot`), not on the query functions. This design neither
+inherits nor worsens that; fixing C1 stays out of scope.
 
 ### 8.3 Packing
 
