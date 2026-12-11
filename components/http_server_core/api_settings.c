@@ -124,11 +124,11 @@ static esp_err_t handler_post_datetime(httpd_req_t *req)
 
 /* Channel keys on the JSON wire — order matches can_channel_id_t. */
 static const char *CHANNEL_JSON_KEYS[CAN_CH_COUNT] = {
-    [CAN_CH_LOGGING_CMD]   = "logging_cmd",
-    [CAN_CH_CAM_STATUS]    = "cam_status",
-    [CAN_CH_GPS_UTC]       = "gps_utc",
-    [CAN_CH_SHUTDOWN_REQ]  = "shutdown_req",
-    [CAN_CH_CAM_TELEMETRY] = "cam_telemetry",
+    [CAN_CH_LOGGING_CMD]        = "logging_cmd",
+    [CAN_CH_CAM_STATUS]         = "cam_status",
+    [CAN_CH_GPS_UTC]            = "gps_utc",
+    [CAN_CH_SHUTDOWN_REQ]       = "shutdown_req",
+    [CAN_CH_CAM_TELEMETRY_BASE] = "cam_telemetry_base",
 };
 
 static cJSON *build_can_response(void)
@@ -143,6 +143,15 @@ static cJSON *build_can_response(void)
         cJSON *ch = cJSON_AddObjectToObject(channels, CHANNEL_JSON_KEYS[i]);
         cJSON_AddStringToObject(ch, "ide", v.extended ? "ext" : "std");
         cJSON_AddNumberToObject(ch, "id", (double)v.id);
+        /*
+         * How many consecutive ids this channel claims.  1 for all the scalar
+         * channels; CAMERA_MAX_SLOTS for the telemetry base.  Reported rather
+         * than left for the client to know, so the web UI's range hint and
+         * overlap check follow CAMERA_MAX_SLOTS without a second copy of that
+         * constant living in JavaScript.  Read-only — POST ignores it.
+         */
+        cJSON_AddNumberToObject(ch, "span",
+                                 (double)can_manager_channel_span((can_channel_id_t)i));
     }
     return root;
 }
@@ -308,7 +317,7 @@ static esp_err_t handler_post_can(httpd_req_t *req)
 
     /*
      * Span-aware range check, before the collision check so the user gets the
-     * specific reason.  CAN_CH_CAM_TELEMETRY is a base owning
+     * specific reason.  CAN_CH_CAM_TELEMETRY_BASE is a base owning
      * can_manager_channel_span() consecutive ids, so a base near the top of
      * the id space is invalid even though the base itself is a legal
      * identifier (camera-telemetry.md §6.2).

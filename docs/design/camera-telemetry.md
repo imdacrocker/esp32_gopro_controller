@@ -1130,6 +1130,14 @@ One new row, following §7 of
 - **`app.js`** — append `'cam_telemetry_base'` to `CAN_CHANNEL_KEYS`
   ([`app.js:188`](../../apps/wireless/web_ui/app.js)) and add its default to
   the fallback map ([`app.js:368`](../../apps/wireless/web_ui/app.js)).
+- **The UI does not hardcode the block width.** `GET /api/settings/can`
+  reports a read-only `span` per channel — `1` for the scalar channels,
+  `CAMERA_MAX_SLOTS` for the base — and the client derives its range hint and
+  overlap check from that. Without it, `CAMERA_MAX_SLOTS` would need a second
+  copy in JavaScript, and raising the slot count would silently leave the UI
+  validating a block narrower than the one the firmware transmits. `POST`
+  ignores the field. A client that sees no `span` (older firmware) falls back
+  to `1`, which is exactly the pre-telemetry behaviour.
 - **Computed-range hint.** Beneath the row, render the block the base
   occupies — "Uses `0x610`–`0x613` (4 cameras)" — recomputed as the operator
   types. This is what makes §6.2's "place it with headroom" actionable
@@ -1307,7 +1315,9 @@ Per §10.2. Ships in this release — not optional.
 - `can-id-configuration.md` §2: the channel count is no longer four, and one
   channel is now a range rather than a scalar. A short note pointing here is
   enough — don't rewrite that document.
-- `http-api.md`: the new `telemetry` object on `/api/paired-cameras`.
+- `http-api.md`: the new `telemetry` object on `/api/paired-cameras`, and the
+  read-only `span` field now reported per channel by
+  `GET /api/settings/can` (§10.1).
 - `CHANGELOG.md` under `[Unreleased] / Added`.
 
 ---

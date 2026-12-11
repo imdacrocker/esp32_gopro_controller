@@ -68,7 +68,7 @@ static const char *TAG = "can_manager";
 #define NVS_KEY_CH_STATUS    "ch_status"
 #define NVS_KEY_CH_UTC       "ch_utc"
 #define NVS_KEY_CH_SHUT      "ch_shut"
-#define NVS_KEY_CH_TELE      "ch_tele"
+#define NVS_KEY_CH_TELBASE   "ch_telbase"
 
 #define CH_PACK_IDE_BIT      (1u << 31)
 #define CH_PACK_RESERVED     (3u << 29)   /* bits 30..29 must read back zero */
@@ -145,22 +145,22 @@ static can_channel_t s_channels[CAN_CH_COUNT];
 /* Compile-time defaults — kept in one place so the API reset-to-defaults path
  * and the NVS-not-found path read from the same source. */
 static const can_channel_t CHANNEL_DEFAULTS[CAN_CH_COUNT] = {
-    [CAN_CH_LOGGING_CMD]   = { .extended = false, .id = 0x600u },
-    [CAN_CH_CAM_STATUS]    = { .extended = false, .id = 0x601u },
-    [CAN_CH_GPS_UTC]       = { .extended = false, .id = 0x602u },
-    [CAN_CH_SHUTDOWN_REQ]  = { .extended = false, .id = 0x603u },
+    [CAN_CH_LOGGING_CMD]        = { .extended = false, .id = 0x600u },
+    [CAN_CH_CAM_STATUS]         = { .extended = false, .id = 0x601u },
+    [CAN_CH_GPS_UTC]            = { .extended = false, .id = 0x602u },
+    [CAN_CH_SHUTDOWN_REQ]       = { .extended = false, .id = 0x603u },
     /* Base of the per-camera telemetry block.  0x610 rather than 0x604 to
      * leave the 0x604-0x60F run free for future single-frame channels, so
      * growing CAMERA_MAX_SLOTS never has to step over one (§6.2). */
-    [CAN_CH_CAM_TELEMETRY] = { .extended = false, .id = 0x610u },
+    [CAN_CH_CAM_TELEMETRY_BASE] = { .extended = false, .id = 0x610u },
 };
 
 static const char *CHANNEL_NVS_KEYS[CAN_CH_COUNT] = {
-    [CAN_CH_LOGGING_CMD]   = NVS_KEY_CH_LOGGING,
-    [CAN_CH_CAM_STATUS]    = NVS_KEY_CH_STATUS,
-    [CAN_CH_GPS_UTC]       = NVS_KEY_CH_UTC,
-    [CAN_CH_SHUTDOWN_REQ]  = NVS_KEY_CH_SHUT,
-    [CAN_CH_CAM_TELEMETRY] = NVS_KEY_CH_TELE,
+    [CAN_CH_LOGGING_CMD]        = NVS_KEY_CH_LOGGING,
+    [CAN_CH_CAM_STATUS]         = NVS_KEY_CH_STATUS,
+    [CAN_CH_GPS_UTC]            = NVS_KEY_CH_UTC,
+    [CAN_CH_SHUTDOWN_REQ]       = NVS_KEY_CH_SHUT,
+    [CAN_CH_CAM_TELEMETRY_BASE] = NVS_KEY_CH_TELBASE,
 };
 
 static esp_timer_handle_t s_tx_timer;
@@ -458,11 +458,11 @@ typedef void (*rx_handler_fn)(const can_rx_item_t *);
 /* NULL for CAN_CH_CAM_STATUS — it's TX-only.  We still need a slot so the
  * table lines up with can_channel_id_t for direct indexing. */
 static const rx_handler_fn RX_HANDLERS[CAN_CH_COUNT] = {
-    [CAN_CH_LOGGING_CMD]   = handle_logging_cmd,
-    [CAN_CH_CAM_STATUS]    = NULL,
-    [CAN_CH_GPS_UTC]       = handle_gps_utc,
-    [CAN_CH_SHUTDOWN_REQ]  = handle_shutdown_request,
-    [CAN_CH_CAM_TELEMETRY] = NULL,   /* TX-only, like CAN_CH_CAM_STATUS */
+    [CAN_CH_LOGGING_CMD]        = handle_logging_cmd,
+    [CAN_CH_CAM_STATUS]         = NULL,
+    [CAN_CH_GPS_UTC]            = handle_gps_utc,
+    [CAN_CH_SHUTDOWN_REQ]       = handle_shutdown_request,
+    [CAN_CH_CAM_TELEMETRY_BASE] = NULL,   /* TX-only, like CAN_CH_CAM_STATUS */
 };
 
 /* ---- RX task (§14.4 — priority 5, core 1) -------------------------------- */
@@ -554,7 +554,7 @@ static void tx_timer_cb(void *arg)
      * expects. Five 8-byte frames per tick is well under 1% bus load at
      * 250 kbit/s.
      */
-    const can_channel_t tele_ch = s_channels[CAN_CH_CAM_TELEMETRY];
+    const can_channel_t tele_ch = s_channels[CAN_CH_CAM_TELEMETRY_BASE];
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
         camera_telemetry_t tele;
         cam_core_get_telemetry(i, &tele);
@@ -635,7 +635,7 @@ static bool channel_value_is_valid(can_channel_t v)
 uint8_t can_manager_channel_span(can_channel_id_t ch)
 {
     if (ch >= CAN_CH_COUNT) return 0u;
-    return (ch == CAN_CH_CAM_TELEMETRY) ? (uint8_t)CAMERA_MAX_SLOTS : 1u;
+    return (ch == CAN_CH_CAM_TELEMETRY_BASE) ? (uint8_t)CAMERA_MAX_SLOTS : 1u;
 }
 
 /*

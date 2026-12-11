@@ -703,6 +703,27 @@ button {
   border-color: var(--red, #b71c1c);
 }
 
+/* A base-id row carries a second line beneath its controls naming the block
+   the base occupies.  It wraps inside the row rather than sitting after it, so
+   it stays within that row's border and reads as part of the same setting.
+   :empty keeps every other channel row exactly as it was. */
+.can-channel-row {
+  flex-wrap: wrap;
+}
+
+.can-span-hint {
+  flex-basis: 100%;
+  font-size: 0.78rem;
+  color: var(--text-secondary, #555);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  padding-top: 6px;
+}
+
+.can-span-hint:empty { display: none; }
+
+.can-span-hint.is-bad { color: var(--red, #b71c1c); }
+
 .can-settings-error {
   color: var(--red, #b71c1c);
 }

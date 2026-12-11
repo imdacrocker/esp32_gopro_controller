@@ -180,12 +180,49 @@ function buildTimezoneDropdown() {
  *
  * One combined model behind /api/settings/can — see
  * docs/design/can-id-configuration.md.  Each field posts on change/blur
- * independently, but a live collision check across all four channels runs
+ * independently, but a live collision check across every channel runs
  * before any channel post fires.  Apply-on-reboot, so we surface a hint
  * whenever any field differs from what the modal was opened with.
+ *
+ * One channel (cam_telemetry_base) is a BASE id owning a consecutive block,
+ * so both the range check and the collision check compare id RANGES rather
+ * than single ids — see camera-telemetry.md §6.4.
  */
 
-const CAN_CHANNEL_KEYS = ['logging_cmd', 'cam_status', 'gps_utc', 'shutdown_req'];
+const CAN_CHANNEL_KEYS = ['logging_cmd', 'cam_status', 'gps_utc', 'shutdown_req',
+                          'cam_telemetry_base'];
+
+/* How many consecutive ids each channel claims, keyed as above.  Filled from
+ * the server's reported `span` on every render — deliberately NOT hardcoded,
+ * because the telemetry block's width is CAMERA_MAX_SLOTS and that lives in
+ * the firmware.  Defaults to 1 for any channel the server didn't report a
+ * span for, which is also what an older firmware looks like. */
+let canChannelSpans = {};
+
+function spanOf(key) {
+    const n = canChannelSpans[key];
+    return (Number.isInteger(n) && n >= 1) ? n : 1;
+}
+
+/* Inclusive id range a channel occupies: [id, id + span - 1]. */
+function rangeOf(key, id) {
+    return { lo: id, hi: id + spanOf(key) - 1 };
+}
+
+function formatRange(key, id) {
+    const r = rangeOf(key, id);
+    return r.lo === r.hi ? formatCanId(r.lo)
+                         : `${formatCanId(r.lo)}–${formatCanId(r.hi)}`;
+}
+
+/* Human label for a channel, for error text — the row's own label, so the
+ * message reads in the operator's terms ("Camera Telemetry Base") rather
+ * than the wire key. */
+function labelOf(key) {
+    const row = document.querySelector(`.can-channel-row[data-channel="${key}"]`);
+    const lbl = row && row.querySelector('.settings-row-label');
+    return lbl ? lbl.textContent.trim() : key;
+}
 
 const CAN_ID_LIMITS = {
     /* Standard 11-bit and extended 29-bit upper bounds, with a shared lower
@@ -233,21 +270,43 @@ function validateCanSet(set) {
         if (ch.id < lim.min || ch.id > lim.max) {
             return {
                 ok: false,
-                msg: `${k}: ${formatCanId(ch.id)} out of range for ${ch.ide} (allowed ${formatCanId(lim.min)}–${formatCanId(lim.max)})`,
+                msg: `${labelOf(k)}: ${formatCanId(ch.id)} out of range for ${ch.ide} (allowed ${formatCanId(lim.min)}–${formatCanId(lim.max)})`,
+                badKeys: [k],
+            };
+        }
+        /* §6.4 rule 1 — the whole block must fit, not just the base.  A base
+         * of 0x7FE is a legal identifier but leaves cameras 3 and 4 nowhere
+         * to go, and that is the check whose absence would put malformed
+         * identifiers on a vehicle bus. */
+        const span = spanOf(k);
+        if (span > 1 && ch.id + span - 1 > lim.max) {
+            return {
+                ok: false,
+                msg: `${labelOf(k)}: base ${formatCanId(ch.id)} leaves no room for its ${span}-id block (max base ${formatCanId(lim.max - span + 1)})`,
                 badKeys: [k],
             };
         }
     }
     /* Cross-channel collision check.  Cross-IDE same-ID counts as a collision
-     * even though the bus permits it (design §8.6). */
+     * even though the bus permits it (design §8.6).
+     *
+     * Compares RANGES rather than ids (camera-telemetry.md §6.4 rule 3): a
+     * cam_status of 0x612 against a telemetry base of 0x610 is a real
+     * collision that an id-equality test waves straight through, after which
+     * two frames fight over one identifier on the bus. */
     for (let i = 0; i < CAN_CHANNEL_KEYS.length; i++) {
         for (let j = i + 1; j < CAN_CHANNEL_KEYS.length; j++) {
-            const a = set[CAN_CHANNEL_KEYS[i]], b = set[CAN_CHANNEL_KEYS[j]];
-            if (a.ide === b.ide && a.id === b.id) {
+            const ka = CAN_CHANNEL_KEYS[i], kb = CAN_CHANNEL_KEYS[j];
+            const a = set[ka], b = set[kb];
+            if (a.ide !== b.ide) continue;
+            const ra = rangeOf(ka, a.id), rb = rangeOf(kb, b.id);
+            if (ra.lo <= rb.hi && rb.lo <= ra.hi) {
+                /* §6.4 rule 4 — name both ranges concretely.  "id collision"
+                 * is not actionable; "0x610–0x613 overlaps 0x612" is. */
                 return {
                     ok: false,
-                    msg: `${CAN_CHANNEL_KEYS[i]} and ${CAN_CHANNEL_KEYS[j]} share ${formatCanId(a.id)} — IDs must be distinct`,
-                    badKeys: [CAN_CHANNEL_KEYS[i], CAN_CHANNEL_KEYS[j]],
+                    msg: `${labelOf(ka)} ${formatRange(ka, a.id)} overlaps ${labelOf(kb)} ${formatRange(kb, b.id)}`,
+                    badKeys: [ka, kb],
                 };
             }
         }
@@ -266,6 +325,37 @@ function canSettingsHasChanges() {
         if (cur.ide !== init.ide || cur.id !== init.id) return true;
     }
     return false;
+}
+
+/* Render each base channel's occupied block beneath its row, recomputed from
+ * what is currently typed.  This is what makes "place the base somewhere with
+ * headroom" (§6.2) actionable instead of a line in a document — the operator
+ * sees 0x610–0x613 move as they edit. */
+function updateSpanHints() {
+    for (const k of CAN_CHANNEL_KEYS) {
+        const row  = document.querySelector(`.can-channel-row[data-channel="${k}"]`);
+        const hint = row && row.querySelector('.can-span-hint');
+        if (!hint) continue;                      /* scalar channel — no hint */
+        const span = spanOf(k);
+        const id   = parseCanIdHex(row.querySelector('.can-id-input').value);
+        const ide  = row.querySelector('.can-ide-select').value;
+        const lim  = CAN_ID_LIMITS[ide];
+        if (id === null || span <= 1) {
+            /* Unparseable mid-typing, or the firmware reports a scalar: say
+             * nothing rather than guess at a range. */
+            hint.textContent = '';
+            hint.classList.remove('is-bad');
+            continue;
+        }
+        const cameras = `${span} camera${span === 1 ? '' : 's'}`;
+        if (lim && id + span - 1 > lim.max) {
+            hint.textContent = `Needs ${span} ids from ${formatCanId(id)} — past ${formatCanId(lim.max)}`;
+            hint.classList.add('is-bad');
+        } else {
+            hint.textContent = `Uses ${formatRange(k, id)} (${cameras})`;
+            hint.classList.remove('is-bad');
+        }
+    }
 }
 
 function updateCanHint() {
@@ -322,6 +412,7 @@ document.getElementById('can-bitrate-select').addEventListener('change', () => {
 function onChannelChange(key) {
     /* Live validation reflects the current visible state (incl. the just-edited
      * row), so collisions surface immediately even before blur fires the post. */
+    updateSpanHints();          /* keep the hint in step with what we validate */
     const set = readCanSet();
     const v = validateCanSet(set);
     if (!v.ok) {
@@ -346,15 +437,28 @@ CAN_CHANNEL_KEYS.forEach(key => {
      * if still valid.  Hex input posts on blur to avoid flapping mid-typing. */
     ideSel.addEventListener('change', () => onChannelChange(key));
     idInp.addEventListener('blur',   () => onChannelChange(key));
+    /* onChannelChange refreshes the hint on both of those paths; this extra
+     * listener is what makes it follow every keystroke, while the POST still
+     * waits for blur so a half-typed id never reaches the server. */
+    idInp.addEventListener('input',  updateSpanHints);
 });
 
 function renderCanSettings(d) {
     document.getElementById('can-bitrate-select').value = String(d.bitrate_bps);
+    /* Spans first — validation and the range hints both read them. */
+    canChannelSpans = {};
+    for (const k of CAN_CHANNEL_KEYS) {
+        if (d.channels[k] && d.channels[k].span !== undefined) {
+            canChannelSpans[k] = d.channels[k].span;
+        }
+    }
     for (const k of CAN_CHANNEL_KEYS) {
         const row = document.querySelector(`.can-channel-row[data-channel="${k}"]`);
+        if (!row || !d.channels[k]) continue;    /* channel absent on this build */
         row.querySelector('.can-ide-select').value = d.channels[k].ide;
         row.querySelector('.can-id-input').value   = formatCanId(d.channels[k].id);
     }
+    updateSpanHints();
     updateCanHint();
     clearCanError();
 }
@@ -368,13 +472,16 @@ document.getElementById('can-reset-btn').addEventListener('click', () => {
             cam_status:   { ide: 'std', id: 0x601 },
             gps_utc:      { ide: 'std', id: 0x602 },
             shutdown_req: { ide: 'std', id: 0x603 },
+            /* 0x610, not 0x604 — leaves 0x604-0x60F free for future scalar
+             * channels so the block can grow (§6.2). */
+            cam_telemetry_base: { ide: 'std', id: 0x610 },
         },
     };
     postCanSettings(body).then(() => {
         /* Re-render inputs from the server's now-authoritative snapshot so
-         * the four channel rows show 0x600/0x601/0x602/0x603.  Re-fetch
-         * rather than reuse canSettingsInitial — that snapshot may be older
-         * than the server (e.g. another tab changed something). */
+         * the channel rows show 0x600-0x603 and the 0x610 telemetry base.
+         * Re-fetch rather than reuse canSettingsInitial — that snapshot may
+         * be older than the server (e.g. another tab changed something). */
         apiFetch('GET', '/api/settings/can').then(renderCanSettings).catch(() => {});
     }).catch(() => {});
 });

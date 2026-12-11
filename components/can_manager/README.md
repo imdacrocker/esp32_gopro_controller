@@ -121,7 +121,7 @@ All five CAN channels are independently configurable as Standard 11-bit or Exten
 | `0x601` std | ESP32 → RaceCapture | Bytes 0–3: `CAMERA_CAN_STATE_*` for Cam 1, Cam 2, Cam 3, Cam 4 respectively, transmitted at 5 Hz | `CAN_CH_CAM_STATUS` |
 | `0x602` std | RaceCapture → ESP32 | 64-bit little-endian Unix epoch in milliseconds (GPS UTC, 25 Hz once locked) | `CAN_CH_GPS_UTC` |
 | `0x603` std | RaceCapture → ESP32 | Byte 0 non-zero = request shutdown. Idempotent. | `CAN_CH_SHUTDOWN_REQ` |
-| `0x610`–`0x613` std | ESP32 → RaceCapture | Per-camera telemetry, one 8-byte frame per slot at `base + (N−1)`, transmitted at 5 Hz. See below. | `CAN_CH_CAM_TELEMETRY` |
+| `0x610`–`0x613` std | ESP32 → RaceCapture | Per-camera telemetry, one 8-byte frame per slot at `base + (N−1)`, transmitted at 5 Hz. See below. | `CAN_CH_CAM_TELEMETRY_BASE` |
 
 RX dispatch matches the full `(id, ide)` tuple — a Standard `0x600` and an Extended `0x600` are distinct frames and reach distinct (or no) handlers. The bitrate is configurable independently; both bitrate and channel IDs apply on next boot.
 
@@ -176,7 +176,7 @@ Namespace `can_mgr`:
 | `ch_status` | `u32` | Same packing — camera status TX channel |
 | `ch_utc` | `u32` | Same packing — GPS UTC RX channel |
 | `ch_shut` | `u32` | Same packing — shutdown request RX channel |
-| `ch_tele` | `u32` | Same packing — camera telemetry TX **base**. A stored base that no longer leaves room for its block (e.g. after `CAMERA_MAX_SLOTS` grows) is rejected at boot with a warning and the default substituted |
+| `ch_telbase` | `u32` | Same packing — camera telemetry TX **base**. A stored base that no longer leaves room for its block (e.g. after `CAMERA_MAX_SLOTS` grows) is rejected at boot with a warning and the default substituted |
 
 All channel and bitrate keys apply on next boot; the running state is frozen for the boot session.
 

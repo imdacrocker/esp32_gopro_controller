@@ -131,7 +131,7 @@ typedef enum {
      * can_manager_channel_span() consecutive identifiers rather than one.
      * Default base 0x610 → block 0x610-0x613 at four slots.
      */
-    CAN_CH_CAM_TELEMETRY,
+    CAN_CH_CAM_TELEMETRY_BASE,
     CAN_CH_COUNT,
 } can_channel_id_t;
 
@@ -165,8 +165,8 @@ esp_err_t can_manager_set_channel(can_channel_id_t ch, can_channel_t value);
 
 /*
  * How many consecutive CAN identifiers a channel occupies, starting at its
- * configured id.  1 for every channel except CAN_CH_CAM_TELEMETRY, which owns
- * a block of CAMERA_MAX_SLOTS (camera-telemetry.md §6.2).
+ * configured id.  1 for every channel except CAN_CH_CAM_TELEMETRY_BASE,
+ * which owns a block of CAMERA_MAX_SLOTS (camera-telemetry.md §6.2).
  *
  * Callers validating or collision-checking channel assignments must use this
  * rather than assuming one id per channel: a telemetry base of 0x610 makes
