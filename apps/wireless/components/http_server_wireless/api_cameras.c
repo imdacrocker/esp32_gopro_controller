@@ -115,6 +115,23 @@ static const char *camera_status_str(const camera_slot_info_t *info)
     return info->first_pair_complete ? "connecting" : "pairing";
 }
 
+/* camera_sd_state_t -> the API's string vocabulary (camera-telemetry.md
+ * §10.2).  An explicit switch, not an indexed table: the states are a wire
+ * enum and a silent out-of-range index would read as a valid card. */
+static const char *sd_state_str(camera_sd_state_t s)
+{
+    switch (s) {
+    case CAMERA_SD_OK:           return "ok";
+    case CAMERA_SD_FULL:         return "full";
+    case CAMERA_SD_REMOVED:      return "removed";
+    case CAMERA_SD_FORMAT_ERROR: return "format_error";
+    case CAMERA_SD_BUSY:         return "busy";
+    case CAMERA_SD_SWAPPED:      return "swapped";
+    case CAMERA_SD_UNKNOWN:
+    default:                     return "unknown";
+    }
+}
+
 static const char *repair_reason_str(camera_repair_reason_t r)
 {
     switch (r) {
@@ -155,6 +172,10 @@ static const char *pair_error_str(pair_attempt_error_t e)
     }
 }
 
+/* Per-row byte budget for the /api/paired-cameras array — see BUF_SIZE in
+ * handler_paired_cameras for the arithmetic. */
+#define CAM_JSON_ROW_MAX 576u
+
 /* ---- GET /api/paired-cameras ---------------------------------------------
  *
  * The `slot` and `index` fields in the JSON are 1-based — the first paired
@@ -168,8 +189,21 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
 {
     int count = camera_manager_get_slot_count();
 
-    /* Each slot JSON entry is at most ~330 bytes; 4 slots + brackets = ~1.4k. */
-    const size_t BUF_SIZE = 1536;
+    /*
+     * Worst-case row is 459 bytes, measured by running this format string
+     * against maximal arguments (31-char name, 19-char model name, 17-char
+     * MAC, "rc_emulation", "needs_repair", "key_rejected", and a telemetry
+     * object of ~160).  CAM_JSON_ROW_MAX leaves ~117 bytes of headroom per
+     * row so the next field or two needs no recount.
+     *
+     * Derived from CAMERA_MAX_SLOTS rather than a flat constant.  This was
+     * 1536, and four cameras carrying telemetry need 1842 — it would have
+     * overflowed, and this handler's response to overflow is to drop the
+     * remaining cameras from the list, so the symptom would have been a
+     * camera quietly missing from the UI rather than an error.  Deriving it
+     * means raising the slot count raises the buffer.
+     */
+    const size_t BUF_SIZE = (size_t)CAMERA_MAX_SLOTS * CAM_JSON_ROW_MAX + 2u;
     char *buf = malloc(BUF_SIZE);
     if (!buf) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
@@ -197,6 +231,29 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
                              ? "rc_emulation" : "ble";
         const char *status = camera_status_str(&info);
 
+        /*
+         * Unknown telemetry goes on the wire as JSON null, not as the CAN
+         * sentinel.  null is unambiguous to the UI, where 0xFF would be a
+         * magic number the frontend had to know about; the sentinel
+         * convention belongs on the CAN wire, which has no way to say null
+         * (camera-telemetry.md §10.2).
+         */
+        char batt_str[8];
+        if (info.telemetry.batt_pct == CAMERA_BATT_PCT_UNKNOWN) {
+            snprintf(batt_str, sizeof(batt_str), "null");
+        } else {
+            snprintf(batt_str, sizeof(batt_str), "%u",
+                     (unsigned)info.telemetry.batt_pct);
+        }
+
+        char mins_str[8];
+        if (info.telemetry.rec_min_remaining == CAMERA_REC_MIN_UNKNOWN) {
+            snprintf(mins_str, sizeof(mins_str), "null");
+        } else {
+            snprintf(mins_str, sizeof(mins_str), "%u",
+                     (unsigned)info.telemetry.rec_min_remaining);
+        }
+
         int external = i + 1;   /* 1-based for the API surface */
         int n = snprintf(buf + pos, BUF_SIZE - pos,
             "%s{"
@@ -211,7 +268,16 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
             "\"needs_repair\":%s,"
             "\"repair_reason\":\"%s\","
             "\"bond_failures\":%u,"
-            "\"last_bond_fail_time\":%lu"
+            "\"last_bond_fail_time\":%lu,"
+            "\"telemetry\":{"
+                "\"battery_pct\":%s,"
+                "\"charging\":%s,"
+                "\"overheating\":%s,"
+                "\"overheat_latched\":%s,"
+                "\"cold\":%s,"
+                "\"sd_state\":\"%s\","
+                "\"minutes_remaining\":%s"
+            "}"
             "}",
             first ? "" : ",",
             external, external,
@@ -224,10 +290,21 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
             info.needs_repair ? "true" : "false",
             repair_reason_str(info.repair_reason),
             (unsigned)info.bond_failures,
-            (unsigned long)info.last_bond_fail_time);
+            (unsigned long)info.last_bond_fail_time,
+            batt_str,
+            info.telemetry.charging         ? "true" : "false",
+            info.telemetry.overheating      ? "true" : "false",
+            info.telemetry.overheat_latched ? "true" : "false",
+            info.telemetry.cold             ? "true" : "false",
+            sd_state_str(info.telemetry.sd_state),
+            mins_str);
 
         if (n < 0 || (size_t)n >= BUF_SIZE - pos) {
-            /* Truncation — stop here rather than emit corrupt JSON. */
+            /* Truncation — stop here rather than emit corrupt JSON.  The
+             * budget above should make this unreachable; log it, because the
+             * only visible symptom is a camera list that is quietly short. */
+            ESP_LOGW(TAG, "paired-cameras JSON truncated at slot %d (%u/%u bytes)",
+                     i, (unsigned)pos, (unsigned)BUF_SIZE);
             break;
         }
         pos += (size_t)n;

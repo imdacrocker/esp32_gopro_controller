@@ -656,6 +656,73 @@ function makeShutterBtn(cam) {
         data-slot="${cam.slot}" data-on="${isRec ? 'false' : 'true'}">${label}</button>`;
 }
 
+/* ---- Telemetry on the camera cards (camera-telemetry.md §10.2) ----------- *
+ *
+ * Every value here comes from a lookup table or a clamped number, never
+ * straight from the device, so none of it can carry markup into innerHTML.
+ */
+
+/* Anything other than "ok" is shown INSTEAD of the remaining-time figure:
+ * "SD card full" is the useful message and "0m left" beside it is noise.
+ * "unknown" is absent on purpose — it means we have not heard yet, which is
+ * not worth a pill. */
+const SD_STATE_TEXT = {
+    full:         'SD card full',
+    removed:      'No SD card',
+    format_error: 'SD needs formatting',
+    busy:         'SD card busy',
+    swapped:      'SD card changed',
+};
+
+/* The camera reports minutes; "2h 22m" saves the operator the division. */
+function formatMinutes(min) {
+    if (min < 60) return `${min}m`;
+    const h = Math.floor(min / 60), m = min % 60;
+    return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+function makeTelemetry(cam) {
+    const t = cam.telemetry;
+    if (!t) return '';     /* variant with no telemetry source (e.g. wired) */
+
+    const bits = [];
+
+    /* Battery.  null means the camera has not reported one, which is not the
+     * same as a flat battery — so render nothing rather than 0%. */
+    if (Number.isFinite(t.battery_pct)) {
+        const pct  = Math.max(0, Math.min(100, Math.round(t.battery_pct)));
+        const low  = (pct <= 15 && !t.charging) ? ' is-low' : '';
+        const bolt = t.charging ? '<span class="cam-charging" title="Charging">⚡</span>' : '';
+        bits.push(`<span class="cam-batt${low}">${bolt}${pct}%</span>`);
+    } else if (t.charging) {
+        /* Charging can be known while the percentage is not. */
+        bits.push('<span class="cam-batt"><span class="cam-charging" title="Charging">⚡</span>Charging</span>');
+    }
+
+    const sdMsg = SD_STATE_TEXT[t.sd_state];
+    if (sdMsg) {
+        bits.push(`<span class="cam-sd-warn">${sdMsg}</span>`);
+    } else if (Number.isFinite(t.minutes_remaining)) {
+        bits.push(`<span class="cam-rec-left">${formatMinutes(t.minutes_remaining)} left</span>`);
+    }
+
+    /* Thermal.  Live overheating and the latched flag render differently on
+     * purpose: one is happening now, the other says this camera was last seen
+     * overheating — which is the whole point of the latch, because it is what
+     * explains a camera that stopped recording or dropped its link.  One
+     * shared icon would throw that distinction away. */
+    if (t.overheating) {
+        bits.push('<span class="cam-thermal is-hot" title="Camera reports it is overheating">Overheating</span>');
+    } else if (t.overheat_latched) {
+        bits.push('<span class="cam-thermal was-hot" title="Reported overheating earlier — may explain a stopped recording or dropped link">Overheated earlier</span>');
+    }
+    if (t.cold) {
+        bits.push('<span class="cam-thermal is-cold" title="Camera reports its battery is too cold">Cold</span>');
+    }
+
+    return bits.length ? `<div class="cam-telemetry">${bits.join('')}</div>` : '';
+}
+
 function renderCameraCards(cameras) {
     lastCameraList = cameras;
 
@@ -691,6 +758,7 @@ function renderCameraCards(cameras) {
             </div>
             ${modelLine}
             ${nameLine}
+            ${makeTelemetry(cam)}
             <div class="cam-footer">
                 ${makeShutterBtn(cam)}
             </div>`;

@@ -688,6 +688,9 @@ esp_err_t camera_manager_get_slot_info(int slot, camera_slot_info_t *out)
      * lock independently. */
     out->desired_recording = cam_core_get_desired(slot);
     out->is_recording      = cam_core_is_recording(slot);
+    /* Also cam_core-owned, and it takes cam_core's lock: it must stay out
+     * here with the others, not move up into our locked block. */
+    cam_core_get_telemetry(slot, &out->telemetry);
     return ESP_OK;
 }
 

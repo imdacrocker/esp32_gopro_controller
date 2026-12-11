@@ -1155,8 +1155,10 @@ storage_remaining_mb, ... */` placeholder since the original design. This
 change fills it in:
 
 - Add `camera_telemetry_t telemetry;` to `camera_slot_info_t`
-  ([`camera_manager.h`](../../apps/wireless/components/camera_manager_wireless/include/camera_manager.h)),
-  replacing the placeholder comment. **In-RAM only — not persisted**, so
+  ([`camera_manager.h`](../../apps/wireless/components/camera_manager_wireless/include/camera_manager.h)).
+  (The `/* Future additions */` placeholder this was to replace had already
+  been dropped as the struct grew; the field is simply appended.)
+  **In-RAM only — not persisted**, so
   `CAMERA_NV_SCHEMA_VERSION` is untouched and no flash erase or re-pair is
   needed on upgrade.
 - Populate it in `camera_manager_get_slot_info` via `cam_core_get_telemetry`.
@@ -1187,6 +1189,20 @@ frontend has to know about:
 Translating `0xFF` / `0xFFFF` to `null` at the API boundary keeps the sentinel
 convention where it belongs — on the CAN wire, where a null isn't expressible
 — instead of leaking it into the UI.
+
+**The wired variant omits the object entirely.** `gopro_usb` implements no
+`get_telemetry`, so an all-unknown object would cost bytes and render nothing;
+[`api_camera_wired.c`](../../apps/wired/components/http_server_wired/api_camera_wired.c)
+leaves it out, as it already does for the re-pair fields, and the card
+renderer treats absent and all-unknown identically. Nothing in the UI forks on
+variant.
+
+**Buffer budget.** The handler's `BUF_SIZE` was a flat 1536 with a per-row
+estimate of ~330. The real row with telemetry is **459 bytes**, so four
+cameras need 1842 — it would have overflowed, and this handler's response to
+overflow is to stop emitting rows, i.e. a camera quietly missing from the UI.
+`BUF_SIZE` is now `CAMERA_MAX_SLOTS × 576`, so the slot count drives it, and
+the truncation path logs a warning instead of failing silently.
 
 Card display:
 
