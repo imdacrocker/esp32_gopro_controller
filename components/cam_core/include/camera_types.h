@@ -105,6 +105,86 @@ typedef enum {
     MISMATCH_ACTION_STOP  = 2,
 } mismatch_action_t;
 
+/* ---- CAN camera state (§14.2) ----
+ *
+ * Moved here from cam_core.h so pure-logic compilation units (telemetry_pack.c)
+ * and their host tests can use it without pulling in ESP-IDF headers (§23.2).
+ * cam_core.h includes this header, so every existing user is unaffected.
+ */
+typedef enum {
+    CAMERA_CAN_STATE_UNDEFINED    = 0,
+    CAMERA_CAN_STATE_DISCONNECTED = 1,
+    CAMERA_CAN_STATE_IDLE         = 2,
+    CAMERA_CAN_STATE_RECORDING    = 3,
+} camera_can_state_t;
+
+/* ---- Per-camera telemetry (docs/design/camera-telemetry.md §5) ----------- *
+ *
+ * Battery, charging, thermal and storage values read from the camera and
+ * broadcast on the CAN bus.  Every field has an explicit "unknown" encoding:
+ * a camera that is disconnected, or whose firmware does not report a given
+ * status, must never produce a plausible-looking zero.  "0% battery, 0
+ * minutes left, SD OK" reads as a genuine emergency on a dash; the sentinels
+ * let a consumer mask the channel instead.
+ */
+
+#define CAMERA_BATT_PCT_UNKNOWN  0xFFu    /* camera's own range is 0-100 */
+#define CAMERA_REC_MIN_UNKNOWN   0xFFFFu
+#define CAMERA_REC_MIN_MAX       0xFFFEu  /* clamp; 0xFFFF reserved above */
+
+/* Byte 1 of the per-camera CAN frame (§6.3).  Defined here so the packer,
+ * the host tests, the web UI and the can_manager README cannot disagree
+ * about bit positions. */
+#define CAMERA_TELE_FLAG_CHARGING          0x01u
+#define CAMERA_TELE_FLAG_OVERHEATING       0x02u
+#define CAMERA_TELE_FLAG_COLD              0x04u
+#define CAMERA_TELE_FLAG_OVERHEAT_LATCHED  0x08u
+
+/* Payload length of one per-camera telemetry frame. */
+#define CAMERA_TELE_FRAME_LEN  8u
+
+/*
+ * SD-card health.  Deliberately renumbered rather than passing GoPro's
+ * PRIMARY_STORAGE (status 33) values through: GoPro uses -1 for unknown,
+ * which gives us no usable zero value, and a dense range keeps the enum
+ * inside one frame byte with room to grow (§4.3).
+ */
+typedef enum {
+    CAMERA_SD_UNKNOWN      = 0,
+    CAMERA_SD_OK           = 1,
+    CAMERA_SD_FULL         = 2,
+    CAMERA_SD_REMOVED      = 3,
+    CAMERA_SD_FORMAT_ERROR = 4,
+    CAMERA_SD_BUSY         = 5,
+    CAMERA_SD_SWAPPED      = 6,
+} camera_sd_state_t;
+
+typedef struct {
+    /* 0-100, or CAMERA_BATT_PCT_UNKNOWN.  GoPro status 70. */
+    uint8_t           batt_pct;
+    /* Camera reports bars == CHARGING (status 2 == 4).  This is "the camera
+     * says it is charging", NOT "a cable is attached" — a plugged-in camera
+     * that is already full reports false (§4.4). */
+    bool              charging;
+    /* Live thermal flags, GoPro status 6 and 85.  Both false when the camera
+     * is unreachable — use overheat_latched for the diagnostic signal. */
+    bool              overheating;
+    bool              cold;
+    /* Sticky: overheating has been observed and not since been contradicted
+     * by the camera itself.  Deliberately survives a disconnect, because a
+     * camera that overheats stops recording and drops its BLE link — so the
+     * live flag would read false at exactly the sample that explains the
+     * stop.  Owned by cam_core, not by the driver (§5.3). */
+    bool              overheat_latched;
+    camera_sd_state_t sd_state;
+    /* Recordable minutes at the camera's CURRENT PRESET, or
+     * CAMERA_REC_MIN_UNKNOWN.  Derived from GoPro status 35 (seconds).
+     * NOT a measure of free space: a resolution change moves this with no
+     * change to the card, and two cameras on identical cards can
+     * legitimately disagree (§4.2). */
+    uint16_t          rec_min_remaining;
+} camera_telemetry_t;
+
 /*
  * Pure mismatch step function — no side effects, no platform dependencies.
  * Exported here so mismatch.c can be compiled for host-side unit tests
@@ -128,3 +208,25 @@ mismatch_action_t mismatch_step(desired_recording_t       desired,
  * platform dependencies (§23.2).
  */
 bool reorder_is_valid_permutation(const int *order, int count, int domain_size);
+
+/*
+ * Convert GoPro status 35 (recordable seconds) to the whole-minute uint16 the
+ * CAN frame carries.  Truncates — never overstates how much is left — and
+ * clamps to CAMERA_REC_MIN_MAX so an implausible figure can never be mistaken
+ * for CAMERA_REC_MIN_UNKNOWN.  Lives here rather than in the BLE status
+ * parser so the arithmetic is host-testable; the parser calls it.
+ * No side effects, no platform dependencies (§23.2).
+ */
+uint16_t telemetry_minutes_from_seconds(uint32_t seconds);
+
+/*
+ * Pack one camera's telemetry plus its recording state into the 8-byte CAN
+ * payload defined in docs/design/camera-telemetry.md §6.3.  `out` must have
+ * room for CAMERA_TELE_FRAME_LEN bytes.  A NULL `tele` yields a well-formed
+ * all-unknown frame (still carrying rec_state), so a caller that cannot read
+ * a slot never puts stale stack bytes on the bus.
+ * No side effects, no platform dependencies (§23.2).
+ */
+void telemetry_pack_camera(const camera_telemetry_t *tele,
+                            camera_can_state_t        rec_state,
+                            uint8_t                   out[8]);

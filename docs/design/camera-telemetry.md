@@ -540,6 +540,12 @@ rec_min_remaining = clamp(camera_seconds / 60, 0, 0xFFFE)
 - A camera reporting under 60 s left reports 0 minutes, which is correct and
   distinct from unknown. Pair it with `sd_state` for the reason why.
 
+The arithmetic itself lives in `telemetry_pack.c` as
+`telemetry_minutes_from_seconds()` rather than inline in the BLE status
+parser, so the truncation and the clamp are covered by host tests (§11.1).
+The parser calls it, so §3's "the BLE layer does the scaling" still holds —
+only the arithmetic moved somewhere testable.
+
 ---
 
 ## 6. CAN frame layout
@@ -965,20 +971,38 @@ A new pure-logic file, `components/cam_core/telemetry_pack.c`, with no ESP-IDF
 headers, declared in `camera_types.h`:
 
 ```c
+/* Seconds (GoPro status 35) → the whole-minute uint16 the frame carries.
+ * Truncates, and clamps to CAMERA_REC_MIN_MAX so a large figure can never
+ * read as CAMERA_REC_MIN_UNKNOWN.  Called by the BLE status parser. */
+uint16_t telemetry_minutes_from_seconds(uint32_t seconds);
+
 /*
  * Pack one camera's telemetry plus its recording state into the 8-byte CAN
- * payload defined in camera-telemetry.md §6.3.  No side effects, no platform
- * dependencies (§23.2).
+ * payload defined in camera-telemetry.md §6.3.  A NULL `tele` yields a
+ * well-formed all-unknown frame (still carrying rec_state), so a caller that
+ * cannot read a slot never puts stale stack bytes on the bus.  No side
+ * effects, no platform dependencies (§23.2).
  */
 void telemetry_pack_camera(const camera_telemetry_t *tele,
                             camera_can_state_t        rec_state,
                             uint8_t                   out[8]);
 ```
 
-One function now rather than two, and it takes a single camera rather than an
+One pack function rather than two, and it takes a single camera rather than an
 array — the camera-major layout means the packer has no cross-slot concerns at
 all, which makes it markedly simpler to test than the field-major version it
 replaces.
+
+Two supporting details settled during implementation:
+
+- **`camera_can_state_t` moved from `cam_core.h` to `camera_types.h`.** The
+  packer needs it and `cam_core.h` pulls in `esp_err.h` / `esp_timer.h`, which
+  a host test cannot compile. `cam_core.h` includes `camera_types.h`, so every
+  existing user is unaffected.
+- **The flag bit masks are `#define`s in `camera_types.h`**
+  (`CAMERA_TELE_FLAG_CHARGING` and friends) rather than literals in the
+  packer, so the packer, the host tests, the web UI and the `can_manager`
+  README cannot disagree about bit positions.
 
 Splitting it out is what makes the wire format host-testable (§11.1), and
 follows the precedent of `mismatch.c` and `reorder_validate.c`.

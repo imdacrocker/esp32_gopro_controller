@@ -13,6 +13,7 @@ idf_component_register(
         "cam_core.c"
         "mismatch.c"
         "reorder_validate.c"
+        "telemetry_pack.c"
     INCLUDE_DIRS
         "include"
     REQUIRES

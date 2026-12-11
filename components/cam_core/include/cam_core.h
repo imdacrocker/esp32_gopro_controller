@@ -79,13 +79,12 @@ struct camera_driver {
 typedef bool   (*camera_model_match_fn)(camera_model_t model);
 typedef void  *(*camera_ctx_create_fn)(int slot);
 
-/* ---- CAN camera state (§14.2) ---- */
-typedef enum {
-    CAMERA_CAN_STATE_UNDEFINED    = 0,
-    CAMERA_CAN_STATE_DISCONNECTED = 1,
-    CAMERA_CAN_STATE_IDLE         = 2,
-    CAMERA_CAN_STATE_RECORDING    = 3,
-} camera_can_state_t;
+/* ---- CAN camera state (§14.2) ----
+ *
+ * `camera_can_state_t` now lives in camera_types.h (included above) so that
+ * pure-logic units compiled for host tests — telemetry_pack.c — can use it
+ * without ESP-IDF headers.  No change for users of this header.
+ */
 
 /* ---- Per-slot cam_core state record ---------------------------------------
  *

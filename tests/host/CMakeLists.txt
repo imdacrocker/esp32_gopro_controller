@@ -54,6 +54,10 @@ add_host_test(test_reorder_validate
     "${CMAKE_CURRENT_SOURCE_DIR}/test_reorder_validate.c"
     "${CAM_CORE_DIR}/reorder_validate.c")
 
+add_host_test(test_telemetry_pack
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_telemetry_pack.c"
+    "${CAM_CORE_DIR}/telemetry_pack.c")
+
 add_host_test(test_app_date_compare
     "${CMAKE_CURRENT_SOURCE_DIR}/test_app_date_compare.c"
     "${REPO_ROOT}/components/ota_io/app_date_compare.c")
