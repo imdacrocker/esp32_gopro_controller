@@ -10,6 +10,8 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-11
+
 ### Added
 - **"Needs re-pair" flag for cameras whose bond fails** — when a reconnect to
   an already-paired BLE camera can't be encrypted, the camera card now shows
@@ -157,6 +159,20 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   re-established. Direct start/stop commands were never affected.
 
 ### Changed
+- **Flash repartitioned — this release needs a full USB reflash and cannot
+  be installed over the air.** `factory` grows to 1 MB (recovery no longer
+  fits 768 KB on ESP-IDF v6.1.1), both OTA slots to 2 MB, `storage` shrinks
+  from 3 MB to 512 KB for the ~146 KB web UI, and a new 1.75 MB
+  feature-agnostic `assets` LittleFS volume is added for static data (such
+  as the planned timezone database) that can be updated over the air
+  independently of the app image. `nvs` keeps its offset deliberately, but
+  everything after it moves, so a board has to be reprovisioned with
+  `tools/flash_factory.ps1` instead of updated from the Updates panel. That
+  reflash wipes NVS: **all cameras must be re-paired** and settings
+  re-entered afterwards. Shrinking `storage` also cuts the UI OTA payload
+  from 3,145,728 B to 524,288 B, since the image is partition-sized.
+  `release-beta.yml` carried its own copy of the old offsets in its
+  factory-merge step and is corrected to match.
 - **`shutdown_manager` no longer depends on `open_gopro_ble`.**
   The BLE-terminate step is now routed through a new `terminate_link` vtable
   entry in `cam_core`; the BLE driver implements it, RC and USB leave it
@@ -176,6 +192,25 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 - **Updated sdkconfig.defaults** for both the wired and wireless variants, enabled the Wifi and CAN in iRam, cleaned up old unused brownout settings
 
 ### Internal
+- **Recovery app bumped to 1.2.0** — rebuilt on ESP-IDF v6.1.1 for the new
+  1 MB `factory` partition. Recovery reporting `1.2.0` in `/api/version` is
+  how to tell a unit has been reflashed with this release's `factory.bin`;
+  a unit still on `1.1.0` is running the old partition table.
+- **Toolchain moved to ESP-IDF v6.1.1.** All three apps build with no source
+  changes and no new warnings or deprecation notices; `dependencies.lock`,
+  the CI and release workflows, and the build docs follow. The `idf` floor in
+  `apps/wireless/main` and `apps/wired/main` is raised from `>=6.0` to
+  `>=6.1`, which is what the locks already required.
+- **Octal PSRAM (8 MB) enabled on the wireless and wired apps** through
+  `CAPS_ALLOC` rather than `MALLOC`, so plain `malloc()` keeps returning
+  internal DRAM and no existing BLE / WiFi / httpd allocation silently moves
+  to slower, non-DMA-capable memory — callers opt in with
+  `MALLOC_CAP_SPIRAM`. Recovery stays PSRAM-free to protect its size budget.
+- **`flash_factory.ps1` now fails the run when an external command fails.**
+  It checks `$LASTEXITCODE` after each of the five external steps (both
+  `idf.py` builds, the otadata stamp, merge-bin and write-flash) instead of
+  printing the success banner regardless — a run that could not open the
+  serial port previously reported provisioning as complete.
 - `cam_core` gains a `terminate_link` vtable slot and a `cam_core_terminate_link()`
   helper; BLE driver registers its `ble_gap_terminate` implementation there.
 - **Removed the dead `gopro_wifi_rc/diagnostic.c`** network-probe tool

@@ -20,6 +20,7 @@ The full system design is in [`design/ota.md`](design/ota.md). This page is the 
 
 1. Bump the root `VERSION` file (e.g. `0.2.1` → `0.2.2`), commit, push.
 2. *(only if recovery code changed)* Bump `CONFIG_APP_PROJECT_VER` in `apps/recovery/sdkconfig.defaults` independently.
+   For a **local** build (`tools/flash_factory.ps1`, `dev.ps1`), also fix the same line in the untracked `apps/recovery/sdkconfig`, or delete that file: a saved `sdkconfig` overrides `sdkconfig.defaults`, so the old version would otherwise be stamped into the binary. CI checks out clean and is unaffected.
 3. **Actions → release-beta → Run workflow.** Runs the variant matrix; for each variant publishes `v$VERSION-<variant>` as prerelease and moves the `latest-beta-<variant>` floating tag.
 4. Test on a device: channel = beta → Check for updates → Install. Validates the new bytes.
 5. **Actions → release-promote → Run workflow** with `tag = v$VERSION` (the unsuffixed base — the workflow appends `-<variant>` per matrix entry). Flips each variant's source release out of prerelease and moves `latest-stable-<variant>` to the same bytes (no rebuild).
