@@ -4,26 +4,56 @@
 # Bootloader:      0x000000 – 0x007FFF  (32 KB, IDF default)
 # Partition table: 0x008000 – 0x008FFF  (4 KB, IDF default)
 #
-# `factory` is the recovery app (sibling project esp32_gopro_canbus_recovery).
-# `ota_0` and `ota_1` are the A/B slots for the wireless app — `esp_ota_begin`
-#   refuses to write to the running partition, so two slots are needed for
-#   in-place upgrades from the wireless app's web UI (docs/design/ota.md §6 / §13).
-# `storage` is the LittleFS web UI for the wireless app.
-# Free 0x740000 .. 0x800000 (~768 KB) reserved for future use.
+# `factory` is the recovery app (apps/recovery).
+# `ota_0` and `ota_1` are the A/B slots for the wireless/wired apps —
+#   `esp_ota_begin` refuses to write to the running partition, so two slots are
+#   needed for in-place upgrades from the web UI (docs/design/ota.md §6 / §13).
+# `storage` is the LittleFS web UI. It ships over OTA as a partition-sized
+#   image (§5 manifest pairs app.bin with storage.bin), so it is kept only as
+#   large as the UI needs — every spare byte here is paid for on every update.
 #
-# Deviations from docs/design/ota.md §3:
-#   - factory grew from 512 KB → 768 KB. WiFi-capable IDF v6 recovery is ~700 KB
-#     minimum (libnet80211 + lwIP + libpp alone are ~290 KB).
-#   - ota_0 shrank from 1.94 MB → 1.69 MB. Main app is ~1.2 MB; comfortable.
-#   - ota_1 added now (§3 deferred it to "future"). Without ota_1, in-place OTA
-#     from main fails (ESP_ERR_OTA_PARTITION_CONFLICT — can't write the running
-#     partition). The 1.69 MB came out of the 2.4 MB future-reserve.
+# `assets` is a general-purpose read-only LittleFS partition for large static
+#   data that is NOT tied to an app release: reference databases, lookup
+#   tables, and similar. It exists so such data does not have to ride inside
+#   `storage` (which would add its full size to every UI update) or inside the
+#   app image (which would consume both OTA slots).
+#
+#   It is deliberately feature-agnostic. The first tenant is the timezone
+#   feature (docs/design/auto-timezone.md): a ZoneDetect database plus a
+#   zone→POSIX-rule table, ~1.13 MB together. Later tenants should just add
+#   files under their own subdirectory rather than getting a partition each.
+#
+#   Conventions for tenants:
+#     - One subdirectory per feature, e.g. /assets/tz/.
+#     - Read-only at runtime. The partition is rewritten wholesale by an OTA
+#       asset update, so anything written here out-of-band is lost.
+#     - Updated independently of app/UI: see docs/design/ota.md §5. Its version
+#       is NOT locked to app.version, because this data tracks upstream release
+#       cycles (IANA tzdata, etc.) rather than firmware releases.
+#
+# Free 0x760000 .. 0x800000 (640 KB) reserved for future use.
+#
+# App partitions must stay 64 KB (0x10000) aligned.
+#
+# Sizing rationale (measured against ESP-IDF v6.1.1 builds):
+#   - factory  1 MB     recovery is 751,248 B (72%). Was 768 KB / 95.5% full,
+#                       which tripped IDF's "app partition nearly full" warning.
+#   - ota_0/1  2 MB     wireless is 1,434,048 B; +~60 KB for the timezone lib
+#                       and zone→rule table puts it at ~71%.
+#   - storage  512 KB   gzipped web UI is ~150 KB (29%). Was 3 MB — i.e. 2.8 MB
+#                       unused, and 3 MB on the wire per UI update.
+#   - assets   1.75 MB  timezone data is ~1.13 MB (62%), leaving room for a
+#                       second tenant without another repartition.
+#
+# Changing these offsets requires a full reflash (esptool write-flash), not an
+# OTA. `nvs` is deliberately left at 0x009000 so BLE bonds and settings survive.
 #
 # Name,     Type,  SubType,  Offset,    Size,
 nvs,         data,  nvs,      0x009000,  0x006000,
 otadata,     data,  ota,      0x00F000,  0x002000,
 phy_init,    data,  phy,      0x011000,  0x001000,
-factory,     app,   factory,  0x020000,  0x0C0000,
-ota_0,       app,   ota_0,    0x0E0000,  0x1B0000,
-storage,     data,  spiffs,   0x290000,  0x300000,
-ota_1,       app,   ota_1,    0x590000,  0x1B0000,
+factory,     app,   factory,  0x020000,  0x100000,
+ota_0,       app,   ota_0,    0x120000,  0x200000,
+ota_1,       app,   ota_1,    0x320000,  0x200000,
+storage,     data,  spiffs,   0x520000,  0x080000,
+assets,      data,  spiffs,   0x5A0000,  0x1C0000,

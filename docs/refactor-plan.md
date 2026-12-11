@@ -35,7 +35,7 @@ single mismatch underlay the paired-cameras JSON bug.
 ## Phase 0 — Test & CI foundation (do first; protects every later change)
 
 - [x] **CI build gate**: `.github/workflows/ci.yml` builds `apps/wireless` and
-      `apps/recovery` (ESP-IDF v6.0.1 / esp32s3) on every push and PR.
+      `apps/recovery` (ESP-IDF v6.1.1 / esp32s3) on every push and PR.
 - [x] **Host unit-test harness** (`tests/host/`, CMake + CTest + Unity via
       FetchContent, runs on plain gcc — no ESP-IDF). Initial coverage:
       `mismatch.c` truth table (exhaustive) and `gopro_model` capability
@@ -144,7 +144,7 @@ single mismatch underlay the paired-cameras JSON bug.
       ambiguity it described is vestigial now that pairing is model-locked.
 - [~] **log_ring.c:135** — flagged as a UART leak of DEBUG/VERBOSE under
       `CONFIG_LOG_COLORS=y`, but **verified not actually broken** in ESP-IDF
-      v6.0.1 (the toolchain pinned in `dev.ps1`). The macros `LOG_COLOR_D` and
+      v6.1.1 (the toolchain pinned in the workflows). The macros `LOG_COLOR_D` and
       `LOG_COLOR_V` in `components/log/include/esp_log_color.h` are
       unconditionally defined as `""` (empty strings) in both the
       `!ESP_LOG_COLOR_DISABLED` and `ESP_LOG_COLOR_DISABLED` branches — only
@@ -263,7 +263,7 @@ single mismatch underlay the paired-cameras JSON bug.
       pooled httpd gets an explicit "must add mutex here" pointer.
 - [x] **http_server socket timeouts** (driver.c:232) — flagged as "no
       `recv_wait_timeout`/`send_wait_timeout`", but **verified that ESP-IDF
-      v6.0.1's `HTTPD_DEFAULT_CONFIG()` already sets both to 5 s by default**
+      v6.1.1's `HTTPD_DEFAULT_CONFIG()` already sets both to 5 s by default**
       and the wireless app retains that default. The "no timeout" framing in the
       plan entry was wrong. The real gap was **slow-trickle slowloris**: a
       malicious client sending one byte every 4 s keeps each `httpd_req_recv`
