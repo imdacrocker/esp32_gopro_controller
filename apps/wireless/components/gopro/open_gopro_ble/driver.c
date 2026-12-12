@@ -191,16 +191,28 @@ void open_gopro_ble_sync_time_all(void)
 
 /* ---- camera_driver_t vtable --------------------------------------------- */
 
+/*
+ * NOTE: cached_status is deliberately NOT set here.
+ *
+ * It used to be: both of these latched the commanded state the instant the
+ * write was handed to ble_core.  But ble_core_gatt_write() only queues — it
+ * returns ESP_OK long before the ATT request is even transmitted — so a write
+ * the camera never received still left cached_status claiming success.  The
+ * mismatch reconciler reads exactly that field, so a dropped shutter became
+ * invisible: desired == actual, nothing to correct, and the web UI showed the
+ * commanded state the whole time.
+ *
+ * The latch now happens in on_shutter_write_done() (control.c) once the camera
+ * has acked, and a failed write clears cam_core's grace so the next 2 s poll
+ * retries.  Until the ack arrives cached_status holds the camera's last known
+ * real state, which is the honest answer and keeps the reconciler armed.
+ */
 static esp_err_t drv_start_recording(void *arg)
 {
     gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
     if (gopro_control_send_shutter(ctx, true) != 0) {
         return ESP_FAIL;
     }
-    /* Optimistically reflect the intent so the next mismatch poll cycle
-     * observes the state we just commanded; the next status poll will
-     * confirm or correct it. */
-    ctx->cached_status = CAMERA_RECORDING_ACTIVE;
     return ESP_OK;
 }
 
@@ -210,7 +222,6 @@ static esp_err_t drv_stop_recording(void *arg)
     if (gopro_control_send_shutter(ctx, false) != 0) {
         return ESP_FAIL;
     }
-    ctx->cached_status = CAMERA_RECORDING_IDLE;
     return ESP_OK;
 }
 

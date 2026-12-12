@@ -72,8 +72,33 @@ typedef struct {
     /* BLE keepalive timer (3 s) */
     esp_timer_handle_t keepalive_timer;
 
-    /* Recording-status poll (GetStatusValue every GOPRO_STATUS_POLL_INTERVAL_MS) */
+    /*
+     * Link-health accounting for the keepalive stream.  Individual acks are
+     * logged at VERBOSE (they were flooding the diagnostic ring); instead the
+     * keepalive timer emits one summary line per
+     * GOPRO_KEEPALIVE_SUMMARY_PERIOD fires, and query.c warns immediately on a
+     * non-zero ack status.  ka_sent/ka_acked are reset at each summary;
+     * Written from the esp_timer task (sent) and the NimBLE host task (acked);
+     * both are single-writer per field, and the summary is diagnostic only, so
+     * no lock is taken.
+     */
+    uint16_t ka_sent;
+    uint16_t ka_acked;
+    uint16_t ka_summary_tick;
+
+    /*
+     * esp_timer_get_time() of the most recent completed write on this link.
+     * Any command resets the camera's inactivity timer, so the keepalive is
+     * skipped when a write landed within the last keepalive period.  See
+     * gopro_keepalive_note_write().
+     */
+    int64_t  last_write_us;
+
+    /* Recording-status poll (GetStatusValue every GOPRO_STATUS_POLL_INTERVAL_MS).
+     * Armed as a one-shot with a per-slot skew first, then promoted to periodic
+     * on its first fire — see gopro_status_poll_start(). */
     esp_timer_handle_t status_poll_timer;
+    bool               status_poll_periodic;
 
     /* Cached recording status — updated by status response handler;
      * read by driver vtable get_recording_status (no lock — single
@@ -111,6 +136,17 @@ void gopro_readiness_start(gopro_ble_ctx_t *ctx);
 
 /* Stop and delete the readiness timer.  Safe if timer was never started. */
 void gopro_readiness_cancel(gopro_ble_ctx_t *ctx);
+
+/* ---- Keepalive bookkeeping (control.c) ----------------------------------- */
+
+/*
+ * Record that a write to this link completed, so the next keepalive can be
+ * skipped as redundant.  Safe to call from any task.
+ */
+void gopro_keepalive_note_write(gopro_ble_ctx_t *ctx);
+
+/* Record a keepalive ack (status 0 = ok).  Called from query.c. */
+void gopro_keepalive_note_ack(gopro_ble_ctx_t *ctx, uint8_t status);
 
 /*
  * Called by query.c when the SetCameraControlStatus response arrives

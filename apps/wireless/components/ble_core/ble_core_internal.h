@@ -53,3 +53,13 @@ void ble_core_enc_guard_init(void);
  * Defined in ble_connect.c, registered as the callback for ble_gap_connect().
  */
 int connection_event_cb(struct ble_gap_event *event, void *arg);
+
+/*
+ * Discard every pending and in-flight GATT write for conn_handle, failing each
+ * completion callback with BLE_HS_ENOTCONN, and release the connection's queue
+ * slot.  Called from the DISCONNECT handler so a dropped link cannot leave
+ * callers believing their writes are still on the way.
+ *
+ * Must run on the NimBLE host task.  Defined in ble_gatt_write.c.
+ */
+void ble_core_gatt_write_flush(uint16_t conn_handle);

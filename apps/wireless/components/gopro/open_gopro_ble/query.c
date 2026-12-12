@@ -170,19 +170,25 @@ static void dispatch(gopro_ble_ctx_t *ctx, gopro_channel_t chan,
                      data[GOPRO_RESP_CMD_IDX],
                      data[GOPRO_RESP_STATUS_IDX]);
         }
+        /* The camera answered on the command channel, so the link is live and
+         * its inactivity timer just restarted — the next keepalive is
+         * redundant. */
+        gopro_keepalive_note_write(ctx);
         break;
 
     case GOPRO_CHAN_SETTINGS:
         if (len >= GOPRO_RESP_HDR_LEN) {
             uint8_t setting_id = data[GOPRO_RESP_CMD_IDX];
             uint8_t status     = data[GOPRO_RESP_STATUS_IDX];
-            /* Keepalive (0x5B) fires every 3 s — keep it at DEBUG.  Everything
-             * else (band changes, mode changes, etc.) is rare enough to log
-             * at INFO so the pair-complete diagnostic doesn't need a custom
-             * response handler. */
+            /* Keepalive (0x5B) fires every 3 s per camera.  Logging each ack
+             * individually filled the 64 KB diagnostic ring in minutes, so it
+             * is counted instead: control.c emits one link-health summary per
+             * minute, and warns immediately on a rejected keepalive.
+             * Everything else (band changes, mode changes, etc.) is rare
+             * enough to log at INFO so the pair-complete diagnostic doesn't
+             * need a custom response handler. */
             if (setting_id == GOPRO_CMD_KEEPALIVE) {
-                ESP_LOGD(TAG, "slot %d: keepalive ack status=0x%02x",
-                         ctx->slot, status);
+                gopro_keepalive_note_ack(ctx, status);
             } else {
                 ESP_LOGI(TAG, "slot %d: settings resp id=0x%02x status=0x%02x",
                          ctx->slot, setting_id, status);

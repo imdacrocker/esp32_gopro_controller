@@ -179,6 +179,19 @@ static const char *const SILENCED_DEBUG_TAGS[] = {
     "efuse", "intr_alloc", "temperature_sensor_hal",
     "nvs",
     "event",   /* esp_event spams "no handlers registered" for every ESP_HTTP_SERVER_EVENT, ~3 lines per HTTP request */
+
+    /*
+     * Stack bring-up and per-frame chatter from the WiFi/lwIP/BLE blobs.  None
+     * of it has ever helped diagnose a field report, and it crowds out what
+     * has.  The WiFi driver additionally emits a single log line across
+     * several vprintf calls, so with another task logging concurrently its
+     * output interleaves mid-line and corrupts the entry that was in
+     * progress — visible in captured reports as two tags spliced together.
+     * Holding these at INFO keeps their errors and warnings.
+     */
+    "wifi", "wifi_init", "wifi_init_default", "phy_init",
+    "esp_netif_lwip", "esp_netif_objects", "esp_netif_handlers",
+    "NIMBLE_NVS", "esp_twai", "boot_comm",
 };
 
 esp_err_t log_ring_init(void)

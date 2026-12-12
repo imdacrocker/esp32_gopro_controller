@@ -25,6 +25,39 @@ static const char *TAG = "ble_core";
  * Helpers
  * -------------------------------------------------------------------------*/
 
+/*
+ * Human-readable HCI disconnect reason.
+ *
+ * NimBLE reports event->disconnect.reason as a host error code
+ * (BLE_HS_HCI_ERR(x) == 0x200 + x), so the raw value printed as a decimal —
+ * "reason=574" — told a field reader nothing.  Which code it is matters a lot
+ * when diagnosing flakiness: 0x3E means the link-layer connection never
+ * established, 0x08 means we lost an established link (range or radio
+ * coexistence), and 0x13/0x16 mean somebody asked for the disconnect — either
+ * the camera, or our own stack (e.g. NimBLE killing a connection whose GATT
+ * procedure never completed).
+ */
+static const char *hci_reason_str(uint8_t reason)
+{
+    switch (reason) {
+    case BLE_ERR_UNK_CONN_ID:        return "unknown conn id / cancelled";
+    case BLE_ERR_AUTH_FAIL:          return "authentication failure";
+    case BLE_ERR_PINKEY_MISSING:     return "PIN or key missing";
+    case BLE_ERR_MEM_CAPACITY:       return "memory capacity exceeded";
+    case BLE_ERR_CONN_SPVN_TMO:      return "supervision timeout";
+    case BLE_ERR_CONN_ESTABLISHMENT: return "connection failed to be established";
+    case BLE_ERR_REM_USER_CONN_TERM: return "terminated by remote user or local host";
+    case BLE_ERR_RD_CONN_TERM_RESRCS:return "remote terminated: low resources";
+    case BLE_ERR_RD_CONN_TERM_PWROFF:return "remote terminated: powering off";
+    case BLE_ERR_CONN_TERM_LOCAL:    return "terminated by local host";
+    case BLE_ERR_LMP_LL_RSP_TMO:     return "LL response timeout";
+    case BLE_ERR_INSTANT_PASSED:     return "instant passed";
+    case BLE_ERR_UNIT_KEY_PAIRING:   return "pairing with unit key unsupported";
+    case BLE_ERR_CONN_PARMS:         return "unacceptable connection parameters";
+    default:                         return "?";
+    }
+}
+
 /* Encryption-failure statuses that definitively mean the local LTK is bad.
    Anything else preserves the bond — deleting an LTK requires the user to
    put the camera physically back into pair-mode to recover, so we err on
@@ -176,11 +209,18 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
         break;
 
     /* ---------------------------------------------------------------------- */
-    case BLE_GAP_EVENT_DISCONNECT:
-        ESP_LOGI(TAG, "disconnected: handle=%u reason=%d",
+    case BLE_GAP_EVENT_DISCONNECT: {
+        /* reason is BLE_HS_HCI_ERR(hci_code) for controller-reported drops;
+           mask to the HCI code for the lookup, and print both. */
+        uint8_t hci_reason = (uint8_t)event->disconnect.reason;
+        ESP_LOGI(TAG, "disconnected: handle=%u reason=0x%02x (%s) [raw %d]",
                  event->disconnect.conn.conn_handle,
+                 hci_reason, hci_reason_str(hci_reason),
                  event->disconnect.reason);
         enc_guard_stop(event->disconnect.conn.conn_handle);
+        /* Fail any writes still queued for this link before the higher layer
+           tears down its slot, so callers learn the commands never landed. */
+        ble_core_gatt_write_flush(event->disconnect.conn.conn_handle);
         /* Fire callback while conn_handle is still valid so the higher layer
            can look up the slot by handle before clearing it. */
         if (g_cbs.on_disconnected) {
@@ -191,6 +231,7 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
         s_connecting = false;
         start_scan_if_needed();
         break;
+    }
 
     /* ---------------------------------------------------------------------- */
     case BLE_GAP_EVENT_ENC_CHANGE:
