@@ -106,16 +106,60 @@ void ble_core_stop_discovery(void);
 esp_err_t ble_core_connect_by_addr(const ble_addr_t *addr);
 
 /*
+ * Relative urgency of a GATT write.  An ATT bearer carries one outstanding
+ * request at a time, so writes to the same connection are serialized; this
+ * says who goes first.
+ *
+ *   COMMAND  — control traffic the user or the CAN bus asked for (shutter
+ *              above all).  Jumps ahead of anything queued, and discards
+ *              queued PERIODIC writes for that connection.
+ *   PERIODIC — housekeeping that repeats anyway (keepalive, status poll).
+ *              Never delays a COMMAND, and is dropped rather than queued when
+ *              a command is waiting.
+ */
+typedef enum {
+    BLE_CORE_GATT_PRIO_PERIODIC = 0,
+    BLE_CORE_GATT_PRIO_COMMAND  = 1,
+} ble_core_gatt_prio_t;
+
+/*
+ * Write completion.  Fires on the NimBLE host task, exactly once per accepted
+ * write.  att_status is 0 when the camera acked; non-zero covers both ATT
+ * error responses and local failures (link gone, queue overflow, no response
+ * within the write timeout).  A non-zero status means the bytes did NOT reach
+ * the camera — callers must not treat the commanded state as applied.
+ */
+typedef void (*ble_core_gatt_done_cb_t)(void *arg, int att_status);
+
+/*
  * ATT Write Request (write-WITH-response). The OpenGoPro command/settings/query
  * characteristics are declared "Write", and Hero13+ silently drop Write Commands
  * on those handles — so this issues a Write Request. GoPro responses still arrive
  * via notifications; the ATT write response only confirms receipt.
  *
+ * Writes to one connection are serialized: at most one request is in flight,
+ * the rest wait in a short per-connection queue.  An idle bearer — the normal
+ * case — transmits immediately.
+ *
  * Non-blocking from the caller's view — queued to the NimBLE host task, so it is
  * safe to call from any task. See ble_gatt_write.c.
+ *
+ * This short form is COMMAND priority with no completion callback, which is
+ * what every control command wants.  Returning ESP_OK only means the write was
+ * accepted for transmission; use ble_core_gatt_write_ex() when you need to
+ * know whether it actually landed.
  */
 esp_err_t ble_core_gatt_write(uint16_t conn_handle, uint16_t attr_handle,
                                const uint8_t *data, uint16_t len);
+
+/*
+ * As ble_core_gatt_write(), with explicit priority and an optional completion
+ * callback (both NULL-safe).  cb_arg must stay valid until cb fires.
+ */
+esp_err_t ble_core_gatt_write_ex(uint16_t conn_handle, uint16_t attr_handle,
+                                  const uint8_t *data, uint16_t len,
+                                  ble_core_gatt_prio_t prio,
+                                  ble_core_gatt_done_cb_t cb, void *cb_arg);
 
 /*
  * Delete every NimBLE bond whose peer the is_known_addr callback does not

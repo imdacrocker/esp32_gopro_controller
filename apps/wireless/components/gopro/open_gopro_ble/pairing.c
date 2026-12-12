@@ -192,6 +192,10 @@ void gopro_on_disconnected(uint16_t conn_handle, ble_addr_t addr,
     atomic_store(&ctx->readiness_polling, false);
     ctx->readiness_retry_count = 0;
     ctx->cached_status         = CAMERA_RECORDING_UNKNOWN;
+    ctx->ka_sent               = 0;
+    ctx->ka_acked              = 0;
+    ctx->ka_summary_tick       = 0;
+    ctx->last_write_us         = 0;
     /* Do NOT clear datetime_pending_utc — user may reconnect before UTC arrives. */
 
     camera_manager_on_ble_disconnected_by_handle(conn_handle);

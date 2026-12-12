@@ -218,6 +218,13 @@
 #define GOPRO_KEEPALIVE_VALUE         0x42u
 #define GOPRO_KEEPALIVE_PERIOD_MS     3000u
 
+/*
+ * How many keepalive fires between link-health summary lines.  Individual acks
+ * are VERBOSE — at 3 s per camera they were the bulk of the diagnostic ring —
+ * so one summary per 20 fires (60 s) replaces ~40 lines with one.
+ */
+#define GOPRO_KEEPALIVE_SUMMARY_PERIOD  20u
+
 static const uint8_t k_gopro_keepalive_pkt[4] = {
     0x03u,                    /* GPBS header: general, len=3 */
     GOPRO_CMD_KEEPALIVE,      /* command ID 0x5B */
@@ -265,6 +272,14 @@ static const uint8_t k_gopro_keepalive_pkt[4] = {
 
 /* Recording status poll cadence — matches RC-emulation poll. */
 #define GOPRO_STATUS_POLL_INTERVAL_MS  5000u
+
+/*
+ * Per-slot start delay for the status poll, so slot N's 5 s poll does not land
+ * on the same esp_timer tick as its 3 s keepalive (or as another slot's poll).
+ * Both run on the single esp_timer task and then write to the same ATT bearer;
+ * staggering them keeps the periodic streams out of each other's way.
+ */
+#define GOPRO_STATUS_POLL_SLOT_SKEW_MS   250u
 
 /* ---- TLV command response format ----------------------------------------- */
 

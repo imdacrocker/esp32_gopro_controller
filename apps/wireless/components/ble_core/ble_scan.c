@@ -36,8 +36,36 @@ volatile bool s_discovering = false;
  * true forever and silently stall reconnect for every camera.  This bounds the
  * GATT connection handshake, not the advertisement search (which is the
  * separate discovery-scan duration).
+ *
+ * Kept short because s_connecting is a single global gate: while one connect
+ * is in flight the background scan is suppressed, so no OTHER camera can
+ * reconnect either.  At 30 s one camera that had just walked out of range
+ * blocked its partner for half a minute — which is what "key on did not wake
+ * up the cameras … it did eventually connect to both on own" looked like.  We
+ * have just seen the peer advertise, so 5 s is already generous.
  */
-#define CONNECT_TIMEOUT_MS 30000
+#define CONNECT_TIMEOUT_MS 5000
+
+/*
+ * Explicit connection parameters.  Passing NULL to ble_gap_connect() takes
+ * NimBLE's defaults, whose supervision timeout is BLE_GAP_INITIAL_SUPERVISION_
+ * TIMEOUT = 0x0100 — only 2.56 s.  This device runs a WiFi SoftAP on the same
+ * 2.4 GHz radio, and a coexistence stall long enough to miss ~2.5 s of
+ * connection events then drops a camera mid-recording.  Keep NimBLE's 30-50 ms
+ * interval (fast command turnaround) and widen the supervision timeout to 6 s.
+ */
+#define CONN_SUPERVISION_TIMEOUT_10MS 0x0258   /* 600 * 10 ms = 6 s */
+
+static const struct ble_gap_conn_params k_conn_params = {
+    .scan_itvl           = 0x0010,   /* 16 * 0.625 ms = 10 ms */
+    .scan_window         = 0x0010,
+    .itvl_min            = BLE_GAP_INITIAL_CONN_ITVL_MIN,   /* 30 ms */
+    .itvl_max            = BLE_GAP_INITIAL_CONN_ITVL_MAX,   /* 50 ms */
+    .latency             = BLE_GAP_INITIAL_CONN_LATENCY,    /* 0 */
+    .supervision_timeout = CONN_SUPERVISION_TIMEOUT_10MS,
+    .min_ce_len          = BLE_GAP_INITIAL_CONN_MIN_CE_LEN,
+    .max_ce_len          = BLE_GAP_INITIAL_CONN_MAX_CE_LEN,
+};
 
 static struct ble_npl_callout s_rescan_co;
 
@@ -104,7 +132,7 @@ static int scan_event_cb(struct ble_gap_event *event, void *arg)
                  * which clears s_connecting and resumes the background scan.
                  * See CONNECT_TIMEOUT_MS. */
                 int rc = ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &event->disc.addr,
-                                         CONNECT_TIMEOUT_MS, NULL,
+                                         CONNECT_TIMEOUT_MS, &k_conn_params,
                                          connection_event_cb, NULL);
                 if (rc != 0) {
                     ESP_LOGE(TAG, "connect failed: rc=%d", rc);
@@ -174,7 +202,17 @@ void start_scan_if_needed(void)
         .filter_policy     = 0,   /* no HW whitelist; is_known_addr filters in SW */
         .limited           = 0,
         .passive           = 1,
-        .filter_duplicates = 1,   /* Filter duplicates.  Since this scan is forever, it will eventually timeout and re-find cameras */
+        /*
+         * Do NOT filter duplicates on this scan.  It runs with BLE_HS_FOREVER,
+         * so — contrary to the comment this replaces — it never times out and
+         * never clears the controller's duplicate-filter table on its own.  A
+         * camera whose first advertisement arrived while s_connecting was true
+         * got dropped by the handler below and then suppressed as a duplicate,
+         * so it could sit unreconnected until some unrelated event happened to
+         * restart the scan.  Seeing repeats costs a few extra callbacks and is
+         * what makes retry work.
+         */
+        .filter_duplicates = 0,
     };
 
     ESP_LOGI(TAG, "starting background scan..");
@@ -297,7 +335,7 @@ static void do_connect(struct ble_npl_event *ev)
      * timeout, BLE_GAP_EVENT_CONNECT(status != 0) clears s_connecting and
      * resumes the background scan. */
     int rc = ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &addr, CONNECT_TIMEOUT_MS,
-                             NULL, connection_event_cb, NULL);
+                             &k_conn_params, connection_event_cb, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "connect_by_addr failed: rc=%d", rc);
         s_connecting = false;

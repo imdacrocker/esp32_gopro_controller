@@ -271,11 +271,23 @@ static void fail_and_cleanup(int slot, uint16_t conn_handle, const char *reason)
 
     /* No SetWifi(OFF) cleanup — we never turned the camera AP on. */
 
+    /*
+     * pair_attempt_fail() queues rollback_cb on the esp_timer task, and that
+     * is the single owner of slot removal: it re-resolves the slot by MAC and
+     * removes it only when this attempt created it and it never finished its
+     * first pair.
+     *
+     * This function used to also call camera_manager_remove_slot(slot)
+     * directly.  Two bugs came out of that.  The removals raced -- rollback_cb
+     * looked the slot up while this one was still mid-teardown, so both ran
+     * and the second decrement destroyed an unrelated camera.  And the direct
+     * call was unconditional, so a pair-complete failure while re-pairing an
+     * already-working camera deleted it, which rollback_cb is specifically
+     * written not to do.  Leave removal to rollback_cb. */
     pair_attempt_fail(PAIR_ERROR_PAIR_COMPLETE_FAIL, reason);
     if (conn_handle != GOPRO_CONN_NONE) {
         ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
     }
-    camera_manager_remove_slot(slot);
 }
 
 static void pair_complete_task(void *arg)
@@ -442,15 +454,25 @@ static void pair_complete_task(void *arg)
     wifi_manager_sta_leave();
 
     /* Hero7's HTTP server returns malformed chunked responses that trip
-     * esp_http_client with ESP_ERR_HTTP_INCOMPLETE_DATA.  By the time the
-     * body is streaming back the camera has already processed the request
-     * and registered the controller — whether we can parse the reply
-     * doesn't change camera-side state.  Treat the partial-data error as
-     * success when the response status is 2xx (or unset, which happens
-     * when GoPro returns no status line we recognise). */
-    bool http_ok = (herr == ESP_OK && status >= 200 && status < 300) ||
-                   (herr == ESP_ERR_HTTP_INCOMPLETE_DATA &&
-                    (status == 0 || (status >= 200 && status < 300)));
+     * esp_http_client once the body starts streaming.  By then the camera has
+     * already processed the request and registered the controller — whether we
+     * can parse the reply doesn't change camera-side state.
+     *
+     * So a 2xx status is success no matter what herr says.  This used to
+     * whitelist ESP_ERR_HTTP_INCOMPLETE_DATA specifically, but a Hero7
+     * (HD7.01.01.90.71) answers 200 and then simply closes the socket, which
+     * surfaces as ESP_ERR_HTTP_CONNECTION_CLOSED instead:
+     *
+     *   E HTTP_CLIENT: Incomplete chunked data received -1
+     *   E pair-complete HTTP failed err=ESP_ERR_HTTP_CONNECTION_CLOSED status=200
+     *
+     * That rejected a pairing the camera had in fact completed.  Keying on the
+     * status we did parse, rather than on which body error fired, covers both
+     * spellings and any future one.  status == 0 (no status line we recognise)
+     * stays limited to the partial-data case, so a genuine connect failure or
+     * timeout — which also reports status 0 — still fails. */
+    bool http_ok = (status >= 200 && status < 300) ||
+                   (herr == ESP_ERR_HTTP_INCOMPLETE_DATA && status == 0);
 
     if (!http_ok) {
         ESP_LOGE(TAG, "slot %d: pair-complete HTTP failed err=%s status=%d",
