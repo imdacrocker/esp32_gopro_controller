@@ -703,7 +703,9 @@ UI helps with by displaying the computed range (§10.1).
 
 ### 6.3 Per-camera frame — `base + (N−1)`, DLC 8
 
-Identical layout for every camera.
+Identical layout for every camera. This table expressed as RaceCapture channel
+mappings — offsets, widths, multipliers, enum values — is in
+[`racecapture-can-mapping.md`](../racecapture-can-mapping.md).
 
 | Byte | Field | Encoding |
 |---|---|---|
@@ -1301,10 +1303,19 @@ the truncation path logs a warning instead of failing silently.
 
 Card display:
 
-- A battery pill (percentage, with a charging indicator when `charging`).
+- A battery pill: an inline battery glyph whose fill tracks the percentage,
+  then the number. While charging the glyph carries a bolt instead of a level,
+  because the camera's own indicator hides the level while it charges (§4.4) —
+  drawing a bar there would be inventing one. An unreported percentage draws
+  an empty cell, not a flat one.
 - A remaining-time line formatted as `2h 22m` rather than raw minutes.
 - When `sd_state` is anything other than `ok`, show that instead of the time
   — "SD card full" is the useful message, and "0m left" beside it is noise.
+  Both that pill and the remaining-time pill carry the SD glyph, since both
+  are statements about the card and only one of them is ever on screen.
+- The glyphs are inline SVG using `currentColor`, matching the existing
+  status icons, so the low-battery and SD-warning colours tint them with no
+  extra rule.
 - **A thermal badge when `overheating` or `overheat_latched` is set.** These
   render differently on purpose: live overheating is a present-tense warning,
   while a latched flag on a disconnected camera reads as "last seen

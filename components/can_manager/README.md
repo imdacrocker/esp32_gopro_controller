@@ -123,6 +123,8 @@ All five CAN channels are independently configurable as Standard 11-bit or Exten
 | `0x603` std | RaceCapture → ESP32 | Byte 0 non-zero = request shutdown. Idempotent. | `CAN_CH_SHUTDOWN_REQ` |
 | `0x610`–`0x613` std | ESP32 → RaceCapture | Per-camera telemetry, one 8-byte frame per slot at `base + (N−1)`, transmitted at 5 Hz. See below. | `CAN_CH_CAM_TELEMETRY_BASE` |
 
+Ready-made channel definitions for the telemetry block — byte offsets, widths, endianness, enum values and the flag bits — are in [`docs/racecapture-can-mapping.md`](../../docs/racecapture-can-mapping.md).
+
 RX dispatch matches the full `(id, ide)` tuple — a Standard `0x600` and an Extended `0x600` are distinct frames and reach distinct (or no) handlers. The bitrate is configurable independently; both bitrate and channel IDs apply on next boot.
 
 ### Camera Status (default `0x601`) State Values

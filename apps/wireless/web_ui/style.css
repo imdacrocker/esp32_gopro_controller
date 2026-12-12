@@ -424,6 +424,13 @@ button {
 .cam-batt { font-weight: 600; }
 .cam-batt.is-low { background: rgba(192, 57, 43, 0.12); color: #a5281b; }
 
+/* Pill icons inherit the pill's colour via currentColor, so the low-battery
+   and SD-warning states tint their glyph with no extra rule. flex:none keeps
+   them from being squeezed when a card wraps on a narrow phone. */
+.cam-icon { flex: none; }
+.cam-icon-batt { width: 16px; height: 8px; }
+.cam-icon-sd   { width: 8px;  height: 10.7px; }
+
 .cam-sd-warn {
   background: rgba(230, 126, 34, 0.14);
   color: #8a4b00;

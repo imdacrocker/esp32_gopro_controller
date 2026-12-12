@@ -68,12 +68,35 @@ static char *read_file(const char *path, long *out_size)
         return NULL;
     }
 
-    char *buf = malloc((size_t)sz);
+    /*
+     * PSRAM first, internal RAM only as a fallback.
+     *
+     * sdkconfig sets CONFIG_SPIRAM_USE_CAPS_ALLOC, so plain malloc() never
+     * touches PSRAM — it competes with BLE, WiFi and the per-camera state for
+     * internal RAM.  The web UI assets are tens of KB each and have no reason
+     * to be there: a ~20 KB contiguous internal allocation is exactly the kind
+     * that fails first under load, and when it did, serve_file() answered a
+     * .js request with the "not flashed" HTML placeholder, so the browser
+     * reported a syntax error instead of an out-of-memory.
+     *
+     * The fallback keeps this working on a board (or an app) built without
+     * PSRAM, where heap_caps_malloc for SPIRAM simply returns NULL.
+     */
+    char *buf = heap_caps_malloc((size_t)sz, MALLOC_CAP_SPIRAM);
     if (!buf) {
-        ESP_LOGE(TAG, "malloc(%ld) for %s failed: free_heap=%u largest_block=%u",
+        buf = malloc((size_t)sz);
+    }
+    if (!buf) {
+        /* Report both heaps separately: the totals include PSRAM, so a plain
+         * "free_heap" here reads as megabytes free while the allocation that
+         * just failed could only have come from internal RAM. */
+        ESP_LOGE(TAG, "alloc(%ld) for %s failed: internal_free=%u internal_largest=%u "
+                      "spiram_free=%u spiram_largest=%u",
                  sz, path,
-                 (unsigned)esp_get_free_heap_size(),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         fclose(f);
         return NULL;
     }
@@ -100,13 +123,27 @@ static esp_err_t serve_file(httpd_req_t *req,
     long sz = 0;
     char *buf = read_file(path, &sz);
     if (!buf) {
-        /* Not programmed yet — return informative placeholder. */
-        httpd_resp_set_type(req, "text/html");
-        httpd_resp_sendstr(req,
-            "<html><body><p>Web UI not flashed. "
-            "Flash <code>web_ui.bin</code> to the storage partition.</p>"
-            "</body></html>");
-        return ESP_OK;
+        /*
+         * The friendly placeholder is only honest for a document request.
+         * Sending it — as 200 OK — in answer to a script or stylesheet put
+         * HTML where the browser expected JS, which surfaces as
+         * "Uncaught SyntaxError: Unexpected token '<'" and sends whoever is
+         * debugging it looking for a bug in the UI rather than a failure to
+         * read the file.  Anything that is not a document now fails as a
+         * server error, which is what it is.
+         */
+        if (content_type && strncmp(content_type, "text/html", 9) == 0) {
+            httpd_resp_set_type(req, "text/html");
+            httpd_resp_sendstr(req,
+                "<html><body><p>Web UI not flashed. "
+                "Flash <code>web_ui.bin</code> to the storage partition.</p>"
+                "</body></html>");
+            return ESP_OK;
+        }
+        ESP_LOGE(TAG, "serve_file(%s): could not read asset", path);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "asset unavailable");
+        return ESP_FAIL;
     }
 
     httpd_resp_set_type(req, content_type);

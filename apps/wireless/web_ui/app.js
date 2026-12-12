@@ -698,6 +698,49 @@ const SD_STATE_TEXT = {
     swapped:      'SD card changed',
 };
 
+/*
+ * Inline SVG pill icons.  These are constants and contain no device-supplied
+ * data, which is what makes them safe to interpolate into innerHTML below —
+ * the same rule the rest of makeTelemetry follows.  They carry no fill or
+ * stroke colour of their own: `currentColor` makes them inherit the pill's
+ * text colour, so a low battery turns its icon red without a second rule.
+ */
+const ICON_SD =
+    '<svg class="cam-icon cam-icon-sd" viewBox="0 0 12 16" aria-hidden="true">' +
+    '<path d="M2 .6h5.2L10.4 3.8V14a1.4 1.4 0 0 1-1.4 1.4H2A1.4 1.4 0 0 1 .6 14V2A1.4 1.4 0 0 1 2 .6Z" ' +
+    'fill="none" stroke="currentColor" stroke-width="1.1"/>' +
+    '<rect x="2.5" y="4.8" width="1.1" height="3" rx=".5" fill="currentColor"/>' +
+    '<rect x="4.5" y="4.8" width="1.1" height="3" rx=".5" fill="currentColor"/>' +
+    '<rect x="6.5" y="4.8" width="1.1" height="3" rx=".5" fill="currentColor"/>' +
+    '</svg>';
+
+/*
+ * Battery glyph whose fill tracks the reported percentage, so the pill is
+ * readable at a glance and not only by reading the number.  `pct` is null
+ * when the camera has not reported one: the cell is then drawn empty rather
+ * than at zero, because unknown is not flat (camera-telemetry.md §5.2).
+ * While charging the cell carries a bolt instead of a level — the camera's
+ * own indicator hides the level while it charges, so a bar would be invented.
+ */
+function batteryIcon(pct, charging) {
+    const BODY_X = 2, BODY_W = 16;
+    let inner = '';
+    if (charging) {
+        inner = '<path d="M11.5 2 7 6.6h2.6L8.5 10 13 5.4h-2.6Z" fill="currentColor"/>';
+    } else if (Number.isFinite(pct)) {
+        const w = Math.round(BODY_W * Math.max(0, Math.min(100, pct)) / 100);
+        if (w > 0) {
+            inner = '<rect x="' + BODY_X + '" y="2" width="' + w +
+                    '" height="8" rx="1" fill="currentColor"/>';
+        }
+    }
+    return '<svg class="cam-icon cam-icon-batt" viewBox="0 0 24 12" aria-hidden="true">' +
+           '<rect x=".6" y=".6" width="18.8" height="10.8" rx="2.4" fill="none" ' +
+           'stroke="currentColor" stroke-width="1.2"/>' +
+           '<path d="M20.8 3.8h1.6a1.2 1.2 0 0 1 1.2 1.2v2a1.2 1.2 0 0 1-1.2 1.2h-1.6Z" ' +
+           'fill="currentColor"/>' + inner + '</svg>';
+}
+
 /* The camera reports minutes; "2h 22m" saves the operator the division. */
 function formatMinutes(min) {
     if (min < 60) return `${min}m`;
@@ -716,18 +759,22 @@ function makeTelemetry(cam) {
     if (Number.isFinite(t.battery_pct)) {
         const pct  = Math.max(0, Math.min(100, Math.round(t.battery_pct)));
         const low  = (pct <= 15 && !t.charging) ? ' is-low' : '';
-        const bolt = t.charging ? '<span class="cam-charging" title="Charging">⚡</span>' : '';
-        bits.push(`<span class="cam-batt${low}">${bolt}${pct}%</span>`);
+        const title = t.charging ? ' title="Charging"' : '';
+        bits.push(`<span class="cam-batt${low}"${title}>${batteryIcon(pct, t.charging)}${pct}%</span>`);
     } else if (t.charging) {
         /* Charging can be known while the percentage is not. */
-        bits.push('<span class="cam-batt"><span class="cam-charging" title="Charging">⚡</span>Charging</span>');
+        bits.push(`<span class="cam-batt" title="Charging">${batteryIcon(null, true)}Charging</span>`);
     }
 
+    /* One pill for the card: either what is wrong with it, or how much it can
+     * still record.  Both carry the SD glyph because both are about the card —
+     * "SD card full" replaces the time rather than sitting beside a useless
+     * "0m left" (camera-telemetry.md §10.2). */
     const sdMsg = SD_STATE_TEXT[t.sd_state];
     if (sdMsg) {
-        bits.push(`<span class="cam-sd-warn">${sdMsg}</span>`);
+        bits.push(`<span class="cam-sd-warn">${ICON_SD}${sdMsg}</span>`);
     } else if (Number.isFinite(t.minutes_remaining)) {
-        bits.push(`<span class="cam-rec-left">${formatMinutes(t.minutes_remaining)} left</span>`);
+        bits.push(`<span class="cam-rec-left">${ICON_SD}${formatMinutes(t.minutes_remaining)} left</span>`);
     }
 
     /* Thermal.  Live overheating and the latched flag render differently on

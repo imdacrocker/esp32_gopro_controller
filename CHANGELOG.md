@@ -39,6 +39,23 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   wired firmware's USB driver reports no telemetry yet. See
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
+### Fixed
+- **Web UI could fail to load as its files grew, reporting a JavaScript syntax
+  error.** Static assets were read into a buffer from `malloc()`, which on this
+  build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset
+  competed with BLE, WiFi and per-camera state for internal RAM. Once
+  `app.js.gz` passed ~19 KB a single contiguous internal allocation began
+  failing intermittently under load, and the failure path answered the
+  *script* request with the "Web UI not flashed" HTML placeholder as `200 OK`.
+  The browser parsed HTML as JavaScript and reported
+  `Uncaught SyntaxError: Unexpected token '<'`, so the page loaded with its
+  camera list stuck on the spinner and nothing pointing at memory. Assets are
+  now allocated from PSRAM (falling back to internal RAM where there is none),
+  a failed read answers anything that is not a document with `500` instead of
+  a plausible-looking page, and the error log reports the internal and PSRAM
+  heaps separately — the old line printed totals that include PSRAM, so it
+  claimed megabytes free at the moment a 20 KB internal allocation failed.
+
 ## [1.3.0] - 2026-12-11
 
 ### Added
