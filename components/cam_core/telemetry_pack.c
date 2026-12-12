@@ -21,6 +21,8 @@
  * contrast with the BLE side, where GoPro's own multi-byte status values are
  * big-endian — the conversion happens at the parser, not here.
  */
+#include <stddef.h>   /* NULL -- camera_types.h does not guarantee it, and the
+                      * host-test build has no ESP-IDF headers to drag it in */
 #include "camera_types.h"
 
 /* ---- Scaling -------------------------------------------------------------- */
