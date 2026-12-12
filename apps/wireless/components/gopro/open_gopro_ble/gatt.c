@@ -59,19 +59,19 @@ static const char *TAG = "gopro_ble/gatt";
 gopro_ble_ctx_t *gopro_gatt_ctx_from_token(uint16_t conn_handle, void *token)
 {
     uint32_t packed = (uint32_t)(uintptr_t)token;
-    int      slot   = (int)(packed & 0x0Fu);
+    int      idx    = (int)(packed & 0x0Fu);
     uint32_t epoch  = packed >> 4;
 
-    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
+    gopro_ble_ctx_t *ctx = gopro_ctx_by_index(idx);
     if (!ctx) {
-        return NULL;
+        return NULL;   /* token built from a pointer outside the table */
     }
     /* conn_handle also catches the window between the link dropping and the
      * epoch being bumped: ctx->conn_handle is GOPRO_CONN_NONE by then. */
     if (ctx->link_epoch != epoch || ctx->conn_handle != conn_handle) {
         ESP_LOGW(TAG, "slot %d: stale GATT callback dropped "
                       "(epoch %u vs %u, conn %u vs %u)",
-                 slot, (unsigned)epoch, (unsigned)ctx->link_epoch,
+                 ctx->slot, (unsigned)epoch, (unsigned)ctx->link_epoch,
                  conn_handle, ctx->conn_handle);
         return NULL;
     }

@@ -182,13 +182,20 @@ typedef struct {
 /* ---- GATT callback token (see link_epoch above) -------------------------- */
 
 /*
- * A NimBLE callback carries one void* of context, so pack (slot, epoch) into
- * it rather than handing out the context pointer itself.  4 bits of slot
+ * A NimBLE callback carries one void* of context, so pack (index, epoch) into
+ * it rather than handing out the context pointer itself.  4 bits of index
  * covers CAMERA_MAX_SLOTS many times over; the rest is the epoch.
+ *
+ * The s_ctx[] index, not ctx->slot: slot numbers are rewritten under us when
+ * cam_core compacts or reorders its slots, and a token naming a renumbered
+ * slot would resolve to a different camera's context.  gopro_ctx_index()
+ * returns -1 for a pointer outside the table, which packs as 0x0F and
+ * resolves back to NULL — i.e. the callback is dropped, which is the safe
+ * direction.
  */
 #define GOPRO_GATT_TOKEN(ctx) \
     ((void *)(uintptr_t)(((uint32_t)(ctx)->link_epoch << 4) | \
-                         ((uint32_t)(ctx)->slot & 0x0Fu)))
+                         ((uint32_t)gopro_ctx_index(ctx) & 0x0Fu)))
 
 /*
  * Resolve a cb_arg token back to its context, or NULL when the callback
@@ -216,6 +223,15 @@ gopro_ble_ctx_t *gopro_ctx_by_slot(int slot);
 
 /* Returns ctx whose conn_handle matches, or NULL. */
 gopro_ble_ctx_t *gopro_ctx_by_conn(uint16_t conn_handle);
+
+/*
+ * Position of ctx in the driver's context table, and the reverse lookup.
+ * Stable across slot renumbering, unlike ctx->slot — see GOPRO_GATT_TOKEN.
+ * gopro_ctx_index returns -1 for a pointer that is not in the table;
+ * gopro_ctx_by_index returns NULL for an out-of-range index.
+ */
+int              gopro_ctx_index(const gopro_ble_ctx_t *ctx);
+gopro_ble_ctx_t *gopro_ctx_by_index(int idx);
 
 /*
  * Look up the advertised name captured during discovery for a given MAC.
