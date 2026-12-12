@@ -104,10 +104,66 @@ typedef struct {
      * read by driver vtable get_recording_status (no lock — single
      * 4-byte enum write on Xtensa LX7 is atomic). */
     camera_recording_status_t cached_status;
+
+    /*
+     * Link epoch — tags every NimBLE GATT callback this component issues.
+     *
+     * NimBLE has no public "cancel a pending proc" API, and conn handles are
+     * reused aggressively (the same handle comes back on nearly every
+     * reconnect), so a callback issued for a link that has since dropped is
+     * indistinguishable from a live one by conn_handle alone.  Such a
+     * callback used to drive the discovery chain in gatt.c forward against
+     * the *new* link's freshly reset state: it advanced the per-slot
+     * cursors, reached "all CCCDs subscribed (0)" with an empty handle
+     * table, started readiness polling and resumed the background scan
+     * early, and put a second ATT request on a bearer that already had one
+     * outstanding — which the camera answered with "invalid handle", after
+     * which we terminated the link ourselves.  Seen on a Hero9 whose
+     * battery was pulled and reinserted: it cost one extra ~20 s reconnect
+     * cycle.
+     *
+     * Every ble_gattc_* call here passes GOPRO_GATT_TOKEN(ctx) as its
+     * cb_arg instead of ctx, and the callback resolves it through
+     * gopro_gatt_ctx_from_token(), which drops anything whose epoch or
+     * conn_handle no longer matches.  Bumped on disconnect and at the start
+     * of each discovery run.  Same idea as the generation tag in
+     * ble_gatt_write.c and the one in pair_complete.c.
+     */
+    uint32_t link_epoch;
 } gopro_ble_ctx_t;
 
 /* Sentinel for "no connection" */
 #define GOPRO_CONN_NONE  BLE_HS_CONN_HANDLE_NONE
+
+/* ---- GATT callback token (see link_epoch above) -------------------------- */
+
+/*
+ * A NimBLE callback carries one void* of context, so pack (slot, epoch) into
+ * it rather than handing out the context pointer itself.  4 bits of slot
+ * covers CAMERA_MAX_SLOTS many times over; the rest is the epoch.
+ */
+#define GOPRO_GATT_TOKEN(ctx) \
+    ((void *)(uintptr_t)(((uint32_t)(ctx)->link_epoch << 4) | \
+                         ((uint32_t)(ctx)->slot & 0x0Fu)))
+
+/*
+ * Resolve a cb_arg token back to its context, or NULL when the callback
+ * belongs to a link that has since gone away.  conn_handle is the one NimBLE
+ * handed the callback.  Implemented in gatt.c.
+ */
+gopro_ble_ctx_t *gopro_gatt_ctx_from_token(uint16_t conn_handle, void *token);
+
+/*
+ * True when a callback status means the bearer itself is gone, so continuing
+ * a callback chain would only queue requests this link cannot carry — and,
+ * worse, could leave one pending for the next link to transmit.  Callers
+ * abandon the chain; the GAP disconnect handler right behind it does the
+ * teardown.
+ */
+static inline bool gopro_gatt_link_is_gone(int status)
+{
+    return status == BLE_HS_ENOTCONN || status == BLE_HS_ETIMEOUT;
+}
 
 /* ---- Context management (driver.c) --------------------------------------- */
 

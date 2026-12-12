@@ -29,6 +29,17 @@
  * silently never sends data and readiness polling times out.  Always querying
  * the GATT descriptor layout is the only way to be correct across firmwares.
  *
+ * Staleness: NimBLE cannot cancel a proc that is already in flight, and conn
+ * handles are reused on nearly every reconnect, so a callback belonging to a
+ * link that has since dropped can arrive once the slot is connected again.
+ * Every ble_gattc_* call below therefore passes GOPRO_GATT_TOKEN(ctx) rather
+ * than ctx, and every callback resolves it through
+ * gopro_gatt_ctx_from_token() — which drops the callback when the epoch or
+ * the conn handle no longer matches.  A callback whose status says the bearer
+ * is gone abandons the chain instead of advancing it, so no request is left
+ * pending for the next link to transmit.  See link_epoch in
+ * open_gopro_ble_internal.h for what this used to break.
+ *
  * MTU: GoPro cameras initiate the MTU exchange themselves shortly after
  * encryption.  We rely on NimBLE's preferred-MTU kconfig
  * (CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU) to advertise the larger MTU when the
@@ -42,6 +53,30 @@
 #include "open_gopro_ble_internal.h"
 
 static const char *TAG = "gopro_ble/gatt";
+
+/* ---- Callback token resolution ------------------------------------------ */
+
+gopro_ble_ctx_t *gopro_gatt_ctx_from_token(uint16_t conn_handle, void *token)
+{
+    uint32_t packed = (uint32_t)(uintptr_t)token;
+    int      slot   = (int)(packed & 0x0Fu);
+    uint32_t epoch  = packed >> 4;
+
+    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
+    if (!ctx) {
+        return NULL;
+    }
+    /* conn_handle also catches the window between the link dropping and the
+     * epoch being bumped: ctx->conn_handle is GOPRO_CONN_NONE by then. */
+    if (ctx->link_epoch != epoch || ctx->conn_handle != conn_handle) {
+        ESP_LOGW(TAG, "slot %d: stale GATT callback dropped "
+                      "(epoch %u vs %u, conn %u vs %u)",
+                 slot, (unsigned)epoch, (unsigned)ctx->link_epoch,
+                 conn_handle, ctx->conn_handle);
+        return NULL;
+    }
+    return ctx;
+}
 
 /* Forward declarations — defined later in this file. */
 static void gopro_gatt_write_next_cccd(gopro_ble_ctx_t *ctx);
@@ -131,7 +166,16 @@ static int s_last_notify_in_svc[CAMERA_MAX_SLOTS];
 static int on_chr_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
                         const struct ble_gatt_chr *chr, void *arg)
 {
-    gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
+    gopro_ble_ctx_t *ctx = gopro_gatt_ctx_from_token(conn_handle, arg);
+    if (!ctx) {
+        return 0;
+    }
+
+    if (gopro_gatt_link_is_gone(error->status)) {
+        ESP_LOGW(TAG, "slot %d: chr discovery abandoned — link gone (0x%04x)",
+                 ctx->slot, error->status);
+        return 0;
+    }
 
     if (error->status == BLE_HS_EDONE) {
         /* All characteristics discovered for this service — move to next. */
@@ -233,7 +277,7 @@ static void begin_chr_discovery_next(gopro_ble_ctx_t *ctx)
     uint16_t end   = s_svc_list[slot][s_svc_cur[slot]].end;
 
     int rc = ble_gattc_disc_all_chrs(ctx->conn_handle, start, end,
-                                      on_chr_disc, ctx);
+                                      on_chr_disc, GOPRO_GATT_TOKEN(ctx));
     if (rc != 0) {
         ESP_LOGE(TAG, "slot %d: ble_gattc_disc_all_chrs svc %d rc=%d — skipping",
                  slot, s_svc_cur[slot], rc);
@@ -254,9 +298,18 @@ static int on_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
                         uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc,
                         void *arg)
 {
-    gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
+    gopro_ble_ctx_t *ctx = gopro_gatt_ctx_from_token(conn_handle, arg);
+    if (!ctx) {
+        return 0;
+    }
     int slot = ctx->slot;
     int cur  = s_dsc_cur[slot];
+
+    if (gopro_gatt_link_is_gone(error->status)) {
+        ESP_LOGW(TAG, "slot %d: descriptor discovery abandoned — link gone (0x%04x)",
+                 slot, error->status);
+        return 0;
+    }
 
     if (error->status == BLE_HS_EDONE) {
         if (s_notify_list[slot][cur].cccd_handle == 0) {
@@ -319,7 +372,7 @@ static void gopro_gatt_disc_next_dscs(gopro_ble_ctx_t *ctx)
     }
 
     int rc = ble_gattc_disc_all_dscs(ctx->conn_handle, val_handle, end_handle,
-                                      on_dsc_disc, ctx);
+                                      on_dsc_disc, GOPRO_GATT_TOKEN(ctx));
     if (rc != 0) {
         ESP_LOGW(TAG, "slot %d: ble_gattc_disc_all_dscs rc=%d val_handle=0x%04x "
                       "— skipping this chr", slot, rc, val_handle);
@@ -333,7 +386,16 @@ static void gopro_gatt_disc_next_dscs(gopro_ble_ctx_t *ctx)
 static int on_cccd_write(uint16_t conn_handle, const struct ble_gatt_error *error,
                           struct ble_gatt_attr *attr, void *arg)
 {
-    gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
+    gopro_ble_ctx_t *ctx = gopro_gatt_ctx_from_token(conn_handle, arg);
+    if (!ctx) {
+        return 0;
+    }
+
+    if (gopro_gatt_link_is_gone(error->status)) {
+        ESP_LOGW(TAG, "slot %d: CCCD subscription abandoned — link gone (0x%04x)",
+                 ctx->slot, error->status);
+        return 0;
+    }
 
     if (error->status != 0) {
         /* Non-fatal: log and continue — camera may not have this chr. */
@@ -383,7 +445,7 @@ static void gopro_gatt_write_next_cccd(gopro_ble_ctx_t *ctx)
 
     int rc = ble_gattc_write_flat(ctx->conn_handle, cccd_handle,
                                    &cccd_val, sizeof(cccd_val),
-                                   on_cccd_write, ctx);
+                                   on_cccd_write, GOPRO_GATT_TOKEN(ctx));
     if (rc != 0) {
         ESP_LOGW(TAG, "slot %d: CCCD write enqueue failed rc=%d, skipping",
                  ctx->slot, rc);
@@ -397,8 +459,17 @@ static void gopro_gatt_write_next_cccd(gopro_ble_ctx_t *ctx)
 static int on_svc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
                         const struct ble_gatt_svc *svc, void *arg)
 {
-    gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
+    gopro_ble_ctx_t *ctx = gopro_gatt_ctx_from_token(conn_handle, arg);
+    if (!ctx) {
+        return 0;
+    }
     int slot = ctx->slot;
+
+    if (gopro_gatt_link_is_gone(error->status)) {
+        ESP_LOGW(TAG, "slot %d: service discovery abandoned — link gone (0x%04x)",
+                 slot, error->status);
+        return 0;
+    }
 
     if (error->status == BLE_HS_EDONE) {
         ESP_LOGI(TAG, "slot %d: service discovery done — %d service(s) found",
@@ -440,9 +511,14 @@ void gopro_gatt_start_discovery(gopro_ble_ctx_t *ctx)
     s_subscr_cur[ctx->slot]         = 0;
     s_last_notify_in_svc[ctx->slot] = -1;
 
+    /* New epoch for this run: any callback still owed to a previous link on
+     * this slot now resolves as stale and leaves the state above alone. */
+    ctx->link_epoch++;
+
     ESP_LOGI(TAG, "slot %d: starting service discovery", ctx->slot);
 
-    int rc = ble_gattc_disc_all_svcs(ctx->conn_handle, on_svc_disc, ctx);
+    int rc = ble_gattc_disc_all_svcs(ctx->conn_handle, on_svc_disc,
+                                      GOPRO_GATT_TOKEN(ctx));
     if (rc != 0) {
         ESP_LOGE(TAG, "slot %d: ble_gattc_disc_all_svcs rc=%d", ctx->slot, rc);
         ble_gap_terminate(ctx->conn_handle, BLE_ERR_REM_USER_CONN_TERM);

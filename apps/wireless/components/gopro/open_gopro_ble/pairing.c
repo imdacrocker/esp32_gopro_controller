@@ -25,7 +25,13 @@ static const char *TAG = "gopro_ble/pair";
 static int on_mtu_exchanged(uint16_t conn_handle, const struct ble_gatt_error *error,
                              uint16_t mtu, void *arg)
 {
-    gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
+    /* Resolved through the link-epoch token: an exchange owed to a link that
+     * has since dropped must not start discovery on the one that replaced it.
+     * See link_epoch in open_gopro_ble_internal.h. */
+    gopro_ble_ctx_t *ctx = gopro_gatt_ctx_from_token(conn_handle, arg);
+    if (!ctx) {
+        return 0;
+    }
     if (error->status == 0) {
         ctx->negotiated_mtu = mtu;
         ESP_LOGI(TAG, "slot %d: MTU exchanged, negotiated mtu=%u",
@@ -148,7 +154,8 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
      * it, and the default 23-byte MTU prevents larger protobuf commands
      * (e.g. RequestConnectNew) from fitting in a single ATT Write Request.
      */
-    int rc = ble_gattc_exchange_mtu(conn_handle, on_mtu_exchanged, ctx);
+    int rc = ble_gattc_exchange_mtu(conn_handle, on_mtu_exchanged,
+                                     GOPRO_GATT_TOKEN(ctx));
     if (rc != 0) {
         ESP_LOGW(TAG, "slot %d: ble_gattc_exchange_mtu rc=%d, proceeding with mtu=%d",
                  slot, rc, ctx->negotiated_mtu);
@@ -185,7 +192,11 @@ void gopro_on_disconnected(uint16_t conn_handle, ble_addr_t addr,
     gopro_status_poll_stop(ctx);
     gopro_query_free(ctx);
 
-    /* Clear BLE context state. */
+    /* Clear BLE context state.  Bumping the epoch retires every GATT
+     * callback still owed to this link, so none of them can drive the
+     * discovery chain in gatt.c once the slot reconnects — conn handles are
+     * reused, so the handle alone would not tell them apart. */
+    ctx->link_epoch++;
     memset(&ctx->gatt, 0, sizeof(ctx->gatt));
     ctx->conn_handle           = GOPRO_CONN_NONE;
     ctx->negotiated_mtu        = 0;
