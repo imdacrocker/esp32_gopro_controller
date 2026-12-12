@@ -1,7 +1,8 @@
 # Camera Telemetry over CAN Design
 
 **Status:** Implemented (firmware + web UI) — on branch `feature/camera_telemetry_can`.
-Not yet verified against camera hardware or a CAN analyser (see below).
+Verified on a Hero9 Black and a Hero7 Black 2026-12-11 (§4.7); the CAN frames
+themselves and the thermal behaviour are still unverified (see below).
 **Date:** 2026-12-11
 
 Design for reading battery level, charging state, thermal flags, SD-card health
@@ -43,13 +44,14 @@ web UI (§10) shipped as designed. Deviations:
   anywhere. Now `CAMERA_MAX_SLOTS × 576`, and the truncation path logs.
   Details at §10.2.
 
-**What has not been done: the §11.3 bench verification.** Both variants build
-clean, the packer and its unknown-is-not-zero contract (§5.2) are covered by
-`tests/host/test_telemetry_pack.c`, and the JSON shape was verified by
-compiling the real format string — but nothing here has been exercised against
-a camera or a CAN analyser. All three bench questions §11.3 raises are still
-open, so §4.7's model coverage is unverified, and §13's "live thermal warning"
-remains blocked on the warning-time measurement.
+**Bench verification (§11.3): two of three questions answered 2026-12-11.**
+A Hero9 Black and a Hero7 Black both report all six statuses and both render
+correctly on the cards; charging behaves as §4.4 predicts. Details in §4.7.
+What remains unverified is the CAN side — no analyser has yet seen
+`0x610`–`0x613` — and the thermal *behaviour*, which needs a genuinely hot
+camera: the flags are confirmed to arrive, but how much warning status 6 gives
+before a camera stops recording is still open, so §13's "live thermal warning"
+stays blocked on that one measurement.
 
 ### Scope decisions
 
@@ -335,6 +337,13 @@ dropout — the battery percentage sitting at ~100 is the corroborating signal.
 This is the most likely thing to be misread as a bug during bring-up, so it
 belongs in the `can_manager` README next to the frame layout, not just here.
 
+**Verified on hardware 2026-12-11.** With two cameras connected, the Hero7 on
+a charger reported `charging = true` and the Hero9 on battery reported
+`charging = false`, so the `status_2 == 4` derivation is correct in both
+directions. The drop to `charging = 0` at full charge is the part still
+unobserved — it needs a camera left to top up — and it remains the one
+behaviour to expect rather than diagnose.
+
 ### 4.5 Thermal flags — what they can and cannot do
 
 Two bools, and that is the entire thermal surface:
@@ -404,7 +413,7 @@ command write is already waiting on that bearer, so a contended tick pushes
 the worst case to the next poll. That is the right trade — a shutter must not
 wait behind telemetry — and it is still immaterial for the same reason.
 
-### 4.7 Model coverage — unverified
+### 4.7 Model coverage — verified on Hero9 and Hero7
 
 Open GoPro documents these statuses as Hero9+. Statuses are historically more
 permissive than settings on older firmware, and the project already relies on
@@ -416,10 +425,33 @@ parser walks only the entries present, so an unsupported ID leaves the cached
 field at its initial "unknown".
 
 Consequence for the implementation: there is nothing to gate on model, and no
-capability predicate to add to `gopro_model.h`. Consequence for the
-**release**: the legacy-BLE generations (Hero5–8, see `camera-manager.md`
-§5.3–5.4) may report some or none of these, and that can only be settled on
-hardware. See §11.3.
+capability predicate to add to `gopro_model.h`.
+
+**Hardware result, 2026-12-11.** A **Hero9 Black** and a **Hero7 Black**, both
+on BLE control, each reported **all six** polled statuses — battery bars /
+charging (2), overheating (6), primary storage (33), remaining video time
+(35), battery percent (70) and cold (85). This is the answer the §11.3 bench
+step was for, and it is the more permissive of the two possible outcomes: the
+Hero7 predates the Hero9+ documentation by two generations and still answers
+every ID, which is the same leniency the project already relies on for
+`WIRELESS_BAND`.
+
+Two notes on reading that result:
+
+- **The thermal flags are confirmed to arrive, not merely to be absent.**
+  `overheating` and `cold` are plain bools, so a camera that never reports
+  status 6 is indistinguishable at the API from one reporting "not hot". The
+  distinction comes from the log: `note_seen()` emits
+  `telemetry status reported: overheating` at INFO the first time each ID
+  arrives from a slot, and both slots logged all six. That line is the cheapest
+  way to re-answer this question on any new generation — no hot camera, no CAN
+  analyser, just a boot and the diagnostic ring.
+- **Hero5, Hero6 and Hero8 remain untested**, having no hardware here. The
+  Hero7 result makes them likely to work, but "likely" is what §4.7 said about
+  the Hero7 too.
+
+A Hero4 on RC-emulation reports nothing and renders no pills, which is the
+documented behaviour (§13), not a gap.
 
 ---
 
@@ -1350,15 +1382,16 @@ line beats bisecting a CAN frame.
 
 Three things to confirm specifically on the bench here:
 
-- A plugged-in camera reports status 2 == 4 while charging, and stops once
-  full (§4.4).
-- Status 6 is reported at all on each generation. If a generation never
-  reports it, thermal diagnosis is unavailable there and that belongs in
-  §4.7 rather than worked around.
+- ~~A plugged-in camera reports status 2 == 4 while charging~~ — **confirmed
+  2026-12-11** on a Hero7 (charging) alongside a Hero9 (not), §4.4. The
+  "stops once full" half is still unobserved.
+- ~~Status 6 is reported at all on each generation~~ — **confirmed
+  2026-12-11** for Hero9 and Hero7; both reported all six statuses, §4.7.
+  Hero5/6/8 remain untested for want of hardware.
 - **How much warning status 6 gives** before a hot camera stops recording
-  (§4.5). This determines whether live warning is ever worth revisiting, and
-  it is much easier to measure now, with a log line and a hot car, than after
-  the UI exists.
+  (§4.5) — **still open.** This determines whether live warning is ever worth
+  revisiting, and it needs a genuinely hot camera; the other two questions
+  were answerable from a cold bench, this one is not.
 
 ### 11.4 can_manager — the telemetry block
 

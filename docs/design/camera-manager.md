@@ -2439,7 +2439,8 @@ went.
   earlier draft of that document proposed two shared CAN channels packed
   field-major; it was reversed before implementation for the extensibility
   reasons in its §6.1, so disregard any copy that still says "two new CAN
-  channels".) Still unverified against camera hardware — see its §4.7.
+  channels".) Verified on a Hero9 Black and a Hero7 Black — see its §4.7; the
+  CAN frames themselves have not yet been watched on an analyser.
 - **Pre-Hero 9 BLE control:** Hero6, Hero7, Hero8 are enumerated in `gopro_model_uses_ble_control()` and use the legacy wireless/pair/complete handshake (see §5.3–5.4). Hero7 is verified on hardware (firmware HD7.01.01.90.71); Hero6 and Hero8 are listed on the assumption they share the same legacy pairing model — verify on hardware and adjust the predicate if not. Hero5 is reportedly functional but currently absent pending verification.
 - **Additional `gopro_model.h` capability helpers:** Further behavioral differences (BLE feature support per generation, status poll intervals, etc.) documented as cameras are tested.
 
