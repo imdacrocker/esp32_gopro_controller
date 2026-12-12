@@ -119,6 +119,19 @@ static inline bool slot_valid(int s) { return s >= 0 && s < s_slot_count; }
 static inline void lock(void)   { xSemaphoreTakeRecursive(s_mutex, portMAX_DELAY); }
 static inline void unlock(void) { xSemaphoreGiveRecursive(s_mutex); }
 
+/*
+ * Serializes camera_manager_remove_slot() end to end.
+ *
+ * s_mutex alone cannot do it: removal has to drop the lock around
+ * cam_core_teardown_slot() and cam_core_slot_set_ready(), because those delete
+ * esp_timers whose callbacks take s_mutex.  That left a check-then-act window
+ * on s_slot_count wide enough for two tasks to remove the same slot and
+ * decrement the count twice, taking an innocent camera with it.
+ *
+ * Recursive, like s_mutex, so a nested removal fails the presence re-check
+ * instead of deadlocking. */
+static SemaphoreHandle_t s_remove_lock;
+
 static void nvs_namespace(int slot, char *buf, size_t len)
 {
     snprintf(buf, len, "cam_%d", slot);
@@ -133,6 +146,8 @@ void camera_manager_init(void)
     ESP_LOGI(TAG, "initiating camera manager..");
     s_mutex = xSemaphoreCreateRecursiveMutex();
     assert(s_mutex != NULL);
+    s_remove_lock = xSemaphoreCreateRecursiveMutex();
+    assert(s_remove_lock != NULL);
 
     cam_core_init();
 
@@ -710,7 +725,28 @@ esp_err_t camera_manager_get_slot_info(int slot, camera_slot_info_t *out)
 
 esp_err_t camera_manager_remove_slot(int slot)
 {
-    if (!slot_valid(slot)) return ESP_ERR_INVALID_ARG;
+    if (slot < 0 || slot >= CAMERA_MAX_SLOTS) return ESP_ERR_INVALID_ARG;
+
+    /*
+     * Hold s_remove_lock for the whole removal, then re-read s_slot_count
+     * under s_mutex.  slot_valid() used to be consulted here with no lock at
+     * all, so two concurrent removals of the same slot both passed the bound
+     * check while s_slot_count was still high, both ran the teardown, and both
+     * decremented -- destroying a camera that was never asked to be removed.
+     * A pair-complete failure did exactly that: it removed slot 1 twice and
+     * took the working camera in slot 0 with it, after which the bond purge
+     * saw no known cameras and erased every bond. */
+    xSemaphoreTakeRecursive(s_remove_lock, portMAX_DELAY);
+
+    lock();
+    bool present = (slot < s_slot_count);
+    unlock();
+    if (!present) {
+        xSemaphoreGiveRecursive(s_remove_lock);
+        ESP_LOGW(TAG, "slot %d: already removed — ignoring duplicate request",
+                 slot);
+        return ESP_OK;
+    }
 
     /* cam_core stops the poll timer, clears ready, and invokes the
      * driver's teardown — must run unlocked because the timer callback
@@ -798,6 +834,7 @@ esp_err_t camera_manager_remove_slot(int slot)
     ble_core_purge_unknown_bonds();
 
     ESP_LOGI(TAG, "slot %d: removed; %d slot(s) remain", slot, s_slot_count);
+    xSemaphoreGiveRecursive(s_remove_lock);
     return ESP_OK;
 }
 

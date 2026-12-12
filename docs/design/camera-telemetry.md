@@ -398,7 +398,11 @@ lower latency. Rejected because:
 
 Note that this reasoning holds even for the thermal flags, where latency might
 seem to matter: a 5 s worst-case delay on a bit whose purpose is post-hoc log
-analysis is immaterial.
+analysis is immaterial. Since #44 the poll is issued at
+`BLE_CORE_GATT_PRIO_PERIODIC`, which is *discarded* rather than queued when a
+command write is already waiting on that bearer, so a contended tick pushes
+the worst case to the next poll. That is the right trade — a shutter must not
+wait behind telemetry — and it is still immaterial for the same reason.
 
 ### 4.7 Model coverage — unverified
 
@@ -1154,6 +1158,25 @@ This takes the cam_core lock twice per slot per tick — eight acquisitions per
 tick, 40 per second. Not worth optimising into a combined accessor: the lock
 is uncontended in steady state, it is recursive, and the existing code already
 pays it per slot for `cam_core_get_can_state`.
+
+**Every frame must come from the static TX pool, never a stack local.**
+`twai_node_transmit()` is zero-copy: it keeps the caller's `twai_frame_t *`
+and the `buffer` pointer inside it. With the controller idle it transmits
+synchronously, so a stack-local frame appears to work; with the controller
+busy it queues the *pointer* and the TX-done ISR dereferences it later, by
+which time the callback's stack frame is gone. That crash was diagnosed and
+fixed for `cam_status` in #44 (`twaifd_len2dlc` assert / `LoadProhibited` in
+`_node_start_tx_batch_from_isr`), and the telemetry frames had the same defect
+— worse, since the per-slot loop both queued four frames per tick and reused
+one stack buffer across iterations. `can_manager.c` now holds a single
+round-robin pool, `tx_pool_take()` hands out a slot and its payload buffer,
+and both frame kinds draw from it. Two consequences for anyone extending this
+callback: take a pool slot for a new frame, and if a channel ever carries more
+than `CAMERA_TELE_FRAME_LEN` bytes, widen `CAN_TX_PAYLOAD_MAX` — a
+`_Static_assert` fails the build rather than letting a payload overrun its
+pool row. The pool is `CAN_TX_QUEUE_DEPTH + 2` deep, which bounds the
+driver's outstanding references (queue depth plus one in flight) regardless of
+how many frames a tick produces.
 
 ---
 

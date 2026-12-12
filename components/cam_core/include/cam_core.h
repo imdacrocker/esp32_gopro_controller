@@ -244,6 +244,21 @@ void cam_core_set_desired_slot(int idx, desired_recording_t intent);
  * slots have their intent + grace updated but skip dispatch. */
 void cam_core_set_desired_all(desired_recording_t intent);
 
+/*
+ * Cancel the post-dispatch grace window on a slot, so the very next mismatch
+ * poll re-compares intent against the camera's reported state and re-issues
+ * the command if they differ.
+ *
+ * Call this when a dispatched shutter command is known NOT to have reached the
+ * camera (e.g. its BLE write failed).  Without it the grace window — sized for
+ * the seconds a camera takes to report a state change — also suppresses
+ * correction of a command that never arrived, so recovery waited out the full
+ * window instead of the next poll.
+ *
+ * Safe to call from any task, including a BLE write-completion callback.
+ */
+void cam_core_clear_grace(int idx);
+
 /* Global auto-control flag.  Persisted only in RAM; defaults to true at
  * cam_core_init.  Used by callers (e.g. can_manager) to decide whether
  * to honour external recording-intent updates. */

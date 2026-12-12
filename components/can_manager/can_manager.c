@@ -495,7 +495,68 @@ static void rx_task(void *arg)
     }
 }
 
-/* ---- 0x601 TX timer (5 Hz) ------------------------------------------------ */
+/* ---- TX frame pool ------------------------------------------------------- */
+
+/*
+ * The frame and its payload MUST outlive the function that queues them.
+ *
+ * twai_node_transmit() is zero-copy: the driver keeps the caller's
+ * `twai_frame_t *` (and the `buffer` pointer inside it) rather than copying
+ * either.  When the hardware is idle it transmits synchronously from the
+ * call — which is why a stack-local frame appeared to work — but when the
+ * controller is busy, _node_queue_tx() pushes the POINTER onto its TX queue
+ * and returns.  The TX-done ISR later pops it and dereferences it from
+ * _node_start_tx_batch_from_isr(), by which time a stack-local frame is long
+ * gone and the memory has been reused.  That read of a recycled stack frame
+ * is what produced the crashes:
+ *
+ *   assert failed: twaifd_len2dlc (byte_len <= TWAIFD_FRAME_MAX_LEN)
+ *   Guru Meditation Error: Core 0 panic'ed (LoadProhibited)
+ *     twai_ll_format_frame_buffer <- _node_start_trans
+ *     <- _node_start_tx_batch_from_isr <- _node_isr_main
+ *
+ * with a garbage buffer_len and a NULL buffer: the fields had been
+ * overwritten between queueing and transmission.
+ *
+ * So the frames live in a static round-robin pool instead.
+ *
+ * Width is the widest payload any channel sends — the 8-byte telemetry
+ * frames, not cam_status's 4 — because every frame draws from this one pool.
+ *
+ * Depth stays at TX_QUEUE_DEPTH + 2 even though a tick now queues
+ * 1 + CAMERA_MAX_SLOTS frames rather than one.  What has to be bounded is how
+ * many references the driver can hold at once — at most tx_queue_depth queued
+ * plus one in flight — not how fast we hand slots out: reusing a slot requires
+ * CAN_TX_POOL_DEPTH - 1 newer frames to have been taken after it, so at
+ * depth + 2 any slot coming back round is already older than every reference
+ * the driver could still be holding.  Raising CAN_TX_QUEUE_DEPTH keeps this
+ * true; adding channels does not change it either.
+ */
+#define CAN_TX_POOL_DEPTH   (CAN_TX_QUEUE_DEPTH + 2)
+#define CAN_TX_PAYLOAD_MAX  CAMERA_TELE_FRAME_LEN
+
+_Static_assert(CAMERA_MAX_SLOTS <= CAN_TX_PAYLOAD_MAX,
+               "cam_status payload no longer fits the shared TX pool");
+_Static_assert(CAMERA_TELE_FRAME_LEN <= CAN_TX_PAYLOAD_MAX,
+               "telemetry payload no longer fits the shared TX pool");
+
+static twai_frame_t s_tx_pool[CAN_TX_POOL_DEPTH];
+static uint8_t      s_tx_payload[CAN_TX_POOL_DEPTH][CAN_TX_PAYLOAD_MAX];
+static unsigned     s_tx_slot;
+
+/*
+ * Hand out the next pool slot and its payload buffer.  tx_timer_cb is the
+ * only caller and runs solely on the esp_timer task (esp_timer_create
+ * defaults to ESP_TIMER_TASK dispatch), so the index needs no lock.
+ */
+static twai_frame_t *tx_pool_take(uint8_t **payload_out)
+{
+    unsigned slot = s_tx_slot++ % CAN_TX_POOL_DEPTH;
+    *payload_out = s_tx_payload[slot];
+    return &s_tx_pool[slot];
+}
+
+/* ---- 0x601 + telemetry-block TX timer (5 Hz) ----------------------------- */
 
 static void tx_timer_cb(void *arg)
 {
@@ -516,13 +577,17 @@ static void tx_timer_cb(void *arg)
         return;
     }
 
-    uint8_t data[CAMERA_MAX_SLOTS];
+    /* Frame and payload come from the static pool above — they must outlive
+     * this call, because twai_node_transmit() is zero-copy. */
+    uint8_t      *data  = NULL;
+    twai_frame_t *frame = tx_pool_take(&data);
+
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
         data[i] = (uint8_t)cam_core_get_can_state(i);
     }
 
     const can_channel_t status_ch = s_channels[CAN_CH_CAM_STATUS];
-    twai_frame_t frame = {
+    *frame = (twai_frame_t){
         .header = {
             .id  = status_ch.id,
             .dlc = CAMERA_MAX_SLOTS,
@@ -531,11 +596,11 @@ static void tx_timer_cb(void *arg)
             .fdf = 0,
         },
         .buffer     = data,
-        .buffer_len = sizeof(data),
+        .buffer_len = CAMERA_MAX_SLOTS,
     };
 
     /* Non-blocking — drop the frame if the TX queue is full. */
-    esp_err_t err = twai_node_transmit(s_node, &frame, 0);
+    esp_err_t err = twai_node_transmit(s_node, frame, 0);
     if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
         ESP_LOGW(TAG, "twai_node_transmit: %s", esp_err_to_name(err));
     }
@@ -559,10 +624,11 @@ static void tx_timer_cb(void *arg)
         camera_telemetry_t tele;
         cam_core_get_telemetry(i, &tele);
 
-        uint8_t tbuf[CAMERA_TELE_FRAME_LEN];
+        uint8_t      *tbuf   = NULL;
+        twai_frame_t *tframe = tx_pool_take(&tbuf);
         telemetry_pack_camera(&tele, cam_core_get_can_state(i), tbuf);
 
-        twai_frame_t tframe = {
+        *tframe = (twai_frame_t){
             .header = {
                 .id  = tele_ch.id + (uint32_t)i,
                 .dlc = CAMERA_TELE_FRAME_LEN,
@@ -571,10 +637,10 @@ static void tx_timer_cb(void *arg)
                 .fdf = 0,
             },
             .buffer     = tbuf,
-            .buffer_len = sizeof(tbuf),
+            .buffer_len = CAMERA_TELE_FRAME_LEN,
         };
 
-        err = twai_node_transmit(s_node, &tframe, 0);
+        err = twai_node_transmit(s_node, tframe, 0);
         if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
             ESP_LOGW(TAG, "telemetry tx slot %d: %s", i, esp_err_to_name(err));
         }

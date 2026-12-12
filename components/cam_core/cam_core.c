@@ -297,6 +297,19 @@ void cam_core_set_desired_slot(int idx, desired_recording_t intent)
     unlock();
 }
 
+void cam_core_clear_grace(int idx)
+{
+    if (!valid_idx(idx)) return;
+    lock();
+    cam_core_slot_t *sl = s_slots[idx];
+    if (sl && sl->grace_until_us != 0) {
+        sl->grace_until_us = 0;
+        ESP_LOGW(TAG, "slot %d: command did not reach the camera — "
+                      "grace cleared, retrying on next poll", idx);
+    }
+    unlock();
+}
+
 void cam_core_set_desired_all(desired_recording_t intent)
 {
     /* Tracks broadcast-style drivers already enrolled in this dispatch wave.

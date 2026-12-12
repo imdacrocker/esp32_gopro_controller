@@ -15,7 +15,10 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "open_gopro_ble_internal.h"
+#include "cam_core.h"
+#include "camera_manager.h"
 #include "can_manager.h"
+#include "gopro_model.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "gopro_ble/ctrl";
@@ -252,6 +255,49 @@ int gopro_control_send_set_wifi(gopro_ble_ctx_t *ctx, bool on)
 
 /* ---- SetShutter (start/stop recording) ----------------------------------- */
 
+/*
+ * SetShutter write completion.  Runs on the NimBLE host task.
+ *
+ * This is the one command whose delivery we must not assume: the device's job
+ * is to start recording the moment RaceCapture says it is logging, and a
+ * silently dropped shutter used to leave the firmware believing the camera had
+ * obeyed (see drv_start_recording in driver.c).  On success, latch the state we
+ * commanded so the mismatch poll sees it.  On failure, say so loudly and clear
+ * cam_core's grace window so the next 2 s poll retries immediately instead of
+ * waiting the full 10 s.
+ *
+ * arg packs the slot and the commanded state — the ctx pointer is deliberately
+ * not captured, because the link may be gone by the time this fires.
+ */
+#define SHUTTER_ARG(slot, on)   ((void *)(intptr_t)(((slot) << 1) | ((on) ? 1 : 0)))
+#define SHUTTER_ARG_SLOT(a)     ((int)((intptr_t)(a) >> 1))
+#define SHUTTER_ARG_ON(a)       (((intptr_t)(a) & 1) != 0)
+
+static void on_shutter_write_done(void *arg, int att_status)
+{
+    int  slot = SHUTTER_ARG_SLOT(arg);
+    bool on   = SHUTTER_ARG_ON(arg);
+
+    if (att_status == 0) {
+        ESP_LOGI(TAG, "slot %d: SetShutter(%s) acked", slot, on ? "ON" : "OFF");
+        gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
+        if (ctx) {
+            ctx->cached_status = on ? CAMERA_RECORDING_ACTIVE
+                                    : CAMERA_RECORDING_IDLE;
+            gopro_keepalive_note_write(ctx);
+        }
+        return;
+    }
+
+    ESP_LOGW(TAG, "slot %d: SetShutter(%s) FAILED status=0x%04x — "
+                  "camera did not receive it",
+             slot, on ? "ON" : "OFF", att_status);
+    /* Leave cached_status alone: the camera's real state is whatever it was,
+     * and the next status poll will report it.  Clearing the grace makes the
+     * reconciler act on that in ~2 s. */
+    cam_core_clear_grace(slot);
+}
+
 int gopro_control_send_shutter(gopro_ble_ctx_t *ctx, bool on)
 {
     if (ctx->conn_handle == GOPRO_CONN_NONE || ctx->gatt.cmd_write == 0) {
@@ -268,8 +314,13 @@ int gopro_control_send_shutter(gopro_ble_ctx_t *ctx, bool on)
     };
 
     ESP_LOGI(TAG, "slot %d: → SetShutter(%s)", ctx->slot, on ? "ON" : "OFF");
-    return ble_core_gatt_write(ctx->conn_handle, ctx->gatt.cmd_write,
-                                pkt, sizeof(pkt));
+    /* COMMAND priority: jumps any queued keepalive / status poll, and discards
+     * them.  On an idle bearer — the normal case — this goes out immediately. */
+    return ble_core_gatt_write_ex(ctx->conn_handle, ctx->gatt.cmd_write,
+                                   pkt, sizeof(pkt),
+                                   BLE_CORE_GATT_PRIO_COMMAND,
+                                   on_shutter_write_done,
+                                   SHUTTER_ARG(ctx->slot, on));
 }
 
 /* ---- Sleep (camera power off) ------------------------------------------- */
@@ -294,6 +345,56 @@ int gopro_control_send_sleep(gopro_ble_ctx_t *ctx)
 
 /* ---- BLE keepalive (§15.1) ----------------------------------------------- */
 
+void gopro_keepalive_note_write(gopro_ble_ctx_t *ctx)
+{
+    if (ctx) {
+        ctx->last_write_us = esp_timer_get_time();
+    }
+}
+
+void gopro_keepalive_note_ack(gopro_ble_ctx_t *ctx, uint8_t status)
+{
+    if (!ctx) return;
+    if (status == 0) {
+        ctx->ka_acked++;
+        /* Deliberately NOT gopro_keepalive_note_write(): a keepalive's own ack
+         * must not make the next keepalive look redundant, or the cadence
+         * decays to every other period.  Only other traffic counts. */
+    } else {
+        ESP_LOGW(TAG, "slot %d: keepalive rejected by camera (status=0x%02x)",
+                 ctx->slot, status);
+    }
+}
+
+/*
+ * Emit one link-health line per GOPRO_KEEPALIVE_SUMMARY_PERIOD fires.
+ *
+ * The per-ack DEBUG lines this replaces were, with two cameras, 98% of the
+ * 64 KB diagnostic ring — it saturated in under nine minutes, so a log
+ * downloaded after a field glitch contained nothing but keepalive chatter.
+ * One summary a minute per camera keeps the same information (are acks coming
+ * back?) at ~1/40th the volume.
+ */
+static void keepalive_summary(gopro_ble_ctx_t *ctx)
+{
+    uint16_t sent  = ctx->ka_sent;
+    uint16_t acked = ctx->ka_acked;
+
+    ctx->ka_sent  = 0;
+    ctx->ka_acked = 0;
+
+    if (sent == 0) {
+        return;
+    }
+    if (acked >= sent) {
+        ESP_LOGI(TAG, "slot %d: link ok — keepalive %u/%u acked",
+                 ctx->slot, acked, sent);
+    } else {
+        ESP_LOGW(TAG, "slot %d: link degraded — keepalive %u/%u acked",
+                 ctx->slot, acked, sent);
+    }
+}
+
 static void on_keepalive_timer(void *arg)
 {
     gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
@@ -301,15 +402,61 @@ static void on_keepalive_timer(void *arg)
     if (ctx->conn_handle == GOPRO_CONN_NONE || ctx->gatt.settings_write == 0) {
         return;
     }
-    ble_core_gatt_write(ctx->conn_handle, ctx->gatt.settings_write,
-                        k_gopro_keepalive_pkt, sizeof(k_gopro_keepalive_pkt));
+
+    if (++ctx->ka_summary_tick >= GOPRO_KEEPALIVE_SUMMARY_PERIOD) {
+        ctx->ka_summary_tick = 0;
+        keepalive_summary(ctx);
+    }
+
+    /*
+     * Any write resets the camera's inactivity timer, so a keepalive is only
+     * needed on an otherwise idle link.  Skipping the redundant ones keeps the
+     * ATT bearer free for commands instead of competing with them.
+     */
+    int64_t idle_us = esp_timer_get_time() - ctx->last_write_us;
+    if (ctx->last_write_us != 0 &&
+        idle_us < (int64_t)GOPRO_KEEPALIVE_PERIOD_MS * 1000) {
+        return;
+    }
+
+    ctx->ka_sent++;
+    ble_core_gatt_write_ex(ctx->conn_handle, ctx->gatt.settings_write,
+                           k_gopro_keepalive_pkt, sizeof(k_gopro_keepalive_pkt),
+                           BLE_CORE_GATT_PRIO_PERIODIC, NULL, NULL);
 }
 
 void gopro_keepalive_start(gopro_ble_ctx_t *ctx)
 {
+    /*
+     * Setting 0x5B is an OpenGoPro-era pseudo-setting.  Pre-spec cameras do
+     * not implement it and answer every write with status 0x01, so on a Hero7
+     * this timer produced nothing but one rejection every 3 s:
+     *
+     *   W slot 1: keepalive rejected by camera (status=0x01)
+     *   W slot 1: link degraded — keepalive 0/18 acked
+     *
+     * 20 useless WARN lines a minute per legacy camera, plus an ATT write
+     * competing with shutter commands for the bearer, in exchange for nothing.
+     * Don't send it.  The 5 s GetStatusValue poll that complete_connection_
+     * sequence starts for every model answers fine on these cameras, so the
+     * link still sees regular accepted traffic and the camera's inactivity
+     * timer still gets reset. */
+    camera_model_t model = camera_manager_get_model(ctx->slot);
+    if (gopro_model_uses_legacy_ble(model)) {
+        ESP_LOGI(TAG, "slot %d: keepalive not supported on this model — "
+                      "relying on the status poll to keep the link warm",
+                 ctx->slot);
+        return;
+    }
+
     if (ctx->keepalive_timer) {
         return;  /* already running */
     }
+
+    ctx->ka_sent         = 0;
+    ctx->ka_acked        = 0;
+    ctx->ka_summary_tick = 0;
+    ctx->last_write_us   = 0;   /* 0 = "no write yet", never skip the first */
 
     esp_timer_create_args_t args = {
         .callback        = on_keepalive_timer,

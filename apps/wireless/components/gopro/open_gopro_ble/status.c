@@ -62,11 +62,23 @@ static void on_status_poll_timer(void *arg)
 {
     gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
 
+    /* The first fire is the one-shot skew timer; promote it to periodic now
+     * that this slot's phase is established.  Legal here: a one-shot is no
+     * longer running by the time its own callback executes. */
+    if (!ctx->status_poll_periodic) {
+        ctx->status_poll_periodic = true;
+        esp_timer_start_periodic(ctx->status_poll_timer,
+                                 GOPRO_STATUS_POLL_INTERVAL_MS * 1000ULL);
+    }
+
     if (ctx->conn_handle == GOPRO_CONN_NONE || ctx->gatt.query_write == 0) {
         return;
     }
-    ble_core_gatt_write(ctx->conn_handle, ctx->gatt.query_write,
-                        k_get_status_pkt, sizeof(k_get_status_pkt));
+    /* PERIODIC: never delays a shutter, and is discarded outright if one is
+     * waiting — a status poll repeats in 5 s anyway. */
+    ble_core_gatt_write_ex(ctx->conn_handle, ctx->gatt.query_write,
+                           k_get_status_pkt, sizeof(k_get_status_pkt),
+                           BLE_CORE_GATT_PRIO_PERIODIC, NULL, NULL);
 }
 
 void gopro_status_poll_start(gopro_ble_ctx_t *ctx)
@@ -82,13 +94,30 @@ void gopro_status_poll_start(gopro_ble_ctx_t *ctx)
         .name            = "gopro_status",
     };
     ESP_ERROR_CHECK(esp_timer_create(&args, &ctx->status_poll_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(ctx->status_poll_timer,
-                                              GOPRO_STATUS_POLL_INTERVAL_MS * 1000ULL));
+
+    /*
+     * Arm as a one-shot offset by a per-slot skew, promoted to periodic on the
+     * first fire.  Without it this 5 s poll and the slot's 3 s keepalive, both
+     * started at camera-ready, stay phase-locked and come due on the same
+     * esp_timer tick every 15 s — two writes dispatched back-to-back at the
+     * same ATT bearer.  The write queue now handles that safely, but not
+     * creating the contention is cheaper than resolving it.
+     */
+    ctx->status_poll_periodic = false;
+    ESP_ERROR_CHECK(esp_timer_start_once(
+        ctx->status_poll_timer,
+        (uint64_t)(GOPRO_STATUS_POLL_INTERVAL_MS +
+                   (uint32_t)ctx->slot * GOPRO_STATUS_POLL_SLOT_SKEW_MS) * 1000ULL));
     ESP_LOGD(TAG, "slot %d: status poll started", ctx->slot);
 
-    /* Fire one immediately so we don't wait the full interval for the first
-     * cached_status update. */
-    on_status_poll_timer(ctx);
+    /* Fire one query immediately so we don't wait the full interval for the
+     * first cached_status update.  Sent directly, not through the timer
+     * callback, so it does not consume the skew one-shot. */
+    if (ctx->conn_handle != GOPRO_CONN_NONE && ctx->gatt.query_write != 0) {
+        ble_core_gatt_write_ex(ctx->conn_handle, ctx->gatt.query_write,
+                               k_get_status_pkt, sizeof(k_get_status_pkt),
+                               BLE_CORE_GATT_PRIO_PERIODIC, NULL, NULL);
+    }
 }
 
 void gopro_status_poll_stop(gopro_ble_ctx_t *ctx)
@@ -98,7 +127,8 @@ void gopro_status_poll_stop(gopro_ble_ctx_t *ctx)
     }
     esp_timer_stop(ctx->status_poll_timer);
     esp_timer_delete(ctx->status_poll_timer);
-    ctx->status_poll_timer = NULL;
+    ctx->status_poll_timer    = NULL;
+    ctx->status_poll_periodic = false;
     ESP_LOGD(TAG, "slot %d: status poll stopped", ctx->slot);
 }
 
