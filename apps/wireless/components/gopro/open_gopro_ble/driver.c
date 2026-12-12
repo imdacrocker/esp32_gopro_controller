@@ -37,6 +37,31 @@ gopro_ble_ctx_t *gopro_ctx_by_slot(int slot)
     return &s_ctx[slot];
 }
 
+/*
+ * Index of a context within s_ctx[], and the reverse lookup.
+ *
+ * NOT the same as ctx->slot: cam_core renumbers slots on removal and on a
+ * user reorder (camera_manager compacts s_slots[] and calls
+ * update_slot_index), while s_ctx[] itself is never permuted — so ctx->slot
+ * and the array index diverge from then on.  The index is what stays put, so
+ * it is what GOPRO_GATT_TOKEN packs to name a context across a callback.
+ */
+int gopro_ctx_index(const gopro_ble_ctx_t *ctx)
+{
+    if (!ctx || ctx < s_ctx || ctx >= s_ctx + CAMERA_MAX_SLOTS) {
+        return -1;
+    }
+    return (int)(ctx - s_ctx);
+}
+
+gopro_ble_ctx_t *gopro_ctx_by_index(int idx)
+{
+    if (idx < 0 || idx >= CAMERA_MAX_SLOTS) {
+        return NULL;
+    }
+    return &s_ctx[idx];
+}
+
 gopro_ble_ctx_t *gopro_ctx_by_conn(uint16_t conn_handle)
 {
     if (conn_handle == GOPRO_CONN_NONE) {
