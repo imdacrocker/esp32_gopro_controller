@@ -11,6 +11,33 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 ## [Unreleased]
 
 ### Added
+- **Camera telemetry on the CAN bus and the camera cards** — battery level,
+  charging state, thermal flags, SD-card state and remaining recording time
+  are now read from BLE-control cameras and published both on the bus and in
+  the web UI. Telemetry rides the existing BLE status poll (no new BLE
+  traffic, no extra connection) and is transmitted as **one 8-byte frame per
+  camera** at 5 Hz, from a configurable base identifier: camera N transmits on
+  `base + (N−1)`, default base `0x610` standard, so the stock block is
+  `0x610`–`0x613`. One frame per camera rather than one field per frame means
+  new fields cost reserved bytes instead of new CAN identifiers. The base has
+  its own **Camera Telemetry Base (TX)** row in the CAN-BUS settings modal,
+  which shows the block the base occupies (*"Uses 0x610–0x613 (4 cameras)"*)
+  as you type, refuses a base with no room for its block, and reports an
+  overlap against the whole range rather than just the first id.
+  Each camera card now shows a battery pill, remaining time formatted as
+  `2h 22m`, an SD-card message in place of the time when the card is full or
+  missing, and a thermal badge. **A value the camera has not reported renders
+  as nothing at all** — not `0%`, not "0m left": unknown is carried as a
+  sentinel on the wire (`0xFF` / `0xFFFF`), surfaces as `null` in
+  `/api/paired-cameras`, and draws no pill. Overheating is reported for
+  **post-hoc diagnosis** — a latched flag survives the camera disconnecting,
+  so a log can explain after the fact why a camera stopped recording, and it
+  renders differently from live overheating. Not a live alarm, and the
+  controller does no threshold logic: that belongs on the RaceCapture.
+  `GET /api/settings/can` additionally reports a read-only `span` per channel
+  so the UI holds no copy of the slot count. Wireless variant only — the
+  wired firmware's USB driver reports no telemetry yet. See
+  [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 - **"Needs re-pair" flag for cameras whose bond fails** — when a reconnect to
   an already-paired BLE camera can't be encrypted, the camera card now shows
   a *Needs Re-pair* badge, a one-line reason ("the camera no longer

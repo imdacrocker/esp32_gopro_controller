@@ -1,6 +1,7 @@
 # Camera Telemetry over CAN Design
 
-**Status:** Proposed
+**Status:** Implemented (firmware + web UI) — on branch `feature/camera_telemetry_can`.
+Not yet verified against camera hardware or a CAN analyser (see below).
 **Date:** 2026-12-11
 
 Design for reading battery level, charging state, thermal flags, SD-card health
@@ -15,6 +16,40 @@ the `battery_pct, storage_remaining_mb` placeholder at §9. Companion to
 Originated as a user feature request: *"retrieve the charging status, the SD
 space remaining, and the battery level, then add them to a CAN channel for
 consumption by the RaceCapture or anything else on the bus."*
+
+### What shipped vs. what's in §11 below
+
+§11.1 through §11.7 were implemented in order, one commit each, and the data
+model (§5), frame layout (§6), BLE acquisition (§7), cam_core surface (§8) and
+web UI (§10) shipped as designed. Deviations:
+
+- **§9.2's helper shipped as a span, not a last-id.** `uint8_t
+  can_manager_channel_span(can_channel_id_t)` replaced the planned
+  `can_manager_telemetry_block_last(uint32_t base)`. Both callers — the
+  settings API's validation and the web UI — need the *width* of an arbitrary
+  channel rather than the top of one specific block, and in that form the
+  collision check is a plain range-overlap test over every pair of channels
+  instead of a scalar-vs-range special case. It is also what the `span` field
+  on `GET /api/settings/can` (§10.1) reports, which is why the UI holds no
+  copy of `CAMERA_MAX_SLOTS`. §9.2 and §11.4 have been updated to the shipped
+  signature.
+- **The §10.2 placeholder was already gone.** `camera_slot_info_t` had
+  outgrown the `/* Future additions */` comment this change was to replace, so
+  `telemetry` is simply appended. Noted inline at §10.2.
+- **One fix outside the plan: `BUF_SIZE` in `api_cameras.c`.** It was a flat
+  1536 against a stale ~330-byte row estimate; the real row with telemetry
+  measures 459, so four cameras need 1842. The handler stops emitting rows on
+  truncation, so this would have dropped a camera from the UI with no error
+  anywhere. Now `CAMERA_MAX_SLOTS × 576`, and the truncation path logs.
+  Details at §10.2.
+
+**What has not been done: the §11.3 bench verification.** Both variants build
+clean, the packer and its unknown-is-not-zero contract (§5.2) are covered by
+`tests/host/test_telemetry_pack.c`, and the JSON shape was verified by
+compiling the real format string — but nothing here has been exercised against
+a camera or a CAN analyser. All three bench questions §11.3 raises are still
+open, so §4.7's model coverage is unverified, and §13's "live thermal warning"
+remains blocked on the warning-time measurement.
 
 ### Scope decisions
 
@@ -1061,9 +1096,14 @@ merge, range validation, reset-to-defaults — is already a loop over
 A small helper keeps the arithmetic in one place:
 
 ```c
-/* Inclusive bounds of the telemetry block for the current build. */
-uint32_t can_manager_telemetry_block_last(uint32_t base);  /* base + MAX_SLOTS - 1 */
+/* Consecutive identifiers the channel claims from its configured id: 1 for
+ * every scalar channel, CAMERA_MAX_SLOTS for the telemetry base. */
+uint8_t can_manager_channel_span(can_channel_id_t ch);
 ```
+
+Exported rather than kept private because the settings API needs it to reject
+a bad base with a specific message, and reports it to the web UI as `span`
+(§10.1) so the block width has exactly one definition.
 
 ### 9.3 TX timer
 
@@ -1300,7 +1340,7 @@ Three things to confirm specifically on the bench here:
 ### 11.4 can_manager — the telemetry block
 
 - Enum, default, NVS key, `NULL` RX dispatch entry.
-- `can_manager_telemetry_block_last()` + range validation (§9.2).
+- `can_manager_channel_span()` + range validation (§9.2).
 - `CHANNEL_JSON_KEYS` entry and the scalar-vs-range collision check in
   `api_settings.c`.
 - `tx_timer_cb` per-slot loop via `tx_frame` (§9.3).
