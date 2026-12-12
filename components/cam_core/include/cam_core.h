@@ -35,6 +35,19 @@ struct camera_driver {
     esp_err_t                  (*stop_recording)(void *ctx);
     /* Non-blocking cache read — safe from any context (§8) */
     camera_recording_status_t  (*get_recording_status)(void *ctx);
+    /*
+     * nullable — non-blocking cache read of per-camera telemetry (battery,
+     * charging, thermal, SD state, recordable minutes).  Same contract as
+     * get_recording_status: invoked with the cam_core lock held, must not
+     * block.  Drivers with no telemetry source (RC-emulation, USB) leave
+     * this NULL and cam_core reports all-unknown.
+     *
+     * Must NOT populate `overheat_latched` — that field is owned by
+     * cam_core, because it has to outlive this driver's context.  See
+     * docs/design/camera-telemetry.md §5.3 / §8.
+     */
+    void                       (*get_telemetry)(void *ctx,
+                                                 camera_telemetry_t *out);
     /* nullable — called by camera_manager_remove_slot() (§20.5) */
     void                       (*teardown)(void *ctx);
     /* nullable — notifies driver of new slot index after compaction (§20.5) */
@@ -79,13 +92,12 @@ struct camera_driver {
 typedef bool   (*camera_model_match_fn)(camera_model_t model);
 typedef void  *(*camera_ctx_create_fn)(int slot);
 
-/* ---- CAN camera state (§14.2) ---- */
-typedef enum {
-    CAMERA_CAN_STATE_UNDEFINED    = 0,
-    CAMERA_CAN_STATE_DISCONNECTED = 1,
-    CAMERA_CAN_STATE_IDLE         = 2,
-    CAMERA_CAN_STATE_RECORDING    = 3,
-} camera_can_state_t;
+/* ---- CAN camera state (§14.2) ----
+ *
+ * `camera_can_state_t` now lives in camera_types.h (included above) so that
+ * pure-logic units compiled for host tests — telemetry_pack.c — can use it
+ * without ESP-IDF headers.  No change for users of this header.
+ */
 
 /* ---- Per-slot cam_core state record ---------------------------------------
  *
@@ -120,6 +132,22 @@ typedef struct {
      * BLE-scan "has_disconnected_cameras" gate so RC-only cameras don't
      * keep the BLE scanner running. */
     bool                   requires_ble;
+    /*
+     * Sticky "this camera has been seen overheating" flag, for post-hoc
+     * diagnosis of a stopped recording in the RaceCapture log.
+     *
+     * Deliberately lives here rather than on the driver context: a camera
+     * that overheats stops recording, powers down and drops its BLE link,
+     * which frees that context.  The live overheating bit would therefore
+     * read false at exactly the sample that explains the stop.
+     *
+     * Set by cam_core_get_telemetry on any observed overheating, cleared
+     * only by a later clean report from the camera itself — NOT by the
+     * disconnect.  In-RAM only; a reboot clears it, since the durable
+     * record is the CAN log, not our flash.
+     * See docs/design/camera-telemetry.md §5.3.
+     */
+    bool                   overheat_latched;
 } cam_core_slot_t;
 
 /* ==========================================================================
@@ -256,6 +284,25 @@ bool cam_core_is_recording(int idx);
  *   ready & driver reports ACTIVE                        → RECORDING
  *   ready & driver reports IDLE/UNKNOWN, or no driver    → IDLE  */
 camera_can_state_t cam_core_get_can_state(int idx);
+
+/*
+ * Snapshot a slot's telemetry for the CAN telemetry frames and the web UI
+ * (docs/design/camera-telemetry.md §8).
+ *
+ * Always writes *out — a NULL `out` is the only no-op.  An out-of-range or
+ * unregistered index, a slot that is not ready, a slot with no driver, and a
+ * driver that does not implement get_telemetry all yield the all-unknown
+ * encoding (0xFF battery, 0xFFFF minutes, SD unknown, flags clear), so an
+ * absent camera can never be mistaken for one reading 0%.
+ *
+ * `overheat_latched` is the one exception: it reflects the slot's sticky
+ * flag regardless of readiness, which is what makes an overheat visible in
+ * the log after the camera has dropped off the bus.
+ *
+ * Side effect: folds a live overheating observation into that sticky flag.
+ * Called at a steady 5 Hz from can_manager's TX timer.  Safe from any task.
+ */
+void cam_core_get_telemetry(int idx, camera_telemetry_t *out);
 
 /* Invoke the driver's sleep entry.  Returns ESP_ERR_NOT_SUPPORTED if the
  * slot has no driver or no sleep handler.  Forwards the driver return

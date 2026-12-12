@@ -1,0 +1,193 @@
+# RaceCapture CAN mapping — camera telemetry
+
+How to decode the controller's camera-telemetry frames in RaceCapture. The
+authoritative frame definition is
+[`design/camera-telemetry.md`](design/camera-telemetry.md) §6.3; this page is
+that layout expressed as channel-mapping values, so the byte offsets don't
+have to be worked out at the car.
+
+Field names below are RaceCapture's CAN-channel-mapping terms. They vary a
+little between firmware versions and between the app and the web
+configurator — "Offset" is sometimes "CAN Offset", "Length" sometimes
+"CAN Length" — but the *values* are what matter and those don't change.
+
+---
+
+## 1. Which IDs to listen on
+
+One 8-byte frame per camera, transmitted at **5 Hz**, at
+`base + (N − 1)` for camera N. The base is configurable in the controller's
+web UI (**Settings → CAN BUS → Camera Telemetry Base (TX)**); at the default
+base of `0x610`:
+
+| Camera | CAN ID (default) |
+|---|---|
+| 1 | `0x610` |
+| 2 | `0x611` |
+| 3 | `0x612` |
+| 4 | `0x613` |
+
+All standard 11-bit IDs unless you switched the channel to extended. **If you
+change the base, every ID above moves with it** — the block is always four
+consecutive IDs, one per camera slot, whether or not that slot has a camera
+paired.
+
+Frames are sent for **every** slot, including empty ones, which report
+all-unknown. That is deliberate: "camera 3 is not here" should be
+distinguishable from a wiring fault, and an absent frame cannot do that.
+
+The existing combined camera-status frame (`0x601` by default, 4 bytes, one
+byte per camera) is unchanged and still carries recording state for all
+cameras at once. Byte 3 of each telemetry frame duplicates it per camera —
+use whichever is more convenient; they are generated from the same read and
+cannot disagree.
+
+---
+
+## 2. Channel mappings
+
+Repeat each row for each camera ID you care about, changing only the CAN ID
+and the channel name. Every field here is **unsigned**, and the only
+multi-byte field is little-endian.
+
+| Channel name | CAN ID | Offset | Length | Endian | Mult | Div | Add | Units | Rate |
+|---|---|---|---|---|---|---|---|---|---|
+| `Cam1Batt` | `0x610` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
+| `Cam1Flags` | `0x610` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam1SD` | `0x610` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam1Rec` | `0x610` | 3 | 1 | — | 1 | 1 | 0 | — | 5 Hz |
+| `Cam1Mins` | `0x610` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
+
+Bytes 6–7 are reserved and always zero — don't map them; they are where new
+fields will land without needing new CAN IDs.
+
+**Sample rates** are a suggestion, not a constraint. The controller sends all
+of it at 5 Hz. Battery, SD state and remaining minutes only change on the
+camera's own 5-second status poll, so logging them faster than 1 Hz just
+grows the log. Recording state is the one worth 5 Hz, because it is the
+channel you'll line up against video and lap boundaries.
+
+### Suggested min/max, if your firmware asks for them
+
+| Channel | Min | Max |
+|---|---|---|
+| `CamNBatt` | 0 | 255 |
+| `CamNFlags` | 0 | 15 |
+| `CamNSD` | 0 | 6 |
+| `CamNRec` | 0 | 3 |
+| `CamNMins` | 0 | 65535 |
+
+Set the battery maximum to **255, not 100** — 255 is the "unknown" value and
+clipping it to 100 would turn "no data" into "full battery", which is exactly
+the confusion the wire format is designed to prevent.
+
+---
+
+## 3. Decoding the values
+
+### Battery (byte 0)
+
+`0`–`100` is the percentage. **`255` means unknown** — the camera has not
+reported a battery level (disconnected, or an older model that doesn't answer
+that status). It is not 0%, and it is not an error.
+
+### Flags (byte 1)
+
+A bitfield. If your RaceCapture firmware supports a bitmask or bit-offset
+mapping, map each bit as its own channel; otherwise log the byte and decode
+in analysis.
+
+| Bit | Mask | Meaning |
+|---|---|---|
+| 0 | `0x01` | Charging |
+| 1 | `0x02` | Overheating (live) |
+| 2 | `0x04` | Cold (live) |
+| 3 | `0x08` | Overheat latched (sticky) |
+| 4–7 | `0xF0` | Reserved, always zero |
+
+**Bit 3 is the one to log.** Bits 1 and 2 are live readings and go false the
+moment a camera drops its BLE link — and an overheating camera stops recording
+and drops its link, so the live bit reads false at exactly the sample that
+would have explained the stop. Bit 3 is sticky: once overheating has been
+observed it stays set until the camera itself reports otherwise, and it
+survives the disconnect. If you are trying to answer "why did camera 2 stop
+recording at lap 14", bit 3 is the channel that answers it.
+
+A camera cooking normally shows bits 1 **and** 3 together (`0x0A`).
+
+### SD state (byte 2)
+
+| Value | Meaning |
+|---|---|
+| 0 | Unknown — no data |
+| 1 | OK |
+| 2 | Full |
+| 3 | Removed |
+| 4 | Format error |
+| 5 | Busy |
+| 6 | Swapped |
+
+Values 0 and 1 are deliberately distinct: 0 is "the camera hasn't said", 1 is
+"the camera says the card is fine".
+
+### Recording state (byte 3)
+
+| Value | Meaning |
+|---|---|
+| 0 | Undefined |
+| 1 | Disconnected |
+| 2 | Idle (connected, not recording) |
+| 3 | Recording |
+
+Same encoding as the bytes in the `0x601` camera-status frame.
+
+### Minutes remaining (bytes 4–5)
+
+**uint16, little-endian** — byte 4 is the low byte. `65535` means unknown.
+
+Two things this is *not*:
+
+- **It is not free space.** It is recordable minutes at the camera's current
+  preset. Changing resolution or framerate moves this number with no change to
+  the card, and two cameras with identical cards will legitimately disagree if
+  their presets differ. A low value means "little recording time", not
+  "nearly full card".
+- **It is not a countdown.** It is refreshed from the camera every 5 seconds
+  and will step rather than tick.
+
+---
+
+## 4. Two readings that look like faults and aren't
+
+**Charging drops to 0 while still plugged in.** The charging bit comes from
+the camera's own charging indicator, so a camera on permanent vehicle power
+reports charging while it tops up and then reports *not* charging once full —
+still plugged in, still powered. The battery percentage sitting at ~100 is the
+corroborating signal. The controller deliberately does not report "a cable is
+attached" (see `camera-telemetry.md` §4.4).
+
+**A paired camera reports all-unknown.** Battery `255`, SD `0`, minutes
+`65535`, recording state `1` (disconnected). That's a camera that isn't
+currently connected over BLE, or one that doesn't support these statuses at
+all — RC-emulation cameras (Hero 4 and older) never report telemetry, by
+design. Verified reporting generations so far: **Hero9 Black and Hero7
+Black**, both reporting all fields (`camera-telemetry.md` §4.7).
+
+---
+
+## 5. Checking it on the bench
+
+If no telemetry appears at all, check in this order:
+
+1. **Is the controller's firmware new enough?** Open
+   `http://10.71.79.1/api/settings/can` — if the `channels` object has no
+   `cam_telemetry_base` entry, the firmware predates this feature. (The web UI
+   and the firmware are separate flash images and can be updated
+   independently, so the camera cards can show telemetry support while the app
+   has none, or the reverse.)
+2. **Is the base where you think it is?** The same endpoint reports the
+   configured `id` and a `span` of 4. Changes to it apply on reboot.
+3. **Is the camera reporting?** `http://10.71.79.1/api/paired-cameras` shows
+   each camera's `telemetry` object with `null` for anything unreported. If it
+   is `null` there, the camera isn't sending it and the CAN side is working
+   correctly by carrying "unknown".

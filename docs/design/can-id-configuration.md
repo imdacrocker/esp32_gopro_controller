@@ -56,20 +56,34 @@ notable deviation:
 
 | Topic | Decision |
 |---|---|
-| Configurable channels | Four: `logging_cmd` (RX), `cam_status` (TX), `gps_utc` (RX), `shutdown_req` (RX) |
+| Configurable channels | Four when this was written: `logging_cmd` (RX), `cam_status` (TX), `gps_utc` (RX), `shutdown_req` (RX). **A fifth, `cam_telemetry_base` (TX), was added later** — see the note after this table |
 | Per-channel fields | `ide` ∈ {std, ext} + numeric `id` |
-| Defaults | `0x600`/`0x601`/`0x602`/`0x603`, all standard 11-bit — matches today's hard-coded values |
+| Defaults | `0x600`/`0x601`/`0x602`/`0x603`, all standard 11-bit — matches today's hard-coded values. (`cam_telemetry_base` later added `0x610`.) |
 | ID range — standard | `0x008 .. 0x7FF` |
 | ID range — extended | `0x008 .. 0x1FFFFFFF` |
 | Reserved low IDs | `0x000 .. 0x007` rejected (high-priority range on most vehicle networks) |
-| Collision rule | The four channels must hold four **distinct** `(ide, id)` pairs |
+| Collision rule | The channels must hold **distinct** `(ide, id)` pairs. A range **overlap** test since one channel became a block — see the note after this table |
 | Apply timing | **On reboot.** New values persist immediately to NVS but the running dispatch table and TX header keep boot-time values |
 | Reboot hint | Same "Reboot to apply" pattern used today for baud rate — shown after any successful POST that changes a value |
-| Reset to defaults | Single button in the modal; POSTs the four default `(ide, id)` pairs as one atomic update |
+| Reset to defaults | Single button in the modal; POSTs every channel's default `(ide, id)` pair as one atomic update |
 | API | One combined endpoint `/api/settings/can` (GET + POST) carrying `bitrate_bps` + `channels` |
 | API replaces | The existing `/api/settings/can-bitrate` GET + POST. New endpoint is a strict superset |
 | NVS storage | Existing `can_mgr` namespace. One packed `u32` per channel (bit 31 = IDE flag, bits 0–28 = ID) |
 | Auth | None (matches existing settings endpoints) |
+
+> **Note — a fifth channel, and it is a range rather than an id.**
+> [`camera-telemetry.md`](camera-telemetry.md) added `cam_telemetry_base` (TX,
+> default `0x610` standard), so the modal now has five channel rows rather
+> than four. It is the first channel that is **not a single identifier**: its
+> configured value is a base that claims `CAMERA_MAX_SLOTS` consecutive ids,
+> one per camera (`base + (N−1)`), so `0x610` also makes `0x611`–`0x613`
+> unavailable. Two consequences for the rules below: §5's validation must
+> check that the whole block fits the IDE's id space, not just the base, and
+> the collision rule above is a range-overlap test rather than an equality
+> test. `GET /api/settings/can` reports a read-only `span` per channel for
+> this purpose. Everything else in this document — the data model, NVS
+> packing, apply-on-reboot, reset-to-defaults — applies to the new channel
+> unchanged.
 
 ---
 

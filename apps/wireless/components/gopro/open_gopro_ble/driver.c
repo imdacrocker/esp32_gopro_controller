@@ -231,6 +231,28 @@ static camera_recording_status_t drv_get_recording_status(void *arg)
     return ctx->cached_status;
 }
 
+static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
+{
+    gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
+    if (!ctx || !out) return;
+
+    /*
+     * Six independent atomic loads, no lock — this runs on can_manager's TX
+     * timer and on the HTTP task, while the writer is the NimBLE host task.
+     * Fields are not mutually consistent by design; see the note on the
+     * cache fields in open_gopro_ble_internal.h.
+     *
+     * `overheat_latched` is deliberately not touched: cam_core owns it,
+     * because it has to outlive this context.
+     */
+    out->batt_pct          = atomic_load(&ctx->tele_batt_pct);
+    out->charging          = atomic_load(&ctx->tele_charging);
+    out->overheating       = atomic_load(&ctx->tele_overheating);
+    out->cold              = atomic_load(&ctx->tele_cold);
+    out->sd_state          = (camera_sd_state_t)atomic_load(&ctx->tele_sd_state);
+    out->rec_min_remaining = atomic_load(&ctx->tele_rec_min);
+}
+
 static esp_err_t drv_sleep(void *arg)
 {
     gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
@@ -247,6 +269,9 @@ static void drv_teardown(void *arg)
     gopro_keepalive_stop(ctx);
     gopro_readiness_cancel(ctx);
     ctx->cached_status = CAMERA_RECORDING_UNKNOWN;
+    /* Back to sentinels, not stale readings — a torn-down slot must not keep
+     * reporting the battery percentage it had when it dropped off. */
+    gopro_telemetry_reset(ctx);
     ESP_LOGI(TAG, "slot %d: teardown complete", ctx->slot);
 }
 
@@ -274,6 +299,7 @@ static const camera_driver_t k_gopro_ble_driver = {
     .start_recording      = drv_start_recording,
     .stop_recording       = drv_stop_recording,
     .get_recording_status = drv_get_recording_status,
+    .get_telemetry        = drv_get_telemetry,
     .teardown             = drv_teardown,
     .update_slot_index    = drv_update_slot_index,
     .on_wifi_disconnected = NULL,
@@ -293,6 +319,7 @@ static void *ctx_create(int slot)
     gopro_ble_ctx_t *ctx = &s_ctx[slot];
     ctx->slot          = slot;
     ctx->cached_status = CAMERA_RECORDING_UNKNOWN;
+    gopro_telemetry_reset(ctx);
     return ctx;
 }
 
@@ -312,6 +339,9 @@ void open_gopro_ble_init(void)
         s_ctx[i].conn_handle   = GOPRO_CONN_NONE;
         s_ctx[i].slot          = i;
         s_ctx[i].cached_status = CAMERA_RECORDING_UNKNOWN;
+        /* The memset above leaves telemetry reading 0% / 0 min / card OK,
+         * which is a plausible-looking lie.  Sentinels instead. */
+        gopro_telemetry_reset(&s_ctx[i]);
     }
 
     s_disc_mutex = xSemaphoreCreateMutex();

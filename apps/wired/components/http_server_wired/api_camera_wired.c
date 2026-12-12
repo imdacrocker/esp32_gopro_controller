@@ -40,7 +40,14 @@ static const char *wired_status_str(void)
 }
 
 /* ---- GET /api/paired-cameras --------------------------------------------- *
- * One-element array; fields mirror the wireless schema (slot/index 1-based). */
+ * One-element array; fields mirror the wireless schema (slot/index 1-based).
+ *
+ * No "telemetry" object: the gopro_usb driver implements no get_telemetry, so
+ * cam_core would return all-unknown and the card would render nothing from it
+ * anyway.  Omitting it is the same choice already made for the re-pair fields
+ * — the shared UI treats absent and all-unknown alike.  When the USB driver
+ * grows a get_telemetry, add the object here in the wireless handler's shape
+ * (camera-telemetry.md §10.2) and the cards light up with no UI change. */
 static esp_err_t handler_paired_cameras(httpd_req_t *req)
 {
     char model_name[40];

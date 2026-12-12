@@ -116,6 +116,19 @@ typedef struct {
     camera_repair_reason_t repair_reason;
     uint16_t               bond_failures;        /* lifetime count, persisted */
     uint32_t               last_bond_fail_time;  /* time(NULL) at last failure; 0 = never */
+    /*
+     * Live camera telemetry as of the camera's last status report: battery,
+     * SD card, remaining record time, thermal (camera-telemetry.md §10.2).
+     *
+     * In-RAM only — deliberately NOT persisted, so CAMERA_NV_SCHEMA_VERSION is
+     * untouched and upgrading needs no flash erase or re-pair.
+     *
+     * Unknown fields carry their sentinels (CAMERA_BATT_PCT_UNKNOWN,
+     * CAMERA_REC_MIN_UNKNOWN, CAMERA_SD_UNKNOWN) rather than zero: a camera
+     * that has not reported a battery level is not a camera at 0%.  The API
+     * boundary translates those to JSON null.
+     */
+    camera_telemetry_t     telemetry;
 } camera_slot_info_t;
 
 /* ---- Pair-attempt info exposed via /api/pair/status ---- */

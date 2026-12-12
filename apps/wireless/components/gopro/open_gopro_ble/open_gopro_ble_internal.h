@@ -104,7 +104,51 @@ typedef struct {
      * read by driver vtable get_recording_status (no lock — single
      * 4-byte enum write on Xtensa LX7 is atomic). */
     camera_recording_status_t cached_status;
+
+    /* ---- Cached telemetry (camera-telemetry.md §7) ----------------------
+     *
+     * Written by gopro_status_handle_response() on the NimBLE host task;
+     * read by drv_get_telemetry from whichever task is packing a CAN frame
+     * (can_manager's TX timer at 5 Hz) or serving the web UI.  Genuinely
+     * cross-task, hence _Atomic per field rather than the bare enum write
+     * cached_status gets away with.
+     *
+     * Each field is independent and relaxed with respect to the others: a
+     * reader can see a battery percentage from one poll beside a remaining
+     * time from the next.  That is accepted deliberately — these are
+     * 5 s-cadence environmental readings, not a transaction, and the
+     * alternative is a lock on the BLE notify path.
+     *
+     * MUST be initialised to the unknown sentinels, not zeroed: zero means
+     * "0% battery, 0 minutes left, card OK", which reads as an emergency
+     * rather than as absent data.  Three places do this — open_gopro_ble_init,
+     * ctx_create and drv_teardown — and all three must stay in step.
+     */
+    _Atomic uint8_t  tele_batt_pct;    /* status 70, or CAMERA_BATT_PCT_UNKNOWN */
+    atomic_bool      tele_charging;    /* status 2 == 4 */
+    atomic_bool      tele_overheating; /* status 6 */
+    atomic_bool      tele_cold;        /* status 85 */
+    _Atomic uint8_t  tele_sd_state;    /* camera_sd_state_t from status 33 */
+    _Atomic uint16_t tele_rec_min;     /* status 35, or CAMERA_REC_MIN_UNKNOWN */
+
+    /*
+     * Bitmask of which telemetry statuses this camera has ever reported, for
+     * bring-up diagnostics: generations differ in what they answer, and the
+     * cheapest way to find out is to log what actually arrived.  Logged once
+     * per newly-seen status, so the log ends up with one line per camera
+     * naming its real telemetry surface.  Diagnostic only — nothing branches
+     * on it.
+     */
+    _Atomic uint8_t  tele_seen_mask;
 } gopro_ble_ctx_t;
+
+/* Bits for tele_seen_mask, in status-ID order. */
+#define GOPRO_TELE_SEEN_BARS        0x01u
+#define GOPRO_TELE_SEEN_OVERHEAT    0x02u
+#define GOPRO_TELE_SEEN_SD          0x04u
+#define GOPRO_TELE_SEEN_REMAINING   0x08u
+#define GOPRO_TELE_SEEN_BATT_PCT    0x10u
+#define GOPRO_TELE_SEEN_COLD        0x20u
 
 /* Sentinel for "no connection" */
 #define GOPRO_CONN_NONE  BLE_HS_CONN_HANDLE_NONE
@@ -240,6 +284,14 @@ void gopro_keepalive_stop(gopro_ble_ctx_t *ctx);
 /* ---- Recording-status poll (status.c) ------------------------------------ */
 
 /* Start the 5 s periodic GetStatusValue poll. */
+/*
+ * Reset the cached telemetry fields to their unknown sentinels.  The ONLY
+ * correct way to initialise or clear them — see the warning on the fields
+ * themselves.  Called from open_gopro_ble_init, ctx_create and drv_teardown
+ * so none of those can drift from the others.
+ */
+void gopro_telemetry_reset(gopro_ble_ctx_t *ctx);
+
 void gopro_status_poll_start(gopro_ble_ctx_t *ctx);
 
 /* Stop and delete the status poll timer. */

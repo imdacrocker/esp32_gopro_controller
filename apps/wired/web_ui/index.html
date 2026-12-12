@@ -180,6 +180,23 @@
                spellcheck="false" autocomplete="off" maxlength="11">
       </span>
     </div>
+    <!-- Camera telemetry is a BASE id, not a single one: camera N transmits on
+         base + (N-1).  The hint below it shows the block the base occupies and
+         is filled from the server's reported span, so it tracks the firmware's
+         camera count with no edit here.  See docs/design/camera-telemetry.md
+         §6.2 / §10.1. -->
+    <div class="settings-row can-channel-row" data-channel="cam_telemetry_base">
+      <span class="settings-row-label">Camera Telemetry Base (TX)</span>
+      <span class="can-channel-controls">
+        <select class="settings-select can-ide-select">
+          <option value="std">Standard</option>
+          <option value="ext">Extended</option>
+        </select>
+        <input class="settings-input can-id-input" type="text" inputmode="text"
+               spellcheck="false" autocomplete="off" maxlength="11">
+      </span>
+      <div class="can-span-hint"></div>
+    </div>
 
     <div class="settings-hint" id="can-settings-hint" hidden>Reboot to apply new CAN settings.</div>
     <div class="settings-hint can-settings-error" id="can-settings-error" hidden></div>
