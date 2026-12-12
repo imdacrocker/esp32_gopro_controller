@@ -16,7 +16,9 @@
 #include "esp_timer.h"
 #include "open_gopro_ble_internal.h"
 #include "cam_core.h"
+#include "camera_manager.h"
 #include "can_manager.h"
+#include "gopro_model.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "gopro_ble/ctrl";
@@ -425,6 +427,28 @@ static void on_keepalive_timer(void *arg)
 
 void gopro_keepalive_start(gopro_ble_ctx_t *ctx)
 {
+    /*
+     * Setting 0x5B is an OpenGoPro-era pseudo-setting.  Pre-spec cameras do
+     * not implement it and answer every write with status 0x01, so on a Hero7
+     * this timer produced nothing but one rejection every 3 s:
+     *
+     *   W slot 1: keepalive rejected by camera (status=0x01)
+     *   W slot 1: link degraded — keepalive 0/18 acked
+     *
+     * 20 useless WARN lines a minute per legacy camera, plus an ATT write
+     * competing with shutter commands for the bearer, in exchange for nothing.
+     * Don't send it.  The 5 s GetStatusValue poll that complete_connection_
+     * sequence starts for every model answers fine on these cameras, so the
+     * link still sees regular accepted traffic and the camera's inactivity
+     * timer still gets reset. */
+    camera_model_t model = camera_manager_get_model(ctx->slot);
+    if (gopro_model_uses_legacy_ble(model)) {
+        ESP_LOGI(TAG, "slot %d: keepalive not supported on this model — "
+                      "relying on the status poll to keep the link warm",
+                 ctx->slot);
+        return;
+    }
+
     if (ctx->keepalive_timer) {
         return;  /* already running */
     }

@@ -183,6 +183,9 @@ static inline bool gopro_model_uses_usb_control(camera_model_t model)
  *     Load Preset Group (cmd 0x3E) used on newer cameras.
  *   - `SetCameraControlStatus` (Feature 0xF1 / Action 0x69) is skipped
  *     (legacy cameras return INVALID_PARAM).
+ *   - The BLE keepalive (settings 0x5B) is not sent; legacy cameras reject it
+ *     with status 0x01.  Verified on Hero7 HD7.01.01.90.71.  The periodic
+ *     GetStatusValue poll keeps the link warm on these models instead.
  *
  * Hero5/Hero6/Hero8 are reasonable candidates for this list but stay out
  * until verified on hardware.
