@@ -138,6 +138,123 @@ Full architecture, components, boot order, core affinity, and radio coexistence 
 
 ---
 
+## Setting up RaceCapture
+
+Traffic runs both ways, and the two directions are configured in different
+places on the RaceCapture:
+
+- **RaceCapture → controller.** The logging flag is what makes the cameras
+  follow the vehicle. Without it the controller still works, but you start and
+  stop recording by hand from the web UI.
+- **Controller → RaceCapture.** Camera state and per-camera telemetry, for
+  logging alongside the rest of your data.
+
+Set these up in either order; the controller does not need to see any traffic
+to transmit its own.
+
+### Before you start
+
+- **Bitrate must match.** The controller defaults to **1 Mbps**. Change it in
+  the web UI under **Settings → CAN-BUS Settings → CAN Baud Rate**; it applies
+  on reboot.
+- **Every ID below is configurable** in that same modal, standard or extended,
+  and each table here names the row it lives on. The defaults are what this
+  guide quotes.
+- **RaceCapture's CAN ID field expects decimal**, so both forms are given
+  below. Entering `610` where `1552` was meant is the single easiest way to
+  get a channel that never updates.
+- **Termination:** the usual 120 Ω rules apply — the controller is a node on
+  your existing bus, not a bus of its own.
+
+### What RaceCapture must send
+
+| Purpose | ID (hex) | ID (dec) | Web UI row | Payload |
+|---|---|---|---|---|
+| Logging state | `0x600` | 1536 | Logging Command (RX) | Byte 0 non-zero = logging. Drives auto start/stop. |
+| GPS UTC | `0x602` | 1538 | GPS UTC (RX) | 64-bit **little-endian** Unix epoch in **milliseconds**. Sets the cameras' clocks so video timestamps line up with your data. |
+| Shutdown request | `0x603` | 1539 | Shutdown Request (RX) | Byte 0 non-zero = shut down. Idempotent, and entirely optional. |
+
+Only the first is needed for recording to follow the vehicle. RaceCapture
+sends CAN from a Lua script — `txCAN(bus, id, ext, data)` on a tick — so these
+are three short broadcasts in whatever script you already run. Check the
+function names for reading logging state against Autosport Labs' own Lua
+reference for your firmware version; the frame contract above is the part this
+project defines.
+
+### What RaceCapture can log
+
+Two transmissions, both at 5 Hz.
+
+**Camera status — `0x601` (1537), 4 bytes** (web UI row: *Camera Status (TX)*).
+One byte per camera slot, so byte 0 is camera 1. Values: `0` undefined ·
+`1` disconnected · `2` idle · `3` recording.
+
+**Per-camera telemetry — `0x610`–`0x613` (1552–1555), 8 bytes each.** One frame
+per camera, at `base + (N − 1)`. The web UI row *Camera Telemetry Base (TX)*
+sets the base, and the other three IDs follow it — move the base and the whole
+block moves:
+
+| Camera | ID (hex) | ID (dec) |
+|---|---|---|
+| 1 | `0x610` | 1552 |
+| 2 | `0x611` | 1553 |
+| 3 | `0x612` | 1554 |
+| 4 | `0x613` | 1555 |
+
+Map these five channels against camera 1's ID, then repeat for each further
+camera, changing only the ID and the channel name. Everything is **unsigned**,
+and the only multi-byte field is little-endian:
+
+| Channel | Offset | Length | Endian | Mult | Div | Add | Units | Rate |
+|---|---|---|---|---|---|---|---|---|
+| `Cam1Batt` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
+| `Cam1Flags` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam1SD` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam1Rec` | 3 | 1 | — | 1 | 1 | 0 | — | 5 Hz |
+| `Cam1Mins` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
+
+Bytes 6–7 are reserved and always zero — leave them unmapped. The rates are a
+suggestion: everything is sent at 5 Hz, but only recording state is worth
+logging that fast, since it is the channel you line up against video and lap
+boundaries.
+
+Value tables for every field — the flag bits, the seven SD states, the
+recording states — are in
+[`docs/racecapture-can-mapping.md`](docs/racecapture-can-mapping.md).
+
+### Four things that look like faults and aren't
+
+- **Set the battery channel's maximum to 255, not 100.** `255` is the
+  "unknown" value. Clipping the range to 100 turns "no data" into "full
+  battery", which is the one confusion the whole format exists to prevent.
+  The same idea runs through every field: unknown is never zero. An SD state
+  of `0` means the camera hasn't said; `1` means it says the card is fine.
+- **A paired camera reading all-unknown is usually correct.** Battery 255, SD
+  0, minutes 65535, recording state 1. That is a camera not currently
+  connected over BLE — or one that never reports telemetry at all, which is
+  every RC-emulation camera (Hero 4 and older). Frames are sent for empty
+  slots too, deliberately, so "no camera in slot 3" stays distinguishable from
+  a dead bus.
+- **Minutes remaining is not free space.** It is recordable minutes at the
+  camera's *current preset*. Change resolution and the number moves with no
+  change to the card; two cameras with identical cards will disagree if their
+  presets differ. It also steps rather than ticks, being refreshed every 5
+  seconds.
+- **Charging goes false while the cable is still in.** The bit follows the
+  camera's own charging indicator, so a camera on permanent power reports
+  charging until it is full and not-charging thereafter. A battery figure
+  sitting near 100 is the corroborating signal.
+
+One mapping tip: if you want the thermal flags as individual channels rather
+than one byte, **bit-mode mapping has a history of endianness bugs** across
+RaceCapture firmware versions. Logging `CamNFlags` as a plain byte and
+decoding in analysis is the safer choice. Of the flags, bit 3 (`0x08`,
+overheat latched) is the one worth having: it is sticky, so it survives the
+disconnect that an overheating camera causes, where the live overheating bit
+has already gone false by the time you look.
+
+---
+
 ## Building and flashing from source
 
 Everything above is the end-user path (ESP Launchpad). This section is for
@@ -356,6 +473,7 @@ Component-level READMEs live alongside their source: [`wifi_manager`](components
 | [`docs/development.md`](docs/development.md) | ESP-IDF setup, `dev.ps1`, `flash_factory.ps1`, manual builds, web UI dev loop |
 | [`docs/releases.md`](docs/releases.md) | Channel model, cutting and promoting releases |
 | [`docs/http-api.md`](docs/http-api.md) | Endpoint reference for the web UI's `/api/*` |
+| [`docs/racecapture-can-mapping.md`](docs/racecapture-can-mapping.md) | Full value tables for the telemetry frames — flag bits, SD and recording states, bench checks |
 | [`docs/design/camera-manager.md`](docs/design/camera-manager.md) | Camera lifecycle, driver vtable, slot persistence |
 | [`docs/design/ota.md`](docs/design/ota.md) | OTA system design — partition flow, manifest schema, Worker behavior |
 | [`docs/design/web-ui.md`](docs/design/web-ui.md) | UI specification + full HTTP request/response contracts |
