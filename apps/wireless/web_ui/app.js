@@ -180,12 +180,49 @@ function buildTimezoneDropdown() {
  *
  * One combined model behind /api/settings/can — see
  * docs/design/can-id-configuration.md.  Each field posts on change/blur
- * independently, but a live collision check across all four channels runs
+ * independently, but a live collision check across every channel runs
  * before any channel post fires.  Apply-on-reboot, so we surface a hint
  * whenever any field differs from what the modal was opened with.
+ *
+ * One channel (cam_telemetry_base) is a BASE id owning a consecutive block,
+ * so both the range check and the collision check compare id RANGES rather
+ * than single ids — see camera-telemetry.md §6.4.
  */
 
-const CAN_CHANNEL_KEYS = ['logging_cmd', 'cam_status', 'gps_utc', 'shutdown_req'];
+const CAN_CHANNEL_KEYS = ['logging_cmd', 'cam_status', 'gps_utc', 'shutdown_req',
+                          'cam_telemetry_base'];
+
+/* How many consecutive ids each channel claims, keyed as above.  Filled from
+ * the server's reported `span` on every render — deliberately NOT hardcoded,
+ * because the telemetry block's width is CAMERA_MAX_SLOTS and that lives in
+ * the firmware.  Defaults to 1 for any channel the server didn't report a
+ * span for, which is also what an older firmware looks like. */
+let canChannelSpans = {};
+
+function spanOf(key) {
+    const n = canChannelSpans[key];
+    return (Number.isInteger(n) && n >= 1) ? n : 1;
+}
+
+/* Inclusive id range a channel occupies: [id, id + span - 1]. */
+function rangeOf(key, id) {
+    return { lo: id, hi: id + spanOf(key) - 1 };
+}
+
+function formatRange(key, id) {
+    const r = rangeOf(key, id);
+    return r.lo === r.hi ? formatCanId(r.lo)
+                         : `${formatCanId(r.lo)}–${formatCanId(r.hi)}`;
+}
+
+/* Human label for a channel, for error text — the row's own label, so the
+ * message reads in the operator's terms ("Camera Telemetry Base") rather
+ * than the wire key. */
+function labelOf(key) {
+    const row = document.querySelector(`.can-channel-row[data-channel="${key}"]`);
+    const lbl = row && row.querySelector('.settings-row-label');
+    return lbl ? lbl.textContent.trim() : key;
+}
 
 const CAN_ID_LIMITS = {
     /* Standard 11-bit and extended 29-bit upper bounds, with a shared lower
@@ -233,21 +270,43 @@ function validateCanSet(set) {
         if (ch.id < lim.min || ch.id > lim.max) {
             return {
                 ok: false,
-                msg: `${k}: ${formatCanId(ch.id)} out of range for ${ch.ide} (allowed ${formatCanId(lim.min)}–${formatCanId(lim.max)})`,
+                msg: `${labelOf(k)}: ${formatCanId(ch.id)} out of range for ${ch.ide} (allowed ${formatCanId(lim.min)}–${formatCanId(lim.max)})`,
+                badKeys: [k],
+            };
+        }
+        /* §6.4 rule 1 — the whole block must fit, not just the base.  A base
+         * of 0x7FE is a legal identifier but leaves cameras 3 and 4 nowhere
+         * to go, and that is the check whose absence would put malformed
+         * identifiers on a vehicle bus. */
+        const span = spanOf(k);
+        if (span > 1 && ch.id + span - 1 > lim.max) {
+            return {
+                ok: false,
+                msg: `${labelOf(k)}: base ${formatCanId(ch.id)} leaves no room for its ${span}-id block (max base ${formatCanId(lim.max - span + 1)})`,
                 badKeys: [k],
             };
         }
     }
     /* Cross-channel collision check.  Cross-IDE same-ID counts as a collision
-     * even though the bus permits it (design §8.6). */
+     * even though the bus permits it (design §8.6).
+     *
+     * Compares RANGES rather than ids (camera-telemetry.md §6.4 rule 3): a
+     * cam_status of 0x612 against a telemetry base of 0x610 is a real
+     * collision that an id-equality test waves straight through, after which
+     * two frames fight over one identifier on the bus. */
     for (let i = 0; i < CAN_CHANNEL_KEYS.length; i++) {
         for (let j = i + 1; j < CAN_CHANNEL_KEYS.length; j++) {
-            const a = set[CAN_CHANNEL_KEYS[i]], b = set[CAN_CHANNEL_KEYS[j]];
-            if (a.ide === b.ide && a.id === b.id) {
+            const ka = CAN_CHANNEL_KEYS[i], kb = CAN_CHANNEL_KEYS[j];
+            const a = set[ka], b = set[kb];
+            if (a.ide !== b.ide) continue;
+            const ra = rangeOf(ka, a.id), rb = rangeOf(kb, b.id);
+            if (ra.lo <= rb.hi && rb.lo <= ra.hi) {
+                /* §6.4 rule 4 — name both ranges concretely.  "id collision"
+                 * is not actionable; "0x610–0x613 overlaps 0x612" is. */
                 return {
                     ok: false,
-                    msg: `${CAN_CHANNEL_KEYS[i]} and ${CAN_CHANNEL_KEYS[j]} share ${formatCanId(a.id)} — IDs must be distinct`,
-                    badKeys: [CAN_CHANNEL_KEYS[i], CAN_CHANNEL_KEYS[j]],
+                    msg: `${labelOf(ka)} ${formatRange(ka, a.id)} overlaps ${labelOf(kb)} ${formatRange(kb, b.id)}`,
+                    badKeys: [ka, kb],
                 };
             }
         }
@@ -266,6 +325,37 @@ function canSettingsHasChanges() {
         if (cur.ide !== init.ide || cur.id !== init.id) return true;
     }
     return false;
+}
+
+/* Render each base channel's occupied block beneath its row, recomputed from
+ * what is currently typed.  This is what makes "place the base somewhere with
+ * headroom" (§6.2) actionable instead of a line in a document — the operator
+ * sees 0x610–0x613 move as they edit. */
+function updateSpanHints() {
+    for (const k of CAN_CHANNEL_KEYS) {
+        const row  = document.querySelector(`.can-channel-row[data-channel="${k}"]`);
+        const hint = row && row.querySelector('.can-span-hint');
+        if (!hint) continue;                      /* scalar channel — no hint */
+        const span = spanOf(k);
+        const id   = parseCanIdHex(row.querySelector('.can-id-input').value);
+        const ide  = row.querySelector('.can-ide-select').value;
+        const lim  = CAN_ID_LIMITS[ide];
+        if (id === null || span <= 1) {
+            /* Unparseable mid-typing, or the firmware reports a scalar: say
+             * nothing rather than guess at a range. */
+            hint.textContent = '';
+            hint.classList.remove('is-bad');
+            continue;
+        }
+        const cameras = `${span} camera${span === 1 ? '' : 's'}`;
+        if (lim && id + span - 1 > lim.max) {
+            hint.textContent = `Needs ${span} ids from ${formatCanId(id)} — past ${formatCanId(lim.max)}`;
+            hint.classList.add('is-bad');
+        } else {
+            hint.textContent = `Uses ${formatRange(k, id)} (${cameras})`;
+            hint.classList.remove('is-bad');
+        }
+    }
 }
 
 function updateCanHint() {
@@ -322,6 +412,7 @@ document.getElementById('can-bitrate-select').addEventListener('change', () => {
 function onChannelChange(key) {
     /* Live validation reflects the current visible state (incl. the just-edited
      * row), so collisions surface immediately even before blur fires the post. */
+    updateSpanHints();          /* keep the hint in step with what we validate */
     const set = readCanSet();
     const v = validateCanSet(set);
     if (!v.ok) {
@@ -346,15 +437,28 @@ CAN_CHANNEL_KEYS.forEach(key => {
      * if still valid.  Hex input posts on blur to avoid flapping mid-typing. */
     ideSel.addEventListener('change', () => onChannelChange(key));
     idInp.addEventListener('blur',   () => onChannelChange(key));
+    /* onChannelChange refreshes the hint on both of those paths; this extra
+     * listener is what makes it follow every keystroke, while the POST still
+     * waits for blur so a half-typed id never reaches the server. */
+    idInp.addEventListener('input',  updateSpanHints);
 });
 
 function renderCanSettings(d) {
     document.getElementById('can-bitrate-select').value = String(d.bitrate_bps);
+    /* Spans first — validation and the range hints both read them. */
+    canChannelSpans = {};
+    for (const k of CAN_CHANNEL_KEYS) {
+        if (d.channels[k] && d.channels[k].span !== undefined) {
+            canChannelSpans[k] = d.channels[k].span;
+        }
+    }
     for (const k of CAN_CHANNEL_KEYS) {
         const row = document.querySelector(`.can-channel-row[data-channel="${k}"]`);
+        if (!row || !d.channels[k]) continue;    /* channel absent on this build */
         row.querySelector('.can-ide-select').value = d.channels[k].ide;
         row.querySelector('.can-id-input').value   = formatCanId(d.channels[k].id);
     }
+    updateSpanHints();
     updateCanHint();
     clearCanError();
 }
@@ -368,13 +472,16 @@ document.getElementById('can-reset-btn').addEventListener('click', () => {
             cam_status:   { ide: 'std', id: 0x601 },
             gps_utc:      { ide: 'std', id: 0x602 },
             shutdown_req: { ide: 'std', id: 0x603 },
+            /* 0x610, not 0x604 — leaves 0x604-0x60F free for future scalar
+             * channels so the block can grow (§6.2). */
+            cam_telemetry_base: { ide: 'std', id: 0x610 },
         },
     };
     postCanSettings(body).then(() => {
         /* Re-render inputs from the server's now-authoritative snapshot so
-         * the four channel rows show 0x600/0x601/0x602/0x603.  Re-fetch
-         * rather than reuse canSettingsInitial — that snapshot may be older
-         * than the server (e.g. another tab changed something). */
+         * the channel rows show 0x600-0x603 and the 0x610 telemetry base.
+         * Re-fetch rather than reuse canSettingsInitial — that snapshot may
+         * be older than the server (e.g. another tab changed something). */
         apiFetch('GET', '/api/settings/can').then(renderCanSettings).catch(() => {});
     }).catch(() => {});
 });
@@ -573,6 +680,120 @@ function makeShutterBtn(cam) {
         data-slot="${cam.slot}" data-on="${isRec ? 'false' : 'true'}">${label}</button>`;
 }
 
+/* ---- Telemetry on the camera cards (camera-telemetry.md §10.2) ----------- *
+ *
+ * Every value here comes from a lookup table or a clamped number, never
+ * straight from the device, so none of it can carry markup into innerHTML.
+ */
+
+/* Anything other than "ok" is shown INSTEAD of the remaining-time figure:
+ * "SD card full" is the useful message and "0m left" beside it is noise.
+ * "unknown" is absent on purpose — it means we have not heard yet, which is
+ * not worth a pill. */
+const SD_STATE_TEXT = {
+    full:         'SD card full',
+    removed:      'No SD card',
+    format_error: 'SD needs formatting',
+    busy:         'SD card busy',
+    swapped:      'SD card changed',
+};
+
+/*
+ * Inline SVG pill icons.  These are constants and contain no device-supplied
+ * data, which is what makes them safe to interpolate into innerHTML below —
+ * the same rule the rest of makeTelemetry follows.  They carry no fill or
+ * stroke colour of their own: `currentColor` makes them inherit the pill's
+ * text colour, so a low battery turns its icon red without a second rule.
+ */
+const ICON_SD =
+    '<svg class="cam-icon cam-icon-sd" viewBox="0 0 12 16" aria-hidden="true">' +
+    '<path d="M2 .6h5.2L10.4 3.8V14a1.4 1.4 0 0 1-1.4 1.4H2A1.4 1.4 0 0 1 .6 14V2A1.4 1.4 0 0 1 2 .6Z" ' +
+    'fill="none" stroke="currentColor" stroke-width="1.1"/>' +
+    '<rect x="2.5" y="4.8" width="1.1" height="3" rx=".5" fill="currentColor"/>' +
+    '<rect x="4.5" y="4.8" width="1.1" height="3" rx=".5" fill="currentColor"/>' +
+    '<rect x="6.5" y="4.8" width="1.1" height="3" rx=".5" fill="currentColor"/>' +
+    '</svg>';
+
+/*
+ * Battery glyph whose fill tracks the reported percentage, so the pill is
+ * readable at a glance and not only by reading the number.  `pct` is null
+ * when the camera has not reported one: the cell is then drawn empty rather
+ * than at zero, because unknown is not flat (camera-telemetry.md §5.2).
+ * While charging the cell carries a bolt instead of a level — the camera's
+ * own indicator hides the level while it charges, so a bar would be invented.
+ */
+function batteryIcon(pct, charging) {
+    const BODY_X = 2, BODY_W = 16;
+    let inner = '';
+    if (charging) {
+        inner = '<path d="M11.5 2 7 6.6h2.6L8.5 10 13 5.4h-2.6Z" fill="currentColor"/>';
+    } else if (Number.isFinite(pct)) {
+        const w = Math.round(BODY_W * Math.max(0, Math.min(100, pct)) / 100);
+        if (w > 0) {
+            inner = '<rect x="' + BODY_X + '" y="2" width="' + w +
+                    '" height="8" rx="1" fill="currentColor"/>';
+        }
+    }
+    return '<svg class="cam-icon cam-icon-batt" viewBox="0 0 24 12" aria-hidden="true">' +
+           '<rect x=".6" y=".6" width="18.8" height="10.8" rx="2.4" fill="none" ' +
+           'stroke="currentColor" stroke-width="1.2"/>' +
+           '<path d="M20.8 3.8h1.6a1.2 1.2 0 0 1 1.2 1.2v2a1.2 1.2 0 0 1-1.2 1.2h-1.6Z" ' +
+           'fill="currentColor"/>' + inner + '</svg>';
+}
+
+/* The camera reports minutes; "2h 22m" saves the operator the division. */
+function formatMinutes(min) {
+    if (min < 60) return `${min}m`;
+    const h = Math.floor(min / 60), m = min % 60;
+    return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+function makeTelemetry(cam) {
+    const t = cam.telemetry;
+    if (!t) return '';     /* variant with no telemetry source (e.g. wired) */
+
+    const bits = [];
+
+    /* Battery.  null means the camera has not reported one, which is not the
+     * same as a flat battery — so render nothing rather than 0%. */
+    if (Number.isFinite(t.battery_pct)) {
+        const pct  = Math.max(0, Math.min(100, Math.round(t.battery_pct)));
+        const low  = (pct <= 15 && !t.charging) ? ' is-low' : '';
+        const title = t.charging ? ' title="Charging"' : '';
+        bits.push(`<span class="cam-batt${low}"${title}>${batteryIcon(pct, t.charging)}${pct}%</span>`);
+    } else if (t.charging) {
+        /* Charging can be known while the percentage is not. */
+        bits.push(`<span class="cam-batt" title="Charging">${batteryIcon(null, true)}Charging</span>`);
+    }
+
+    /* One pill for the card: either what is wrong with it, or how much it can
+     * still record.  Both carry the SD glyph because both are about the card —
+     * "SD card full" replaces the time rather than sitting beside a useless
+     * "0m left" (camera-telemetry.md §10.2). */
+    const sdMsg = SD_STATE_TEXT[t.sd_state];
+    if (sdMsg) {
+        bits.push(`<span class="cam-sd-warn">${ICON_SD}${sdMsg}</span>`);
+    } else if (Number.isFinite(t.minutes_remaining)) {
+        bits.push(`<span class="cam-rec-left">${ICON_SD}${formatMinutes(t.minutes_remaining)} left</span>`);
+    }
+
+    /* Thermal.  Live overheating and the latched flag render differently on
+     * purpose: one is happening now, the other says this camera was last seen
+     * overheating — which is the whole point of the latch, because it is what
+     * explains a camera that stopped recording or dropped its link.  One
+     * shared icon would throw that distinction away. */
+    if (t.overheating) {
+        bits.push('<span class="cam-thermal is-hot" title="Camera reports it is overheating">Overheating</span>');
+    } else if (t.overheat_latched) {
+        bits.push('<span class="cam-thermal was-hot" title="Reported overheating earlier — may explain a stopped recording or dropped link">Overheated earlier</span>');
+    }
+    if (t.cold) {
+        bits.push('<span class="cam-thermal is-cold" title="Camera reports its battery is too cold">Cold</span>');
+    }
+
+    return bits.length ? `<div class="cam-telemetry">${bits.join('')}</div>` : '';
+}
+
 function renderCameraCards(cameras) {
     lastCameraList = cameras;
 
@@ -608,6 +829,7 @@ function renderCameraCards(cameras) {
             </div>
             ${modelLine}
             ${nameLine}
+            ${makeTelemetry(cam)}
             ${makeRepairNotice(cam)}
             <div class="cam-footer">
                 ${makeShutterBtn(cam)}

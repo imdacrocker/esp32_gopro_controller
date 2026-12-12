@@ -398,6 +398,66 @@ button {
   margin-bottom: 12px;
 }
 
+/* ---- Telemetry pills on a camera card ------------------------------------ */
+
+.cam-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 7px;
+  margin-bottom: 12px;
+}
+
+.cam-telemetry > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: var(--gray-bg, #f8f8f8);
+  color: var(--text-secondary, #555);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cam-batt { font-weight: 600; }
+.cam-batt.is-low { background: rgba(192, 57, 43, 0.12); color: #a5281b; }
+
+/* Pill icons inherit the pill's colour via currentColor, so the low-battery
+   and SD-warning states tint their glyph with no extra rule. flex:none keeps
+   them from being squeezed when a card wraps on a narrow phone. */
+.cam-icon { flex: none; }
+.cam-icon-batt { width: 16px; height: 8px; }
+.cam-icon-sd   { width: 8px;  height: 10.7px; }
+
+.cam-sd-warn {
+  background: rgba(230, 126, 34, 0.14);
+  color: #8a4b00;
+  font-weight: 600;
+}
+
+/* Live overheating is present tense; the latched flag is history, so it reads
+   quieter on purpose — outlined rather than filled.  Collapsing the two into
+   one style would lose the distinction that explains why a camera stopped
+   recording (camera-telemetry.md §5.3 / §10.2). */
+.cam-thermal.is-hot {
+  background: rgba(192, 57, 43, 0.14);
+  color: #a5281b;
+  font-weight: 600;
+}
+
+.cam-thermal.was-hot {
+  background: transparent;
+  border: 1px solid rgba(192, 57, 43, 0.40);
+  color: #a5281b;
+}
+
+.cam-thermal.is-cold {
+  background: rgba(52, 152, 219, 0.14);
+  color: #1f6391;
+}
+
 .cam-footer {
   display: flex;
   align-items: center;
@@ -702,6 +762,27 @@ button {
 .can-channel-row.has-error .can-ide-select {
   border-color: var(--red, #b71c1c);
 }
+
+/* A base-id row carries a second line beneath its controls naming the block
+   the base occupies.  It wraps inside the row rather than sitting after it, so
+   it stays within that row's border and reads as part of the same setting.
+   :empty keeps every other channel row exactly as it was. */
+.can-channel-row {
+  flex-wrap: wrap;
+}
+
+.can-span-hint {
+  flex-basis: 100%;
+  font-size: 0.78rem;
+  color: var(--text-secondary, #555);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  padding-top: 6px;
+}
+
+.can-span-hint:empty { display: none; }
+
+.can-span-hint.is-bad { color: var(--red, #b71c1c); }
 
 .can-settings-error {
   color: var(--red, #b71c1c);

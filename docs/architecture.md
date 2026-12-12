@@ -118,15 +118,15 @@ BLE and WiFi are pinned to opposite cores to reduce cache thrashing and radio co
 | Component | Description |
 |-----------|-------------|
 | [`ble_core`](../apps/wireless/components/ble_core/README.md) | NimBLE scan/connect/encrypt/notify/bond management |
-| [`camera_manager`](../apps/wireless/components/camera_manager) | Slot lifecycle, NVS records, driver vtable, mismatch correction |
-| [`gopro/gopro_model.h`](../apps/wireless/components/gopro/gopro_model.h) | GoPro model capability helpers (`uses_rc_emulation`, `uses_ble_control`) |
+| [`camera_manager`](../apps/wireless/components/camera_manager_wireless) | Slot lifecycle, NVS records, driver vtable, mismatch correction |
+| [`gopro_model`](../components/gopro_model/include/gopro_model.h) | GoPro model capability helpers (`uses_rc_emulation`, `uses_ble_control`) |
 | [`open_gopro_ble`](../apps/wireless/components/gopro/open_gopro_ble/README.md) | Discovery, pairing, BLE control driver for Hero 9+ |
 | [`gopro_wifi_rc`](../apps/wireless/components/gopro/gopro_wifi_rc/README.md) | RC-emulation driver over WiFi (Hero 4) |
-| [`can_manager`](../apps/wireless/components/can_manager/README.md) | TWAI node, four configurable channels (logging RX / camera-status TX / GPS UTC RX / shutdown RX — defaults 0x600/0x601/0x602/0x603), GPS UTC, NVS persistence (bitrate + channel IDs + tz + last UTC) |
+| [`can_manager`](../components/can_manager/README.md) | TWAI node, five configurable channels (logging RX / camera-status TX / GPS UTC RX / shutdown RX / camera-telemetry-base TX — defaults 0x600/0x601/0x602/0x603/0x610; the telemetry base claims one id per camera slot, so 0x610 covers 0x610-0x613), GPS UTC, NVS persistence (bitrate + channel IDs + tz + last UTC) |
 | [`http_server_core`](../components/http_server_core) | esp_httpd lifecycle + LittleFS mount + static assets + soft-recovery fallback + variant-agnostic `/api/*` (version, settings, ota, logs, shutdown). Returns the httpd handle so variant components can register more on top |
 | [`http_server_wireless`](../apps/wireless/components/http_server_wireless) | Wireless-variant `/api/*` (pairing, cameras, RC) registered on top of http_server_core |
-| [`log_ring`](../apps/wireless/components/log_ring) | In-RAM diagnostic log ring buffer for user reports; vprintf hook, NVS-persisted enable toggle (default OFF). See [`design/log-capture.md`](design/log-capture.md) |
-| [`shutdown_manager`](../apps/wireless/components/shutdown_manager) | Operator + CAN-0x603 triggered system shutdown. Owns the `IDLE → SHUTTING_DOWN → COMPLETE` state machine, spawns one per-slot task that issues stop-recording + sleep + BLE-terminate + teardown (5 s deadline per slot, slow cameras don't block completion). Exposes `shutdown_manager_is_active()` as the gate consulted by `can_manager` (drop 0x600, stop 0x601 TX), `ble_core` (suppress reconnects), and every action HTTP POST (503). See [`design/shutdown.md`](design/shutdown.md). |
+| [`log_ring`](../components/log_ring) | In-RAM diagnostic log ring buffer for user reports; vprintf hook, NVS-persisted enable toggle (default OFF). See [`design/log-capture.md`](design/log-capture.md) |
+| [`shutdown_manager`](../components/shutdown_manager) | Operator + CAN-0x603 triggered system shutdown. Owns the `IDLE → SHUTTING_DOWN → COMPLETE` state machine, spawns one per-slot task that issues stop-recording + sleep + BLE-terminate + teardown (5 s deadline per slot, slow cameras don't block completion). Exposes `shutdown_manager_is_active()` as the gate consulted by `can_manager` (drop 0x600, stop 0x601 TX), `ble_core` (suppress reconnects), and every action HTTP POST (503). See [`design/shutdown.md`](design/shutdown.md). |
 
 ### Recovery-app only (`apps/recovery/components/`)
 

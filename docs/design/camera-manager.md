@@ -584,13 +584,30 @@ typedef struct {
      * "disconnected" (left the AP). */
     bool                  wifi_associated;
 
-    /* Future additions: battery_pct, storage_remaining_mb, temperature, etc. */
+    /* Re-pair flag and its history (persisted in NVS) */
+    bool                   needs_repair;
+    camera_repair_reason_t repair_reason;
+    uint16_t               bond_failures;        /* lifetime count */
+    uint32_t               last_bond_fail_time;  /* 0 = never */
+
+    /* Live camera telemetry — in RAM only, see below */
+    camera_telemetry_t     telemetry;
 } camera_slot_info_t;
 ```
 
 `is_recording` is derived from `wifi_status == WIFI_CAM_READY && driver->get_recording_status() == CAMERA_RECORDING_ACTIVE`. `desired_recording` is exposed so the web UI can show whether the operator intends the camera to be recording, which may differ from its actual state during a transition.
 
 `first_pair_complete` is set to `true` after the camera completes its readiness sequence at least once (BLE drivers call `camera_manager_mark_first_pair_complete()` from `complete_connection_sequence()`; RC-emulation drivers call it immediately after `camera_manager_register_new()` since they have no multi-step handshake). Persisted in NVS. Used by the web UI to distinguish "Pairing" (initial add-camera flow, false) from "Connecting" (subsequent reconnects, true) for BLE cameras. Adding this field bumped `CAMERA_NV_SCHEMA_VERSION` from 1 to 2 — flash must be erased on first boot after upgrade.
+
+`needs_repair`, `repair_reason`, `bond_failures` and `last_bond_fail_time` carry the re-pair state for a BLE camera whose bond can no longer be encrypted; they are persisted (appended to the camera record, so no re-pair on upgrade) and drive the *Needs Re-pair* badge on the card.
+
+`telemetry` is a `camera_telemetry_t` (`camera_types.h`) holding the camera's last reported battery percentage, charging/thermal flags, SD-card state and remaining recording minutes — designed in [`camera-telemetry.md`](camera-telemetry.md) §5.1, populated by `cam_core_get_telemetry()`. Three properties matter to anyone reading it:
+
+- **In RAM only.** Deliberately not persisted, so `CAMERA_NV_SCHEMA_VERSION` is untouched and the feature needs no flash erase or re-pair on upgrade.
+- **Unknown is not zero.** Fields a camera has not reported carry their sentinels (`CAMERA_BATT_PCT_UNKNOWN`, `CAMERA_REC_MIN_UNKNOWN`, `CAMERA_SD_UNKNOWN`), never `0` — a camera that has said nothing about its battery is not a camera at 0%. `/api/paired-cameras` translates the sentinels to JSON `null`; the CAN frames carry them as-is, since a null is not expressible there.
+- **Filled only by drivers that implement `get_telemetry`.** The vtable entry is nullable (`camera-telemetry.md` §8.1); today `open_gopro_ble` implements it and `gopro_usb` does not, so every slot on a driver without it reports all-unknown with the overheat latch clear.
+
+It is populated outside `camera_manager`'s own mutex, with the other `cam_core`-owned fields, because `cam_core_get_telemetry()` takes `cam_core`'s lock.
 
 ### 9.1 Pair-attempt state machine
 
@@ -2408,8 +2425,22 @@ The following are explicitly NOT in the unit test plan — they are validated ma
 
 ## 24. Open Items
 
-The following will be designed in subsequent sessions:
-- **Live telemetry:** Battery percentage, storage remaining, and other camera-reported values. Will be polled via the same BLE Query channel mechanism as the recording-status poll (`GetStatusValue` with additional status IDs), cached in the slot, and added to `camera_slot_info_t`.
+The following will be designed in subsequent sessions. Completed items are struck
+through and kept, so a reader who remembers them as open can see where they
+went.
+- ~~**Live telemetry.**~~ **Done** — designed and implemented in
+  [`camera-telemetry.md`](camera-telemetry.md). Battery level, charging state,
+  thermal flags, SD-card state and remaining recording time are polled for
+  BLE-control cameras over the existing `GetStatusValue` Query channel
+  (alongside the recording-status poll), cached per slot, exposed on
+  `camera_slot_info_t` as `telemetry` (§9) and on the camera cards, and
+  transmitted as **one 8-byte frame per camera** from a single configurable
+  base identifier — camera N on `base + (N−1)`, default base `0x610`. (An
+  earlier draft of that document proposed two shared CAN channels packed
+  field-major; it was reversed before implementation for the extensibility
+  reasons in its §6.1, so disregard any copy that still says "two new CAN
+  channels".) Verified on a Hero9 Black and a Hero7 Black — see its §4.7; the
+  CAN frames themselves have not yet been watched on an analyser.
 - **Pre-Hero 9 BLE control:** Hero6, Hero7, Hero8 are enumerated in `gopro_model_uses_ble_control()` and use the legacy wireless/pair/complete handshake (see §5.3–5.4). Hero7 is verified on hardware (firmware HD7.01.01.90.71); Hero6 and Hero8 are listed on the assumption they share the same legacy pairing model — verify on hardware and adjust the predicate if not. Hero5 is reportedly functional but currently absent pending verification.
 - **Additional `gopro_model.h` capability helpers:** Further behavioral differences (BLE feature support per generation, status poll intervals, etc.) documented as cameras are tested.
 

@@ -57,6 +57,10 @@ add_host_test(test_reorder_validate
     "${CMAKE_CURRENT_SOURCE_DIR}/test_reorder_validate.c"
     "${CAM_CORE_DIR}/reorder_validate.c")
 
+add_host_test(test_telemetry_pack
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_telemetry_pack.c"
+    "${CAM_CORE_DIR}/telemetry_pack.c")
+
 add_host_test(test_gatt_write_queue
     "${CMAKE_CURRENT_SOURCE_DIR}/test_gatt_write_queue.c"
     "${BLE_CORE_DIR}/gatt_write_queue.c")

@@ -124,6 +124,14 @@ typedef enum {
     CAN_CH_CAM_STATUS,
     CAN_CH_GPS_UTC,
     CAN_CH_SHUTDOWN_REQ,
+    /*
+     * Per-camera telemetry (docs/design/camera-telemetry.md §6).  Unlike every
+     * other channel this one is a BASE id owning a contiguous block: camera N
+     * transmits on base + (N-1), so the configured value claims
+     * can_manager_channel_span() consecutive identifiers rather than one.
+     * Default base 0x610 → block 0x610-0x613 at four slots.
+     */
+    CAN_CH_CAM_TELEMETRY_BASE,
     CAN_CH_COUNT,
 } can_channel_id_t;
 
@@ -154,6 +162,22 @@ esp_err_t can_manager_get_channel(can_channel_id_t ch, can_channel_t *out);
  * Returns ESP_ERR_INVALID_ARG for bad ch, bad id range, or reserved low id.
  */
 esp_err_t can_manager_set_channel(can_channel_id_t ch, can_channel_t value);
+
+/*
+ * How many consecutive CAN identifiers a channel occupies, starting at its
+ * configured id.  1 for every channel except CAN_CH_CAM_TELEMETRY_BASE,
+ * which owns a block of CAMERA_MAX_SLOTS (camera-telemetry.md §6.2).
+ *
+ * Callers validating or collision-checking channel assignments must use this
+ * rather than assuming one id per channel: a telemetry base of 0x610 makes
+ * 0x611-0x613 unavailable too, and a base too close to the top of the id
+ * space has no room for its block.  can_manager_set_channel() enforces both
+ * internally; this is exported so the settings API can reject a bad
+ * assignment with a specific message instead of a generic failure.
+ *
+ * Returns 0 for an out-of-range channel.
+ */
+uint8_t can_manager_channel_span(can_channel_id_t ch);
 
 /*
  * Read the compile-time default for a channel.  Used by the reset-to-defaults
