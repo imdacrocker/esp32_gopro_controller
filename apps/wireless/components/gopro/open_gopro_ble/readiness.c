@@ -342,13 +342,28 @@ static void gopro_on_hw_info_ok(gopro_ble_ctx_t *ctx, uint32_t model_num)
     if (gopro_model_is_frozen(model)) {
         ESP_LOGW(TAG, "slot %d: model %u is frozen — disconnecting and removing camera",
                  slot, (unsigned)model_num);
+
+        /* Decide who removes the slot BEFORE pair_attempt_fail() clears the
+         * attempt.  When this camera is the one being paired, rollback_cb owns
+         * the removal; calling it here as well raced with that, and the two
+         * removals together could decrement the slot count twice and destroy
+         * an unrelated camera.  Outside a pair attempt (a reconnect of an
+         * already-paired camera that now reports a frozen model) nothing else
+         * will remove it, so this path still has to. */
+        camera_slot_info_t info;
+        bool attempt_owns_removal =
+            (camera_manager_get_slot_info(slot, &info) == ESP_OK &&
+             pair_attempt_addr_matches(info.mac));
+
         pair_attempt_set_model(model);
         pair_attempt_fail(PAIR_ERROR_MODEL_UNSUPPORTED,
                           "Camera model is not supported");
         if (ctx->conn_handle != GOPRO_CONN_NONE) {
             ble_gap_terminate(ctx->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         }
-        camera_manager_remove_slot(slot);
+        if (!attempt_owns_removal) {
+            camera_manager_remove_slot(slot);
+        }
         return;
     }
 
