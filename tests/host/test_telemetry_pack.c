@@ -27,6 +27,7 @@ static camera_telemetry_t unknown_telemetry(void)
     camera_telemetry_t t;
     memset(&t, 0, sizeof(t));
     t.batt_pct          = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
+    t.batt_bars         = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
     t.charging          = false;
     t.overheating       = false;
     t.cold              = false;
@@ -151,7 +152,7 @@ void test_all_unknown_packs_sentinels(void)
     TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_SD_UNKNOWN, out[2]);
     TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_CAN_STATE_DISCONNECTED, out[3]);
     TEST_ASSERT_EQUAL_HEX16(CAMERA_REC_MIN_UNKNOWN, minutes_le(out));
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[6]);
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_UNKNOWN, out[6]);
     TEST_ASSERT_EQUAL_HEX8(0x00u, out[7]);
 }
 
@@ -168,6 +169,7 @@ void test_null_telemetry_still_yields_wellformed_frame(void)
     TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_SD_UNKNOWN, out[2]);
     TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_CAN_STATE_UNDEFINED, out[3]);
     TEST_ASSERT_EQUAL_HEX16(CAMERA_REC_MIN_UNKNOWN, minutes_le(out));
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_UNKNOWN, out[6]);
 }
 
 /* ---- The contract that matters: unknown is not zero ---------------------- */
@@ -339,11 +341,12 @@ void test_recording_state_round_trips(void)
     }
 }
 
-void test_reserved_bytes_always_zero(void)
+void test_reserved_byte_always_zero(void)
 {
-    /* Every field set, to prove bytes 6-7 are never collateral. */
+    /* Every field set, to prove byte 7 is never collateral. */
     camera_telemetry_t t;
     t.batt_pct          = 77u;
+    t.batt_bars         = 2u;
     t.charging          = true;
     t.overheating       = true;
     t.cold              = true;
@@ -355,10 +358,79 @@ void test_reserved_bytes_always_zero(void)
     memset(out, 0xAA, sizeof(out));
     telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, out);
 
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[6]);
     TEST_ASSERT_EQUAL_HEX8(0x00u, out[7]);
     /* Flag byte uses only the low nibble. */
     TEST_ASSERT_EQUAL_HEX8(0x00u, (uint8_t)(out[1] & 0xF0u));
+}
+
+/* ---- Byte 6: battery bars ------------------------------------------------ */
+
+void test_bars_full_range_passes_through(void)
+{
+    for (uint8_t bars = 0u; bars <= CAMERA_BATT_BARS_MAX; bars++) {
+        camera_telemetry_t t = unknown_telemetry();
+        t.batt_bars = bars;
+
+        uint8_t out[8];
+        memset(out, 0xAA, sizeof(out));
+        telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
+
+        TEST_ASSERT_EQUAL_HEX8(bars, out[6]);
+        /* Bars must not disturb the percentage, which stays unknown here —
+         * a Hero4 reports bars and no percentage at all. */
+        TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
+    }
+}
+
+void test_bars_zero_is_distinct_from_unknown(void)
+{
+    /* The same contract byte 0 has: an empty battery and an absent reading
+     * must never look alike on the wire. */
+    camera_telemetry_t empty = unknown_telemetry();
+    empty.batt_bars = 0u;
+    uint8_t empty_out[8];
+    telemetry_pack_camera(&empty, CAMERA_CAN_STATE_IDLE, empty_out);
+
+    camera_telemetry_t absent = unknown_telemetry();
+    uint8_t absent_out[8];
+    telemetry_pack_camera(&absent, CAMERA_CAN_STATE_IDLE, absent_out);
+
+    TEST_ASSERT_EQUAL_HEX8(0x00u, empty_out[6]);
+    TEST_ASSERT_EQUAL_HEX8(0xFFu, absent_out[6]);
+}
+
+void test_bars_unknown_while_charging(void)
+{
+    /*
+     * Not a packer rule but the contract the packer has to carry: status 2
+     * reports charging INSTEAD of a level, so a charging camera has no bar
+     * count and byte 6 must read the sentinel while the charging bit is set.
+     * Asserted here because this is the one place the two land in one frame.
+     */
+    camera_telemetry_t t = unknown_telemetry();
+    t.charging  = true;
+    t.batt_bars = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
+
+    uint8_t out[8];
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, out);
+
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_CHARGING,
+                           (uint8_t)(out[1] & CAMERA_TELE_FLAG_CHARGING));
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_UNKNOWN, out[6]);
+}
+
+void test_bars_and_pct_coexist(void)
+{
+    /* Hero5 and newer report both; neither must overwrite the other. */
+    camera_telemetry_t t = unknown_telemetry();
+    t.batt_pct  = 84u;
+    t.batt_bars = 3u;
+
+    uint8_t out[8];
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
+
+    TEST_ASSERT_EQUAL_HEX8(84u, out[0]);
+    TEST_ASSERT_EQUAL_HEX8(3u,  out[6]);
 }
 
 int main(void)
@@ -382,6 +454,10 @@ int main(void)
     RUN_TEST(test_minutes_little_endian_byte_order);
     RUN_TEST(test_sd_state_round_trips);
     RUN_TEST(test_recording_state_round_trips);
-    RUN_TEST(test_reserved_bytes_always_zero);
+    RUN_TEST(test_reserved_byte_always_zero);
+    RUN_TEST(test_bars_full_range_passes_through);
+    RUN_TEST(test_bars_zero_is_distinct_from_unknown);
+    RUN_TEST(test_bars_unknown_while_charging);
+    RUN_TEST(test_bars_and_pct_coexist);
     return UNITY_END();
 }

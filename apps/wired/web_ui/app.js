@@ -690,13 +690,21 @@ const ICON_SD =
     '<rect x="6.5" y="4.8" width="1.1" height="3" rx=".5" fill="currentColor"/>' +
     '</svg>';
 
+/* Highest bar level the camera reports; 4 means "charging", not a fifth bar.
+ * Mirrors CAMERA_BATT_BARS_MAX in camera_types.h. */
+const BATT_BARS_MAX = 3;
+
 /*
- * Battery glyph whose fill tracks the reported percentage, so the pill is
- * readable at a glance and not only by reading the number.  `pct` is null
- * when the camera has not reported one: the cell is then drawn empty rather
- * than at zero, because unknown is not flat (camera-telemetry.md §5.2).
+ * Battery glyph whose fill tracks the reported level, so the pill is readable
+ * at a glance and not only by reading the number.  `pct` is null when the
+ * camera has not reported one: the cell is then drawn empty rather than at
+ * zero, because unknown is not flat (camera-telemetry.md §5.2).
  * While charging the cell carries a bolt instead of a level — the camera's
  * own indicator hides the level while it charges, so a bar would be invented.
+ *
+ * A bars-only camera (a Hero 4 has no percentage field at all) passes the
+ * bar fraction here purely to size the fill.  That is a graphic, not a
+ * reading: the label beside it stays "2/3" and never a fabricated per cent.
  */
 function batteryIcon(pct, charging) {
     const BODY_X = 2, BODY_W = 16;
@@ -737,8 +745,22 @@ function makeTelemetry(cam) {
         const low  = (pct <= 15 && !t.charging) ? ' is-low' : '';
         const title = t.charging ? ' title="Charging"' : '';
         bits.push(`<span class="cam-batt${low}"${title}>${batteryIcon(pct, t.charging)}${pct}%</span>`);
+    } else if (Number.isFinite(t.battery_bars)) {
+        /*
+         * No percentage, but a coarse level.  Hero 4 and older report only
+         * status 2 (0-3 bars) — see docs/design/gopro-http-status.md.  Shown
+         * as "2/3" rather than converted to a percentage: the camera never
+         * reported one, and inventing one here would put a precise-looking
+         * number on a dash that no camera stands behind.
+         */
+        const bars = Math.max(0, Math.min(BATT_BARS_MAX, Math.round(t.battery_bars)));
+        const low  = bars === 0 ? ' is-low' : '';
+        bits.push(`<span class="cam-batt${low}" title="Camera reports a coarse battery level only (${bars} of ${BATT_BARS_MAX} bars)">` +
+                  `${batteryIcon(bars * 100 / BATT_BARS_MAX, false)}${bars}/${BATT_BARS_MAX}</span>`);
     } else if (t.charging) {
-        /* Charging can be known while the percentage is not. */
+        /* Charging can be known while the level is not — in fact that is the
+         * normal case on this surface, because the camera reports charging
+         * INSTEAD of a level rather than alongside one (§4.4). */
         bits.push(`<span class="cam-batt" title="Charging">${batteryIcon(null, true)}Charging</span>`);
     }
 

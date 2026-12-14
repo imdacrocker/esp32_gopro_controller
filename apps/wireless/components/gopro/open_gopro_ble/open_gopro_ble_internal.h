@@ -125,6 +125,7 @@ typedef struct {
      * ctx_create and drv_teardown — and all three must stay in step.
      */
     _Atomic uint8_t  tele_batt_pct;    /* status 70, or CAMERA_BATT_PCT_UNKNOWN */
+    _Atomic uint8_t  tele_batt_bars;   /* status 2 level, or CAMERA_BATT_BARS_UNKNOWN */
     atomic_bool      tele_charging;    /* status 2 == 4 */
     atomic_bool      tele_overheating; /* status 6 */
     atomic_bool      tele_cold;        /* status 85 */

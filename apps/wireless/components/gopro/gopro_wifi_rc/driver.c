@@ -163,6 +163,15 @@ static camera_recording_status_t drv_get_recording_status(void *arg)
     return ctx->recording_status;
 }
 
+/* Non-blocking cache read — invoked with the cam_core lock held.  Populated
+ * only for cameras passing gopro_model_supports_http_status(); every other RC
+ * camera leaves the cache at its unknown encoding, which is what cam_core then
+ * reports.  See docs/design/gopro-http-status.md. */
+static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
+{
+    rc_get_telemetry((gopro_wifi_rc_ctx_t *)arg, out);
+}
+
 static void drv_teardown(void *arg)
 {
     gopro_wifi_rc_ctx_t *ctx = (gopro_wifi_rc_ctx_t *)arg;
@@ -203,6 +212,7 @@ static const camera_driver_t k_gopro_rc_driver = {
     .start_recording      = drv_start_recording,
     .stop_recording       = drv_stop_recording,
     .get_recording_status = drv_get_recording_status,
+    .get_telemetry        = drv_get_telemetry,
     .teardown             = drv_teardown,
     .update_slot_index    = drv_update_slot_index,
     .on_wifi_disconnected = NULL,
@@ -225,6 +235,11 @@ static void *ctx_create(int slot)
     memset(ctx, 0, sizeof(*ctx));
     ctx->slot             = slot;
     ctx->recording_status = CAMERA_RECORDING_UNKNOWN;
+    /* memset above already zeroed the telemetry cache, which reads as "0 %, 0
+     * minutes left" — an emergency rather than an absence.  Put the sentinels
+     * back (camera-telemetry.md §5.2).  The memset is also what clears
+     * tele_body_logged, which rc_telemetry_reset deliberately leaves alone. */
+    rc_telemetry_reset(ctx);
     /* Copy MAC now — it is already set in camera_manager by the time ctx_create
      * is called (camera_manager_set_model fires after register_new sets mac). */
     camera_slot_info_t info;
@@ -356,6 +371,13 @@ void gopro_wifi_rc_init(void)
     ok = xTaskCreatePinnedToCore(rc_udp_rx_task, "gopro_rc_udp_rx",
                                  RC_UDP_RX_TASK_STACK_BYTES / sizeof(StackType_t),
                                  NULL, RC_UDP_RX_TASK_PRIORITY, NULL, 0);
+    configASSERT(ok == pdPASS);
+
+    /* gpControl telemetry poll.  Its own task because rc_http_get blocks and
+     * the work task above also services the keepalive tick (§ http_status.c). */
+    ok = xTaskCreatePinnedToCore(rc_http_status_task, "gopro_rc_http_st",
+                                 RC_HTTP_STATUS_TASK_STACK_BYTES / sizeof(StackType_t),
+                                 NULL, RC_HTTP_STATUS_TASK_PRIORITY, NULL, 0);
     configASSERT(ok == pdPASS);
 
     /* Global 5 s status-poll timer (iterates wifi_ready slots — empty at init). */

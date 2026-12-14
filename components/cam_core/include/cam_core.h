@@ -39,8 +39,11 @@ struct camera_driver {
      * nullable — non-blocking cache read of per-camera telemetry (battery,
      * charging, thermal, SD state, recordable minutes).  Same contract as
      * get_recording_status: invoked with the cam_core lock held, must not
-     * block.  Drivers with no telemetry source (RC-emulation, USB) leave
-     * this NULL and cam_core reports all-unknown.
+     * block.  A driver with no telemetry source leaves this NULL and cam_core
+     * reports all-unknown — the USB driver today, and any RC-emulation camera
+     * whose model fails `gopro_model_supports_http_status` (the RC driver
+     * implements the entry, but its cache stays at the unknown encoding for a
+     * camera it never polls).
      *
      * Must NOT populate `overheat_latched` — that field is owned by
      * cam_core, because it has to outlive this driver's context.  See

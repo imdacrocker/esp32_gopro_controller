@@ -271,6 +271,7 @@ static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
      * because it has to outlive this context.
      */
     out->batt_pct          = atomic_load(&ctx->tele_batt_pct);
+    out->batt_bars         = atomic_load(&ctx->tele_batt_bars);
     out->charging          = atomic_load(&ctx->tele_charging);
     out->overheating       = atomic_load(&ctx->tele_overheating);
     out->cold              = atomic_load(&ctx->tele_cold);

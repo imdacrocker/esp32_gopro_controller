@@ -120,6 +120,41 @@ static inline bool gopro_model_supports_http_datetime(camera_model_t model)
 }
 
 /**
+ * Camera answers `GET /gp/gpControl/status` on its STA-interface IP with the
+ * `{"status":{...},"settings":{...}}` JSON used by the gpControl generation.
+ * Gates the periodic HTTP telemetry poll in gopro_wifi_rc (battery, charging,
+ * thermal, SD state, recordable minutes) — see
+ * docs/design/gopro-http-status.md.
+ *
+ * Hero4 Black/Silver only.  These are the two models whose status table is
+ * documented, and the same HTTP server already answers `setup/date_time` and
+ * `system/sleep` on them, so it is reachable in Smart-Remote mode.
+ *
+ * Verified-pending candidates, to be added one at a time as hardware confirms
+ * them (the parser is a tolerant walk and needs no change for any of these):
+ *   - Hero4 Session  — same endpoint, but its documentation says it answers
+ *                      GETs only in App mode, needing a WoL first.
+ *   - Hero5 Black/Session — a superset: adds status 70 (battery percentage)
+ *                      and documents status 6 as `system_hot`.
+ *   - HERO+ / HERO+ LCD / HERO 2018 — same endpoint, status table largely
+ *                      shared (the documented divergences are all in modes and
+ *                      settings, not in the statuses we read).
+ *
+ * Hero3-class and Hero2 are excluded permanently, not pending verification:
+ * they have no `/gp/gpControl` endpoint at all (status is a password-
+ * authenticated byte table at `/camera/sx`) and no STA-side HTTP server.
+ *
+ * Hero6/7/8 serve this endpoint too, but reach us over BLE
+ * (`gopro_model_uses_ble_control`), where the telemetry path already covers
+ * them — so they are deliberately absent here.
+ */
+static inline bool gopro_model_supports_http_status(camera_model_t model)
+{
+    return model == CAMERA_MODEL_GOPRO_HERO4_BLACK
+        || model == CAMERA_MODEL_GOPRO_HERO4_SILVER;
+}
+
+/**
  * Map a `model_name` string from the camera's UDP `cv` response (or, on
  * Hero4-class, the gpControl JSON if we ever re-enable that path) to a
  * `camera_model_t` enum value.  Returns CAMERA_MODEL_GOPRO_HERO_LEGACY_RC for

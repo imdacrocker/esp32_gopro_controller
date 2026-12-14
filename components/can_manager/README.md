@@ -149,7 +149,8 @@ A frame is transmitted for **every** slot, including slots with no camera. An ab
 | 2 | SD state | 0 unknown · 1 OK · 2 full · 3 removed · 4 format error · 5 busy · 6 swapped |
 | 3 | Recording state | `CAMERA_CAN_STATE_*`, same values as the `0x601` frame |
 | 4–5 | Minutes remaining | uint16 **little-endian**, `0xFFFF` = unknown |
-| 6–7 | Reserved | zero |
+| 6 | Battery bars | 0-3, `0xFF` = unknown (including while charging) |
+| 7 | Reserved | zero |
 
 Three things that look like faults but are not:
 
@@ -161,7 +162,9 @@ Three things that look like faults but are not:
 
 Note that overheating is a **late** signal. GoPro asserts it once the camera is already in thermal trouble, and exposes no numeric temperature over BLE at all, so this cannot drive prevention — only diagnosis.
 
-Telemetry is only populated for cameras on the BLE (Open GoPro) path. RC-emulation and USB cameras leave the driver hook unimplemented and report all-unknown.
+Telemetry is populated for cameras on the BLE (Open GoPro) path, and for Hero 4-class cameras over the legacy gpControl HTTP API (see [`docs/design/gopro-http-status.md`](../../docs/design/gopro-http-status.md)). Hero 3-class and USB cameras leave the driver hook unimplemented and report all-unknown.
+
+**A Hero 4 reports `255` battery with a real bar count.** It has no battery-percentage status at all — byte 0 stays at the unknown sentinel and byte 6 carries the camera's own 0-3 level. That is not a fault; it is the only battery reading that generation gives, and byte 0 is deliberately not filled in with a number derived from it.
 
 ---
 

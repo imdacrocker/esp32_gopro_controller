@@ -136,6 +136,7 @@ void gopro_telemetry_reset(gopro_ble_ctx_t *ctx)
 {
     if (!ctx) return;
     atomic_store(&ctx->tele_batt_pct,    (uint8_t)CAMERA_BATT_PCT_UNKNOWN);
+    atomic_store(&ctx->tele_batt_bars,   (uint8_t)CAMERA_BATT_BARS_UNKNOWN);
     atomic_store(&ctx->tele_charging,    false);
     atomic_store(&ctx->tele_overheating, false);
     atomic_store(&ctx->tele_cold,        false);
@@ -228,10 +229,26 @@ void gopro_status_handle_response(gopro_ble_ctx_t *ctx,
 
         } else if (id == GOPRO_STATUS_ID_BATTERY_BARS && len >= 1) {
             note_seen(ctx, GOPRO_TELE_SEEN_BARS, "battery bars/charging");
-            /* Read ONLY for the charging sentinel — the bar level is
-             * deliberately discarded, since the percentage comes from
-             * status 70 and is unaffected by charging state (§4.4). */
-            bool charging = (body[pos] == GOPRO_BATTERY_BARS_CHARGING);
+            /*
+             * One field doing two jobs: 0-3 is a level, and 4 means charging
+             * INSTEAD of a level rather than in addition to one.  So a
+             * charging camera reports no bar count, and bars go to the
+             * sentinel — the percentage from status 70 is unaffected by
+             * charging state and is the field to read then (§4.4).
+             *
+             * The level used to be discarded outright here.  It is carried now
+             * because `batt_bars` gives it somewhere honest to go, and because
+             * the RC-emulation path has nothing else: a Hero 4 has no status
+             * 70 at all (docs/design/gopro-http-status.md).  Keeping both
+             * transports on the same shape is what lets the UI and the CAN
+             * frame stay transport-agnostic.
+             */
+            uint8_t raw      = body[pos];
+            bool    charging = (raw == GOPRO_BATTERY_BARS_CHARGING);
+            atomic_store(&ctx->tele_batt_bars,
+                         (raw <= CAMERA_BATT_BARS_MAX)
+                             ? raw
+                             : (uint8_t)CAMERA_BATT_BARS_UNKNOWN);
             if (charging != atomic_exchange(&ctx->tele_charging, charging)) {
                 ESP_LOGI(TAG, "slot %d: charging → %s",
                          ctx->slot, charging ? "yes" : "no");

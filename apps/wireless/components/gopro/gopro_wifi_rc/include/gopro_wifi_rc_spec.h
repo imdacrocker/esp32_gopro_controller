@@ -6,9 +6,10 @@
  * Two transports are used:
  *   - UDP (single bound socket, local port 8383, remote 8484): keepalive,
  *     status poll, shutter — all recurring traffic
- *   - HTTP/1.0 (port 80): identify probe at pair time, plus the optional
- *     date/time set on Hero4-class cameras.  Off the critical path; a TCP
- *     RST on the legacy fallback is expected and handled silently.
+ *   - HTTP/1.0 (port 80): date/time set and camera sleep, plus the periodic
+ *     telemetry status poll on Hero4-class cameras (battery, thermal, SD,
+ *     recordable minutes).  Off the critical path; a TCP RST on the legacy
+ *     fallback is expected and handled silently.
  */
 #pragma once
 
@@ -116,9 +117,10 @@ static const uint8_t RC_PKT_CV[13] = {
 
 /* ---- HTTP paths (§17.2.6) ----------------------------------------------- *
  *
- * Identification is done over UDP (`cv` opcode); HTTP is now used ONLY for
- * date/time set, and only on cameras whose `gopro_model_supports_http_datetime`
- * predicate returns true (Hero4 Black/Silver today; tunable per-model).
+ * Identification is done over UDP (`cv` opcode).  HTTP carries date/time set
+ * (gated on `gopro_model_supports_http_datetime`), camera sleep at shutdown,
+ * and the telemetry status poll (gated on `gopro_model_supports_http_status`).
+ * Both predicates list Hero4 Black/Silver today and are tunable per-model.
  *
  * Date/time set — printf format takes 6 ints in this order:
  *   year mod 100, month, day, hour, minute, second
@@ -136,11 +138,27 @@ static const uint8_t RC_PKT_CV[13] = {
 #define RC_HTTP_PATH_SLEEP \
     "/gp/gpControl/command/system/sleep"
 
+/* Camera status — the gpControl generation's telemetry surface.  Returns
+ * `{"status":{...},"settings":{...}}`, both keyed by decimal-string numeric
+ * IDs.  Only cameras passing `gopro_model_supports_http_status` are polled;
+ * see docs/design/gopro-http-status.md for the ID mapping. */
+#define RC_HTTP_PATH_STATUS \
+    "/gp/gpControl/status"
+
 /* ---- Timing (§17.6 / §17.8) ---------------------------------------------- */
 
 #define RC_KEEPALIVE_INTERVAL_MS    3000   /* per-slot UDP keepalive period */
 #define RC_WOL_RETRY_INTERVAL_MS    2000   /* per-slot WoL retry period */
 #define RC_STATUS_POLL_INTERVAL_MS  5000   /* global UDP status-poll period */
+
+/*
+ * HTTP telemetry poll.  ONE camera is polled per wake, round-robin, so there
+ * is never more than a single blocking GET in flight however many cameras are
+ * paired: a lone camera refreshes every 2 s, four cameras every 8 s.  Battery,
+ * card state and recordable minutes all move slowly enough that this is ample
+ * — matching the BLE path's 5 s per-camera cadence is not a goal.
+ */
+#define RC_HTTP_STATUS_POLL_INTERVAL_MS  2000
 
 /* WoL retry is armed when no response received for this long.  Set just
  * above 2× the keepalive interval so the silence check arms on the second
@@ -165,8 +183,20 @@ static const uint8_t RC_PKT_CV[13] = {
 #define RC_WORK_TASK_STACK_BYTES    4096
 #define RC_SHUTTER_TASK_PRIORITY    7
 #define RC_SHUTTER_TASK_STACK_BYTES 4096
+
 #define RC_UDP_RX_TASK_PRIORITY     4
 #define RC_UDP_RX_TASK_STACK_BYTES  2048
+
+/*
+ * HTTP status-poll task.  Separate from the work task on purpose: that task
+ * also services the 3 s per-slot keepalive tick, and rc_http_get blocks for up
+ * to RC_HTTP_TIMEOUT_MS, so polling there would starve keepalives and drop
+ * cameras.  Priority 4 — below the work task, so a shutter or a connection
+ * event always preempts a telemetry poll.  Stack covers the cJSON parse of an
+ * RC_HTTP_STATUS_BUF_BYTES body.
+ */
+#define RC_HTTP_STATUS_TASK_PRIORITY    4
+#define RC_HTTP_STATUS_TASK_STACK_BYTES 6144
 
 #define RC_WORK_QUEUE_DEPTH         16
 #define RC_SHUTTER_QUEUE_DEPTH      8
@@ -183,3 +213,14 @@ static const uint8_t RC_PKT_CV[13] = {
 /* Command-channel HTTP responses (date/time set) are tiny; we don't even read
  * the body — just the status line. */
 #define RC_HTTP_CMD_RESP_MAX        256
+
+/*
+ * Status-response buffer.  A Hero4 status payload is roughly 2 kB of JSON
+ * (~67 status keys plus ~60 settings keys).  Sized well above that because
+ * rc_http_get ignores Content-Length and simply fills the buffer: an
+ * undersized buffer truncates silently and cJSON then fails to parse, which
+ * would look like an unsupported camera rather than a short read.  The poll
+ * logs the byte count on every response so this can be right-sized against
+ * real captures.  Heap-allocated per poll, never on a task stack.
+ */
+#define RC_HTTP_STATUS_BUF_BYTES    8192

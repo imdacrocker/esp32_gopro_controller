@@ -57,9 +57,10 @@ multi-byte field is little-endian.
 | `Cam1SD` | `0x610` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
 | `Cam1Rec` | `0x610` | 3 | 1 | — | 1 | 1 | 0 | — | 5 Hz |
 | `Cam1Mins` | `0x610` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
+| `Cam1Bars` | `0x610` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
 
-Bytes 6–7 are reserved and always zero — don't map them; they are where new
-fields will land without needing new CAN IDs.
+Byte 7 is reserved and always zero — don't map it; it is where the next field
+will land without needing a new CAN ID.
 
 **Sample rates** are a suggestion, not a constraint. The controller sends all
 of it at 5 Hz. Battery, SD state and remaining minutes only change on the
@@ -76,20 +77,43 @@ channel you'll line up against video and lap boundaries.
 | `CamNSD` | 0 | 6 |
 | `CamNRec` | 0 | 3 |
 | `CamNMins` | 0 | 65535 |
+| `CamNBars` | 0 | 255 |
 
 Set the battery maximum to **255, not 100** — 255 is the "unknown" value and
 clipping it to 100 would turn "no data" into "full battery", which is exactly
-the confusion the wire format is designed to prevent.
+the confusion the wire format is designed to prevent. Same for `CamNBars`:
+255, not 3.
 
 ---
 
 ## 3. Decoding the values
 
-### Battery (byte 0)
+### Battery percentage (byte 0)
 
 `0`–`100` is the percentage. **`255` means unknown** — the camera has not
 reported a battery level (disconnected, or an older model that doesn't answer
 that status). It is not 0%, and it is not an error.
+
+**A Hero 4 always reads 255 here.** That generation has no battery-percentage
+status at all; it reports a coarse bar count instead, in byte 6. If you run
+Hero 4s, map `CamNBars` and ignore `CamNBatt` — the controller deliberately
+does not convert bars into a percentage, because a log showing "35 %" when the
+camera only ever said "one bar" is a number nothing stands behind.
+
+### Battery bars (byte 6)
+
+`0`–`3`, the camera's own coarse level. **`255` means unknown.**
+
+Two things to expect, neither of which is a fault:
+
+- **It reads 255 whenever the charging bit is set.** The camera reports
+  charging *instead of* a level, not alongside one, so there is genuinely no
+  bar count while it charges. Read the percentage then, where the camera gives
+  one.
+- **Cameras that report a percentage report bars too.** Hero 5 and newer, and
+  every BLE camera, fill in both. They do not always agree closely — bars are
+  quantised to four steps — so pick one as your primary channel per camera
+  type rather than averaging them.
 
 ### Flags (byte 1)
 
@@ -166,12 +190,20 @@ still plugged in, still powered. The battery percentage sitting at ~100 is the
 corroborating signal. The controller deliberately does not report "a cable is
 attached" (see `camera-telemetry.md` §4.4).
 
-**A paired camera reports all-unknown.** Battery `255`, SD `0`, minutes
-`65535`, recording state `1` (disconnected). That's a camera that isn't
-currently connected over BLE, or one that doesn't support these statuses at
-all — RC-emulation cameras (Hero 4 and older) never report telemetry, by
-design. Verified reporting generations so far: **Hero9 Black and Hero7
-Black**, both reporting all fields (`camera-telemetry.md` §4.7).
+**A paired camera reports all-unknown.** Battery `255`, bars `255`, SD `0`,
+minutes `65535`, recording state `1` (disconnected). That's a camera that isn't
+currently connected, or one that doesn't support these statuses at all.
+
+Which cameras report telemetry:
+
+- **BLE cameras** (Hero 6 and newer) — all fields. Verified on hardware:
+  **Hero 9 Black and Hero 7 Black** (`camera-telemetry.md` §4.7).
+- **Hero 4 Black / Silver** over the gpControl HTTP API — bars rather than a
+  percentage, no `cold` flag. **Implemented but not yet hardware-verified**
+  (`gopro-http-status.md` §8).
+- **Hero 3-class and Hero 2** — never. Those cameras have no status endpoint
+  this controller can reach at all, so all-unknown is the permanent and
+  correct reading for them.
 
 ---
 
