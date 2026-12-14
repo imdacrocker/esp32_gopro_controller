@@ -15,14 +15,16 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   correctly all along. The controller could not find where the camera's reply
   ended its headers and began its data, so it discarded the whole payload and
   logged the reply as empty, which looked like a camera with nothing to say.
-  The controller accepted only one way of marking that boundary, the
-  carriage-return-and-newline pair the standard specifies; it now accepts the
-  plain-newline and carriage-return-only forms that older devices use, which is
-  what the standard asks of a reader. A reply the controller still cannot make
-  sense of is now logged with a sample of what arrived — so the exact form a
-  Hero 4 uses, which this fix did not need to pin down, can be read off a log
-  download rather than guessed at. A reply that really is empty now says so,
-  instead of being reported as unreadable data.
+  A Hero 4 marks that boundary the way almost nothing else does: it does not
+  mark it. Where a reply is supposed to leave an empty line between its headers
+  and its data, this camera runs straight from one into the other, so the
+  controller was hunting for something that was never sent. It now reads the
+  reply's headers as the lines they are and recognises where they stop, which
+  works whether or not the empty line is there. A reply it still cannot make
+  sense of is logged with a sample of what arrived, and a reply that really is
+  empty now says so instead of being reported as unreadable data.
+  Confirmed against a Hero 4 Black over USB: 944 bytes of camera data, read and
+  reported on the first attempt after boot.
   This affected every Hero 4 in every build that shipped with the feature, so
   anyone who saw blank telemetry should reflash.
 - **A Hero 4 dropping off the controller every 30-45 s** — reading telemetry

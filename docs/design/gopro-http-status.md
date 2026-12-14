@@ -68,10 +68,10 @@ Both objects are keyed by **decimal strings**, not integers — `"35"`, not `35`
 |---|---|---|---|---|
 | 1 | internal battery present | 0 = none, 1 = present | gates both battery fields | documented |
 | 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | documented |
-| 6 | `system_hot` | 0/1 | `overheating` | **inferred** — named only in the Hero 5 docs, but the key is present in Hero 4 captures |
-| 33 | SD card | 0 = inserted, 2 = no card | `sd_state` | **inferred** — see §3.2 |
-| 35 | remaining video time | seconds at current preset | `rec_min_remaining` | **inferred** — the Hero 4 docs state no unit |
-| 70 | internal battery percentage | 0–100 | `batt_pct` | documented, **Hero 5 and newer only** |
+| 6 | `system_hot` | 0/1 | `overheating` | **confirmed** — named only in the Hero 5 docs, but present in a Hero 4 Black capture (§8) |
+| 33 | SD card | 0 = inserted, 2 = no card | `sd_state` | **confirmed** for `2` — see §3.2 and §8 |
+| 35 | remaining video time | seconds at current preset | `rec_min_remaining` | **still inferred** — the Hero 4 docs state no unit, and the capture was taken with no card in, so the value was 0 |
+| 70 | internal battery percentage | 0–100 | `batt_pct` | documented, **Hero 5 and newer only** — confirmed absent on Hero 4 Black (§8) |
 
 Everything else in the object is ignored. A key that is absent leaves its field
 at the unknown sentinel.
@@ -90,7 +90,9 @@ Worth stating because they look like coincidences and are load-bearing:
   unchanged. Cross-checked against the Hero 4 sample: 7523 s is 125 minutes,
   consistent with status 54's ~30 GB free at a 1080p preset.
 
-Both are inferences. §8 verifies them.
+Status 33's `2` is now confirmed against a Hero 4 Black; status 35's unit is
+not, because the only capture so far was taken with no card in the camera. §8
+has both.
 
 ## 4. Model coverage
 
@@ -252,39 +254,75 @@ mode, and the premise the whole feature rests on is sound.
 
 The first build to reach a camera nevertheless reported telemetry unknown on
 every poll, because `rc_http_get()` looked for the header/body separator with
-`strstr(buf, "\r\n\r\n")` and the camera does not frame its headers that way.
-The status line parsed (it only needs the first space), so the response was
-logged as `200` with a `0`-byte body — which reads like a camera that sent
-nothing, rather than like a payload we threw away. Three things came out of
-that, all in `http_framing.c` and its host tests:
+`strstr(buf, "\r\n\r\n")`. Two further builds were needed to work out why, and
+the sequence is worth keeping, because each wrong answer looked reasonable:
 
-- The split is now length-aware and accepts `CRLF CRLF`, `LF LF` and `CR CR`.
-  RFC 9112 §2.2 asks recipients to accept bare LF; we did not.
-- A response whose headers have no end at all is WARNed with a bounded,
-  escaped prefix, so the framing of an unfamiliar camera is diagnosable from
-  one log download instead of a packet capture.
-- An empty body after a 200 is reported as exactly that, not as "not valid
-  JSON". Blaming the camera for our own parsing sent the first investigation
-  looking in the wrong place.
+1. **`strstr(buf, "\r\n\r\n")`.** ~1127 bytes arrived and nothing came out.
+   The status line parsed regardless (it needs only the first space), so the
+   reply was logged as `200` with a `0`-byte body — which reads like a camera
+   that sent nothing rather than like a payload we threw away. That the byte
+   count held at 1127 across every poll and moved to 1128 once was the tell: a
+   real object whose digits change was arriving.
+2. **The same, also accepting `LF LF` and `CR CR`.** A reasonable guess at an
+   old embedded server, and wrong. A bounded, escaped WARN added alongside it
+   returned the answer on the first try:
+   `no header/body separator in 1122 bytes, first 48: "HTTP/1.0 200 OK\r\n`
+   `Connection: close\r\nDate: Mon, 1"` — **CRLF throughout.** The camera's
+   framing was never the problem.
+3. **The actual cause: there is no empty line.** The Hero 4 ends its last
+   header with a single CRLF and begins the JSON immediately. No separator of
+   any spelling exists to find, so every byte-pattern hunt was looking for
+   something that was not there.
 
-The constant 1127-byte length across 26 polls, varying by a single byte once,
-is itself the evidence that a real payload with changing digits was arriving
-and being discarded.
+`rc_http_body_offset()` therefore **walks the head as lines** instead: the
+status line is skipped, a line is a header if it starts with a field-name
+character and carries a colon, and the head ends at the first line that is
+either empty or not a header. A body following the last header directly is
+recovered because `{"status":{…` cannot be a header — a field name is a token
+(RFC 9110 §5.1) and `{` is not a token character. Each line is classified from
+its first byte *before* its terminator is sought, because the body is normally
+the last thing in the buffer and normally unterminated.
 
-Which framing the camera actually uses is **not** settled: the capture records
-byte counts, not bytes. All that is proven is the absence of `CRLF CRLF`. Bare
-LF is the likeliest candidate and an embedded NUL ahead of an otherwise correct
-separator would produce the same symptom; the fix covers both, which is why
-pinning it down was not a prerequisite. The WARN above closes the question on
-the next camera that still fails.
+That also removes the question the first two attempts kept getting wrong: the
+walk accepts CRLF, bare LF and bare CR line endings in any mixture, so it never
+has to be right about which the camera uses.
 
-Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
+Two supporting changes stay: the WARN above, which is what identified this and
+is bounded so a wedged camera cannot flood the ring; and reporting an empty
+body after a 200 as exactly that rather than as "not valid JSON", since blaming
+the camera for our own parsing is what sent the first investigation in the
+wrong direction.
 
-1. **A parsed body.** The capture above was taken before the framing fix, so
-   the payload itself has never been read. The first successful poll per camera
-   dumps the whole object at INFO — pull it from the web UI's log download.
-   Everything below depends on it.
-2. Against that capture, confirm the three inferred encodings in §3.1: status
+#### What the first readable payload showed
+
+Captured over USB from a Hero 4 Black, 944 bytes, parsed and cached on the
+first poll after boot:
+
+```json
+{"status":{"1":1,"2":0,"3":0,"4":0,"6":0,"8":0,…,"33":2,"34":0,"35":0,
+           "54":0,"55":1,"56":0,"57":551215,…,"67":0},
+ "settings":{"1":0,"2":9,…,"82":0}}
+```
+
+- **Status 6 is present on a Hero 4 Black**, which was an inference from the
+  Hero 5 documentation and is now a fact.
+- **Status 70 is absent**, confirming a Hero 4 has no battery percentage and
+  that §6's whole argument was necessary rather than theoretical.
+- **Status 33 is `2` and maps to `CAMERA_SD_REMOVED`.** Statuses 34, 35 and 54
+  are all `0` alongside it — no photos left, no seconds left, no kB free —
+  which is a consistent "no card inserted" and is the state the camera was in.
+- **Status 2 is `0`**: zero bars, with status 1 reporting a battery present.
+  Zero is a real reading and is stored as one; only the `0xFF` sentinel means
+  unknown. The host tests pin that distinction.
+- The response is ~944 bytes of body against a 1122-byte transfer, so the head
+  is ~178 bytes. `RC_HTTP_STATUS_BUF_BYTES` at 8192 has ample margin.
+
+Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
+
+1. **A card in the camera.** Every capture so far was taken with no SD card,
+   which pins status 33's `2` but leaves 34, 35 and 54 reading `0` and so
+   confirms nothing about them. This is now the gating item.
+2. Against a capture with a card in, confirm the three inferred encodings in §3.1: status
    2's bar values and its `4 = charging` sentinel; status 33's `0 = inserted` /
    `2 = no card`; and that status 35 is **seconds** — cross-check the reported
    minutes against the camera's own on-screen remaining time.
