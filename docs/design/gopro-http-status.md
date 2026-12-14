@@ -67,7 +67,7 @@ Both objects are keyed by **decimal strings**, not integers — `"35"`, not `35`
 | ID | Meaning | Encoding | Maps to | Confidence |
 |---|---|---|---|---|
 | 1 | internal battery present | 0 = none, 1 = present | gates both battery fields | documented |
-| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | documented |
+| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | documented; only `0` seen on hardware so far, and that from a camera with no battery in it (§8) |
 | 6 | `system_hot` | 0/1 | `overheating` | **confirmed** — named only in the Hero 5 docs, but present in a Hero 4 Black capture (§8) |
 | 33 | SD card | 0 = inserted, 2 = no card | `sd_state` | **confirmed** for `2` — see §3.2 and §8 |
 | 35 | remaining video time | seconds at current preset | `rec_min_remaining` | **still inferred** — the Hero 4 docs state no unit, and the capture was taken with no card in, so the value was 0 |
@@ -311,17 +311,34 @@ first poll after boot:
 - **Status 33 is `2` and maps to `CAMERA_SD_REMOVED`.** Statuses 34, 35 and 54
   are all `0` alongside it — no photos left, no seconds left, no kB free —
   which is a consistent "no card inserted" and is the state the camera was in.
-- **Status 2 is `0`**: zero bars, with status 1 reporting a battery present.
-  Zero is a real reading and is stored as one; only the `0xFF` sentinel means
-  unknown. The host tests pin that distinction.
+- **Status 2 is `0`, and this proves nothing about the 0–3 range.** The camera
+  had **no battery installed**, running instead from a Hero 4 BacPac power
+  adapter with no USB attached. Status 1 nevertheless reported a battery
+  present, and statuses 3 and 4 — `external_battery_present` / `_level`, the
+  closest thing to an external-power signal on this surface (§9) — were both
+  `0`, so the BacPac is invisible in the status object. Zero bars is stored as
+  a real zero, because only `0xFF` means unknown, but what the camera meant by
+  it here was "no battery", not "a battery at its lowest bucket".
+
+  **A battery-less, externally powered Hero 4 is indistinguishable from a
+  nearly-flat one** on this surface. That is a property of the camera, not of
+  the parser, and it has a consequence worth stating plainly: byte 6 reads `0`
+  and the camera card paints a low-battery warning, permanently, for a camera
+  that is not low on anything. For a permanent install — where running without
+  a battery is a reasonable choice, since there is no cell to swell or fail in
+  heat — that is a false alarm on exactly the configuration this feature exists
+  to serve. Reading `0` as an alarm is a decision taken in `app.js`, not
+  something the camera asked for, and it is the open question here.
 - The response is ~944 bytes of body against a 1122-byte transfer, so the head
   is ~178 bytes. `RC_HTTP_STATUS_BUF_BYTES` at 8192 has ample margin.
 
 Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
 
-1. **A card in the camera.** Every capture so far was taken with no SD card,
-   which pins status 33's `2` but leaves 34, 35 and 54 reading `0` and so
-   confirms nothing about them. This is now the gating item.
+1. **A card and a battery in the camera.** Every capture so far was taken with
+   neither: no SD card, which pins status 33's `2` but leaves 34, 35 and 54
+   reading `0`; and no battery, which leaves status 2 reading `0` and its
+   0–3 range untested. One capture with both fitted settles the two encodings
+   that drive user-visible numbers. This is the gating item.
 2. Against a capture with a card in, confirm the three inferred encodings in §3.1: status
    2's bar values and its `4 = charging` sentinel; status 33's `0 = inserted` /
    `2 = no card`; and that status 35 is **seconds** — cross-check the reported
