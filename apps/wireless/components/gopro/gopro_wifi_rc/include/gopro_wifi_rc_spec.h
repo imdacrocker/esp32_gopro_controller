@@ -154,11 +154,26 @@ static const uint8_t RC_PKT_CV[13] = {
 /*
  * HTTP telemetry poll.  ONE camera is polled per wake, round-robin, so there
  * is never more than a single blocking GET in flight however many cameras are
- * paired: a lone camera refreshes every 2 s, four cameras every 8 s.  Battery,
- * card state and recordable minutes all move slowly enough that this is ample
- * — matching the BLE path's 5 s per-camera cadence is not a goal.
+ * paired: a lone camera refreshes every 10 s, four cameras every 40 s.
+ * Battery, card state and recordable minutes all move slowly enough that this
+ * is ample — matching the BLE path's 5 s per-camera cadence is not a goal.
+ *
+ * This started at 2 s, which was chosen on no evidence and is far more than
+ * the data needs.  Unlike the BLE path, which polls over one standing
+ * connection, every wake here is a fresh TCP connect-and-close against a
+ * camera that may be a decade old, and each one leaves a TIME_WAIT behind on
+ * the camera.  10 s cuts that rate fivefold at no cost to the telemetry, so
+ * whatever the camera's socket budget is, we are much further inside it.
+ *
+ * This is half of a fix, not a tuning preference.  At 2 s this poll knocked a
+ * Hero 4 Silver off the AP within 30-45 s of every promote — its HTTP server
+ * answering SYN with RST and its UDP responder stopping with it, while the
+ * station stayed associated — and the same camera was solid on the build
+ * before the poll existed.  The other half is the SO_LINGER abort in
+ * rc_http_get, which is what stops the camera holding the connection state at
+ * all; see docs/design/gopro-http-status.md §8.1.
  */
-#define RC_HTTP_STATUS_POLL_INTERVAL_MS  2000
+#define RC_HTTP_STATUS_POLL_INTERVAL_MS  10000
 
 /* WoL retry is armed when no response received for this long.  Set just
  * above 2× the keepalive interval so the silence check arms on the second

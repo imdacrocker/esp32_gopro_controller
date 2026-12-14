@@ -10,6 +10,36 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+### Fixed
+- **Hero 4 telemetry read "unknown" on every poll** — the camera was answering
+  correctly all along. The controller could not find where the camera's reply
+  ended its headers and began its data, so it discarded the whole payload and
+  logged the reply as empty, which looked like a camera with nothing to say.
+  A Hero 4 marks that boundary the way almost nothing else does: it does not
+  mark it. Where a reply is supposed to leave an empty line between its headers
+  and its data, this camera runs straight from one into the other, so the
+  controller was hunting for something that was never sent. It now reads the
+  reply's headers as the lines they are and recognises where they stop, which
+  works whether or not the empty line is there. A reply it still cannot make
+  sense of is logged with a sample of what arrived, and a reply that really is
+  empty now says so instead of being reported as unreadable data.
+  Confirmed against a Hero 4 Black over USB: ~950 bytes of camera data, read and
+  reported on the first attempt after boot, with remaining recording time
+  cross-checked against the free space on the card to make sure the figure is
+  minutes and not something sixty times out.
+  This affected every Hero 4 in every build that shipped with the feature, so
+  anyone who saw blank telemetry should reflash.
+- **A Hero 4 dropping off the controller every 30-45 s** — reading telemetry
+  from the camera opened a fresh network connection to it every two seconds,
+  and a camera of that age cannot absorb that: it holds each finished
+  connection for a minute or more, runs out of room for new ones, and then
+  stops answering the controller altogether — telemetry, status and keepalives
+  at once — until it drops off and rejoins. The controller now tells the camera
+  to let each connection go the moment it is finished with it, and asks for
+  telemetry every ten seconds rather than every two. Cameras on the BLE path
+  were never affected, and nor was any camera on a build without Hero 4
+  telemetry.
+
 ### Added
 - **Telemetry for Hero 4 cameras, over their HTTP API** — a Hero 4 Black or
   Silver now reports battery level, charging, overheating, SD-card state and
@@ -20,7 +50,7 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   its robustness.
   The data comes from `GET /gp/gpControl/status` on the camera's own HTTP
   server — the same one the controller already uses to set the camera clock —
-  polled one camera at a time, every two seconds, on a task of its own so it
+  polled one camera at a time, every ten seconds, on a task of its own so it
   can never delay a shutter command or interrupt the keepalive that holds a
   camera on the link.
   **A Hero 4 reports its battery as a 0–3 bar level, not a percentage**, so

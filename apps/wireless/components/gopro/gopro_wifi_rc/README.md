@@ -13,7 +13,7 @@ Implements `camera_driver_t` for GoPro cameras using the legacy "WiFi Smart Remo
 - **UDP shutter**: send binary `SH` packets (param 0x02 / 0x00). The driver exposes both per-slot unicast (mismatch poll, manual single-camera web-UI command) and a broadcast variant to `255.255.255.255:8484` × 3 (used by `set_desired_recording_all`); see "Shutter dispatch" below.
 - **UDP camera-version (`cv`) identify**: sent at pair time and on every keepalive tick until the camera responds; reply is a length-prefixed firmware string + model name. Drives `gopro_model_from_name()` to set the slot's model with no HTTP involvement. The slot's name field is left blank — there is no known WiFi RC protocol path to retrieve the user-set camera name. Verified on real Hero7 hardware (response: `HD7.01.01.90.00` / `HERO7 Black`).
 - **HTTP date/time** (best-effort): URL-encoded hex bytes; gated on `gopro_model_supports_http_datetime()`. No-op on every model except Hero4 Black/Silver until other models' STA-side HTTP is verified.
-- **HTTP telemetry poll**: `GET /gp/gpControl/status` for battery, charging, thermal, SD state and recordable minutes, gated on `gopro_model_supports_http_status()` (Hero4 Black/Silver today). One camera per 2 s wake, round-robin, on a task of its own — never the work task, which also services the keepalive tick and must not block on HTTP. See [`docs/design/gopro-http-status.md`](../../../../docs/design/gopro-http-status.md).
+- **HTTP telemetry poll**: `GET /gp/gpControl/status` for battery, charging, thermal, SD state and recordable minutes, gated on `gopro_model_supports_http_status()` (Hero4 Black/Silver today). One camera per 10 s wake, round-robin, on a task of its own — never the work task, which also services the keepalive tick and must not block on HTTP. See [`docs/design/gopro-http-status.md`](../../../../docs/design/gopro-http-status.md).
 - **Liveness watchdog**: trigger WoL retry if `last_response_tick` ages past 5 s.
 
 ---
@@ -223,6 +223,7 @@ wol_retry_timer fires every 2 s
 | `status.c` | UDP status-poll handler; `rc_parse_st_response()` (binary b13/b14/b15); `rc_parse_cv_response()` (length-prefixed firmware + model name → ctx, posts CMD_APPLY_CV) |
 | `http_status.c` | gpControl telemetry poll: task, cadence, heap buffer, per-slot atomic cache, first-sighting logging, raw-body capture; `rc_get_telemetry` (vtable read), `rc_telemetry_reset` |
 | `gpcontrol_status_parse.c` | **Pure** JSON → `camera_telemetry_t` mapping. cJSON + `camera_types.h` only, no ESP-IDF — host-tested by `tests/host/test_gpcontrol_status_parse.c` |
+| `http_framing.c` | **Pure** HTTP header/body split used by `rc_http_get`. Accepts CRLF, bare-LF and bare-CR framing — a Hero 4 uses one of the loose forms, and the CRLF-only version discarded every telemetry payload. Host-tested by `tests/host/test_http_framing.c` |
 | `udp.c` | Single bound socket on 8383; `rc_send_keepalive`, `rc_send_st`, `rc_send_sh`, `rc_send_cv`, `rc_send_wol`; RX dispatch (0x5F / `st` / `SH` / `cv`) |
 | `settings.c` | Placeholder — settings sub-commands not yet implemented |
 
@@ -239,7 +240,7 @@ All four production tasks pinned to **core 0** to share the WiFi/lwIP stack with
 | `rc_work_task` | 5 | 4 KB | Station lifecycle, promote, apply_cv, keepalive watchdog (with cv-retry), status poll, datetime sync |
 | `rc_shutter_task` | 7 | 4 KB | Shutter START/STOP — higher priority to minimise latency |
 | `rc_udp_rx_task` | 4 | 2 KB | `recvfrom` on the shared 8383 socket; updates `last_response_tick`; dispatch by opcode (0x5F / `st` / `SH` / `cv`) |
-| `rc_http_status_task` | 4 | 6 KB | Blocking `GET /gp/gpControl/status`, one eligible camera per 2 s wake. Below the work task on purpose: a telemetry poll must never delay a shutter or a station event, and must never sit on the task that owns the keepalive tick |
+| `rc_http_status_task` | 4 | 6 KB | Blocking `GET /gp/gpControl/status`, one eligible camera per 10 s wake. Below the work task on purpose: a telemetry poll must never delay a shutter or a station event, and must never sit on the task that owns the keepalive tick |
 | `rc_datetime` | 4 | 4 KB | One-shot HTTP date/time push to Hero4 cameras on time-sync (off the work task so keepalives keep flowing) |
 
 ---

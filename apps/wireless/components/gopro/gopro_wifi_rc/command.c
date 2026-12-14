@@ -22,6 +22,7 @@
 #include "can_manager.h"
 #include "gopro_model.h"
 #include "gopro_wifi_rc_internal.h"
+#include "http_framing.h"
 
 static const char *TAG = "gopro_rc/cmd";
 
@@ -49,6 +50,36 @@ static const char *TAG = "gopro_rc/cmd";
         else       { ESP_LOGI(TAG, fmt, ##__VA_ARGS__); }      \
     } while (0)
 
+/*
+ * Log a bounded, escaped prefix of a response whose headers we could not find
+ * the end of.  CR and LF are spelled out, since they are the whole question.
+ */
+static void log_framing_sample(const char *buf, int len)
+{
+    char   sample[160];
+    size_t o    = 0;
+    int    take = (len < 48) ? len : 48;
+
+    for (int i = 0; i < take && o + 5u < sizeof(sample); i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == '\r') {
+            sample[o++] = '\\';
+            sample[o++] = 'r';
+        } else if (c == '\n') {
+            sample[o++] = '\\';
+            sample[o++] = 'n';
+        } else if (c >= 0x20u && c < 0x7fu) {
+            sample[o++] = (char)c;
+        } else {
+            o += (size_t)snprintf(sample + o, sizeof(sample) - o, "\\x%02x", c);
+        }
+    }
+    sample[o] = '\0';
+
+    ESP_LOGW(TAG, "  └ no header/body separator in %d bytes, first %d: \"%s\"",
+             len, take, sample);
+}
+
 int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
                 char *resp_buf, size_t buf_len, bool quiet)
 {
@@ -66,6 +97,35 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
     if (sock < 0) {
         ESP_LOGW(TAG, "  └ socket() failed: errno=%d", errno);
         return -1;
+    }
+
+    /*
+     * Close this socket with an RST rather than a FIN.
+     *
+     * We speak HTTP/1.0, so the CAMERA closes the connection when it has sent
+     * its response — which makes the camera the active closer, and leaves the
+     * TIME_WAIT on the camera rather than on us.  A GoPro from 2014 polled on
+     * a timer accumulates one per poll and holds each for its stack's 2×MSL;
+     * when that outruns its socket pool, new SYNs are answered with RST and
+     * its UDP responder stops with them.  Observed on a Hero 4 Silver: dead
+     * within 30-45 s of every promote, and solid on the build before this
+     * telemetry poll existed (§8.1 of the design doc has the evidence).
+     *
+     * SO_LINGER with a zero timeout makes close() abort instead, so the
+     * camera's PCB is destroyed on the spot and nothing is held.  Safe at
+     * every close() below: we are done reading in all of them, either at EOF
+     * or because we have all we can hold, so an RST discards nothing we
+     * wanted.  Set here, once, so every exit path gets it — including the
+     * timeout paths, where releasing the camera's socket early matters most.
+     *
+     * Needs CONFIG_LWIP_SO_LINGER, set in the app's sdkconfig.defaults.  A
+     * failure here is not fatal: it costs politeness, not correctness, so it
+     * is logged at DEBUG and the request proceeds.
+     */
+    struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+    if (setsockopt(sock, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) != 0) {
+        ESP_LOGD(TAG, "  └ SO_LINGER unavailable: errno=%d — close will FIN, "
+                      "leaving a TIME_WAIT on the camera", errno);
     }
 
     /* Non-blocking connect + select-based timeout.
@@ -208,12 +268,22 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
 
     /* If the caller asked for the body, strip headers in-place. */
     if (resp_buf && buf_len > 0) {
-        char *body = strstr(rbuf, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            size_t body_len = (size_t)(rbuf + total - body);
-            memmove(rbuf, body, body_len + 1);  /* +1 to copy NUL */
+        int off = rc_http_body_offset(rbuf, (size_t)total);
+        if (off >= 0) {
+            size_t body_len = (size_t)total - (size_t)off;
+            memmove(rbuf, rbuf + off, body_len);
+            rbuf[body_len] = '\0';
         } else {
+            /*
+             * No header/body separator in any accepted framing.  Loud and
+             * unconditional: the caller sees an empty body and cannot tell
+             * this apart from a camera that genuinely sent none, so the only
+             * place the difference can be recorded is here.  The escaped
+             * prefix is what identifies the framing of a camera we have not
+             * seen before, and it is bounded so a wedged camera cannot flood
+             * the ring.
+             */
+            log_framing_sample(rbuf, total);
             rbuf[0] = '\0';
         }
     }

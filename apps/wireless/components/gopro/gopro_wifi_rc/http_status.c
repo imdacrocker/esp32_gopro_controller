@@ -168,11 +168,12 @@ static void poll_slot(int slot)
      * how an unrecognised generation's surface gets identified.  Once per
      * camera, not once per poll — see the cadence note at the top of the file.
      */
-    if (!atomic_exchange(&ctx->tele_body_logged, true)) {
+    if (len > 0u && !atomic_exchange(&ctx->tele_body_logged, true)) {
         ESP_LOGI(TAG, "slot %d: first gpControl status (%u bytes): %s",
                  slot, (unsigned)len, body);
     } else {
-        ESP_LOGD(TAG, "slot %d: status poll OK (%u bytes)",
+        /* Not "OK": an empty body is a failure, handled below. */
+        ESP_LOGD(TAG, "slot %d: status poll → 200, %u body bytes",
                  slot, (unsigned)len);
     }
 
@@ -217,8 +218,23 @@ static void poll_slot(int slot)
      * re-arms the warning, so a camera that starts failing again says so.
      */
     if (pr != GPCONTROL_PARSE_OK) {
-        const char *why = (pr == GPCONTROL_PARSE_NO_STATUS)
-                              ? "no \"status\" object" : "not valid JSON";
+        const char *why;
+        if (len == 0u) {
+            /*
+             * Distinguished because it almost never means what the other two
+             * mean.  A 200 with nothing in it is not the camera declining to
+             * report; the likeliest cause by far is rc_http_get failing to
+             * find the end of the headers and discarding the payload, which it
+             * WARNs about with a sample of the framing.  Calling that "not
+             * valid JSON" blames the camera for our own parsing, which is
+             * exactly the wrong place to send whoever reads the log.
+             */
+            why = "HTTP 200 with an empty body";
+        } else if (pr == GPCONTROL_PARSE_NO_STATUS) {
+            why = "no \"status\" object";
+        } else {
+            why = "not valid JSON";
+        }
         if (!atomic_exchange(&ctx->tele_parse_failed, true)) {
             ESP_LOGW(TAG, "slot %d: status body unusable (%s) — telemetry unknown",
                      slot, why);
