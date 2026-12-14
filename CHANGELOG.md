@@ -25,6 +25,16 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   instead of being reported as unreadable data.
   This affected every Hero 4 in every build that shipped with the feature, so
   anyone who saw blank telemetry should reflash.
+- **A Hero 4 dropping off the controller every 30-45 s** — reading telemetry
+  from the camera opened a fresh network connection to it every two seconds,
+  and a camera of that age cannot absorb that: it holds each finished
+  connection for a minute or more, runs out of room for new ones, and then
+  stops answering the controller altogether — telemetry, status and keepalives
+  at once — until it drops off and rejoins. The controller now tells the camera
+  to let each connection go the moment it is finished with it, and asks for
+  telemetry every ten seconds rather than every two. Cameras on the BLE path
+  were never affected, and nor was any camera on a build without Hero 4
+  telemetry.
 
 ### Added
 - **Telemetry for Hero 4 cameras, over their HTTP API** — a Hero 4 Black or

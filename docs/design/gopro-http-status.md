@@ -197,8 +197,8 @@ This was 2 s in the first cut, chosen on no evidence. Unlike the BLE path,
 which polls over one standing connection, every wake here is a fresh TCP
 connect-and-close against a camera that may be a decade old, and each leaves a
 TIME_WAIT behind on the camera. 10 s cuts that rate fivefold and costs the
-telemetry nothing. See §8.1 for what prompted it — and for why it is a
-reduction in pressure rather than a fix.
+telemetry nothing. §8.1 is what prompted it: at 2 s this poll was knocking a
+Hero 4 off the AP within 30–45 s of every promote.
 
 A wake with nothing eligible costs one bounded scan and no network traffic,
 which is the common case — most installs run cameras this predicate excludes.
@@ -303,7 +303,7 @@ Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
    at all — the predicate excludes it, and a GET there would burn the full TCP
    SYN-retry window for nothing.
 
-### 8.1 Open: a Hero 4 that drops off every 30–45 s
+### 8.1 A Hero 4 that drops off every 30–45 s
 
 On the same bring-up, the camera repeatedly went dead while **staying
 associated** to the AP: its gpControl server began answering SYN with RST
@@ -313,39 +313,65 @@ cleanly — ready at 256 s, dead at 277 s; ready at 326 s, dead at 366 s — eac
 ending in `camera unresponsive — demoted to PROBING` and a re-association
 about 40 s later.
 
-What the log does establish:
+**The poll causes it.** The log alone could not show that: there is no control
+period in it, because the poll starts the moment `cv` identifies the model, so
+every ready window was also a polled window. The control came from the person
+running the camera — the same Hero 4 was solid on the build before this feature
+existed. Nothing else in that commit touches the camera.
 
-- **The AP's inactivity disassociation is a symptom, not the cause.** The
+The rest of what the log settles, which narrows the mechanism:
+
+- **The AP's inactivity eviction is a symptom, not the cause.** The
   `wifi:inactive timer … leave, reason = 4` events sit at the *end* of a dead
   window, roughly 60 s after the camera stopped transmitting. The camera goes
   quiet first; our AP then evicts a station it has heard nothing from.
 - **The poll was not failing when the camera died.** In the second window the
   camera served 19 consecutive 200s and kept acking keepalives throughout,
   then stopped both at once between one poll and the next.
-- **It is not the parse failure.** That path touches no sockets.
+- **It is not the parse failure** (§8): that path touches no sockets.
 
-What it does **not** establish is whether the poll causes it. There is no
-control period in the capture: the poll begins as soon as `cv` identifies the
-model, so every ready window was also a polled window. Two mechanisms remain
-open, and nothing in the log separates them:
+So the damage is done by the only thing the poll does to the camera that
+nothing else does: **open a TCP connection to it, on a timer, for ever.**
 
-- Camera-side resource exhaustion. A fresh TCP connect every 2 s leaves a
-  TIME_WAIT per poll on a 2014 camera whose PCB pool is likely single-digit;
-  once exhausted, new SYNs get RST, which is precisely the observed symptom. It
-  would also explain the HTTP server and the UDP responder failing together, if
-  both are serviced by one network task. Against it: the two windows died after
-  9 and 19 polls, which is not the repeatable count this predicts.
-- A camera-side fault independent of us. Hero 4 Smart-Remote sessions are
-  reported flaky in the field, and the third window never came back at all
-  despite no poll ever running in it.
+#### Why the connection itself is the problem
 
-**The decisive test needs no new code:** flash `1aa20ec` (the commit before
-this feature) and leave the same camera paired. If it still drops every
-30–45 s, the poll is exonerated and this belongs to the RC connection
-lifecycle, not here. Until someone runs it, the 10 s cadence in §7.2 is a
-reduction in pressure on the leading hypothesis and nothing more — it should
-not be mistaken for a fix, and this section should not be deleted when the
-telemetry starts working.
+We speak HTTP/1.0, so the camera closes the connection once it has sent its
+response. That makes the **camera** the active closer, and the active closer is
+the side that holds `TIME_WAIT` — for 2×MSL, typically 60–120 s on an embedded
+stack. At the original 2 s cadence the camera was being asked to hold 30–60
+dead control blocks at once, against a pool that on this class of device is
+usually single digits. Exhausting it produces exactly the observed signature:
+SYN answered with RST, and a network task wedged badly enough to take the UDP
+responder down with it.
+
+Two changes, which between them are the fix:
+
+- **`SO_LINGER` with a zero timeout on the poll socket** (`command.c`), so our
+  `close()` sends an RST and the camera's control block is destroyed on the
+  spot instead of being parked. This is the one that addresses the mechanism
+  rather than the rate, and it helps under every candidate mechanism, not just
+  this one: any per-connection state the camera holds past close is released
+  sooner by an abort than by a graceful close. Needs `CONFIG_LWIP_SO_LINGER`,
+  now set in the app's `sdkconfig.defaults`.
+- **10 s instead of 2 s** (§7.2), which cuts the connection rate fivefold and
+  costs the telemetry nothing.
+
+#### What is still not proven
+
+That `TIME_WAIT` exhaustion specifically is the mechanism. It fits the
+signature, and it is the reason the fix takes the shape it does, but the
+camera's socket budget is not observable from our side. Against it: the two
+windows died after 9 and 19 polls, where a fixed pool predicts a repeatable
+count. Alternatives that the same fix also addresses — a per-connection leak in
+the camera's server, or a cap on concurrent connections it never releases —
+cannot be told apart from outside.
+
+If a Hero 4 still drops with both changes in, the mechanism is not connection
+state and the next step is to stop opening connections at all: one standing
+HTTP/1.1 keep-alive connection per camera, re-established only on failure.
+That is a larger change with its own risk (a held-open socket is itself a
+resource on the camera, and the Hero 4's server may not honour keep-alive),
+which is why it is not the first attempt.
 
 ## 9. Deferred
 

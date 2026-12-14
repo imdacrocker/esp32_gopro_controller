@@ -43,6 +43,13 @@ CONFIG_LWIP_MAX_SOCKETS=17
 # tcpip_thread stack — default 3072 is too shallow under concurrent httpd+BLE load
 CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=5120
 
+# SO_LINGER, so rc_http_get can close the gpControl poll socket with an RST
+# instead of a FIN.  In HTTP/1.0 the CAMERA closes first, which leaves the
+# TIME_WAIT on the camera, not on us — a decade-old GoPro polled on a timer
+# accumulates them until its socket pool is gone.  See
+# docs/design/gopro-http-status.md §8.1.
+CONFIG_LWIP_SO_LINGER=y
+
 # Web UI server
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 

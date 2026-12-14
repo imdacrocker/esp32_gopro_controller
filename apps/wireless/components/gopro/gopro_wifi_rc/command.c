@@ -99,6 +99,35 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
         return -1;
     }
 
+    /*
+     * Close this socket with an RST rather than a FIN.
+     *
+     * We speak HTTP/1.0, so the CAMERA closes the connection when it has sent
+     * its response — which makes the camera the active closer, and leaves the
+     * TIME_WAIT on the camera rather than on us.  A GoPro from 2014 polled on
+     * a timer accumulates one per poll and holds each for its stack's 2×MSL;
+     * when that outruns its socket pool, new SYNs are answered with RST and
+     * its UDP responder stops with them.  Observed on a Hero 4 Silver: dead
+     * within 30-45 s of every promote, and solid on the build before this
+     * telemetry poll existed (§8.1 of the design doc has the evidence).
+     *
+     * SO_LINGER with a zero timeout makes close() abort instead, so the
+     * camera's PCB is destroyed on the spot and nothing is held.  Safe at
+     * every close() below: we are done reading in all of them, either at EOF
+     * or because we have all we can hold, so an RST discards nothing we
+     * wanted.  Set here, once, so every exit path gets it — including the
+     * timeout paths, where releasing the camera's socket early matters most.
+     *
+     * Needs CONFIG_LWIP_SO_LINGER, set in the app's sdkconfig.defaults.  A
+     * failure here is not fatal: it costs politeness, not correctness, so it
+     * is logged at DEBUG and the request proceeds.
+     */
+    struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+    if (setsockopt(sock, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) != 0) {
+        ESP_LOGD(TAG, "  └ SO_LINGER unavailable: errno=%d — close will FIN, "
+                      "leaving a TIME_WAIT on the camera", errno);
+    }
+
     /* Non-blocking connect + select-based timeout.
      *
      * ESP-IDF lwIP's blocking connect() does NOT honor SO_SNDTIMEO — observed

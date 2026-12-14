@@ -165,11 +165,13 @@ static const uint8_t RC_PKT_CV[13] = {
  * the camera.  10 s cuts that rate fivefold at no cost to the telemetry, so
  * whatever the camera's socket budget is, we are much further inside it.
  *
- * To be clear about what this is NOT: a Hero 4 has been observed dropping off
- * the AP every 30-45 s while being polled (both its HTTP server and its UDP
- * responder stop while it stays associated).  Nothing establishes the poll as
- * the cause — see docs/design/gopro-http-status.md §8.1 — and this change is a
- * reduction in pressure, not a fix for that.
+ * This is half of a fix, not a tuning preference.  At 2 s this poll knocked a
+ * Hero 4 Silver off the AP within 30-45 s of every promote — its HTTP server
+ * answering SYN with RST and its UDP responder stopping with it, while the
+ * station stayed associated — and the same camera was solid on the build
+ * before the poll existed.  The other half is the SO_LINGER abort in
+ * rc_http_get, which is what stops the camera holding the connection state at
+ * all; see docs/design/gopro-http-status.md §8.1.
  */
 #define RC_HTTP_STATUS_POLL_INTERVAL_MS  10000
 
