@@ -66,11 +66,11 @@ Both objects are keyed by **decimal strings**, not integers — `"35"`, not `35`
 
 | ID | Meaning | Encoding | Maps to | Confidence |
 |---|---|---|---|---|
-| 1 | internal battery present | 0 = none, 1 = present | gates both battery fields | documented |
-| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | documented; only `0` seen on hardware so far, and that from a camera with no battery in it (§8) |
+| 1 | internal battery present | 0 = none, 1 = present | gates both battery fields | **documented but does not work** on a Hero 4 — reports `1` with the battery physically removed (§8) |
+| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | documented; only `0` seen on hardware, from a flat battery and from no battery alike (§8) |
 | 6 | `system_hot` | 0/1 | `overheating` | **confirmed** — named only in the Hero 5 docs, but present in a Hero 4 Black capture (§8) |
-| 33 | SD card | 0 = inserted, 2 = no card | `sd_state` | **confirmed** for `2` — see §3.2 and §8 |
-| 35 | remaining video time | seconds at current preset | `rec_min_remaining` | **still inferred** — the Hero 4 docs state no unit, and the capture was taken with no card in, so the value was 0 |
+| 33 | SD card | 0 = inserted, 2 = no card | `sd_state` | **confirmed, both values** — see §3.2 and §8 |
+| 35 | remaining video time | seconds at current preset | `rec_min_remaining` | **confirmed seconds** — §8 has the arithmetic |
 | 70 | internal battery percentage | 0–100 | `batt_pct` | documented, **Hero 5 and newer only** — confirmed absent on Hero 4 Black (§8) |
 
 Everything else in the object is ignored. A key that is absent leaves its field
@@ -90,9 +90,7 @@ Worth stating because they look like coincidences and are load-bearing:
   unchanged. Cross-checked against the Hero 4 sample: 7523 s is 125 minutes,
   consistent with status 54's ~30 GB free at a 1080p preset.
 
-Status 33's `2` is now confirmed against a Hero 4 Black; status 35's unit is
-not, because the only capture so far was taken with no card in the camera. §8
-has both.
+Both are now confirmed against a Hero 4 Black. §8 has the captures.
 
 ## 4. Model coverage
 
@@ -293,53 +291,64 @@ body after a 200 as exactly that rather than as "not valid JSON", since blaming
 the camera for our own parsing is what sent the first investigation in the
 wrong direction.
 
-#### What the first readable payload showed
+#### What the readable payloads showed
 
-Captured over USB from a Hero 4 Black, 944 bytes, parsed and cached on the
-first poll after boot:
+Two captures over USB from a Hero 4 Black, both parsed and cached on the first
+poll after boot. The pair is more useful than either alone, because the only
+difference between them is the battery and the card.
 
-```json
-{"status":{"1":1,"2":0,"3":0,"4":0,"6":0,"8":0,…,"33":2,"34":0,"35":0,
-           "54":0,"55":1,"56":0,"57":551215,…,"67":0},
- "settings":{"1":0,"2":9,…,"82":0}}
-```
+| Status | Battery in (flat), no card | **Battery removed**, 32 GB card in |
+|---|---|---|
+| 1 `battery_present` | `1` | **`1`** |
+| 2 `battery_level` | `0` | **`0`** |
+| 6 `system_hot` | `0` | `0` |
+| 33 `sd_status` | `2` | **`0`** |
+| 34 photos left | `0` | `4306` |
+| 35 video left | `0` | `7217` |
+| 54 kB free | `0` | `28655488` |
+| 70 battery % | *absent* | *absent* |
 
-- **Status 6 is present on a Hero 4 Black**, which was an inference from the
-  Hero 5 documentation and is now a fact.
-- **Status 70 is absent**, confirming a Hero 4 has no battery percentage and
-  that §6's whole argument was necessary rather than theoretical.
-- **Status 33 is `2` and maps to `CAMERA_SD_REMOVED`.** Statuses 34, 35 and 54
-  are all `0` alongside it — no photos left, no seconds left, no kB free —
-  which is a consistent "no card inserted" and is the state the camera was in.
-- **Status 2 is `0`, and this proves nothing about the 0–3 range.** The camera
-  had **no battery installed**, running instead from a Hero 4 BacPac power
-  adapter with no USB attached. Status 1 nevertheless reported a battery
-  present, and statuses 3 and 4 — `external_battery_present` / `_level`, the
-  closest thing to an external-power signal on this surface (§9) — were both
-  `0`, so the BacPac is invisible in the status object. Zero bars is stored as
-  a real zero, because only `0xFF` means unknown, but what the camera meant by
-  it here was "no battery", not "a battery at its lowest bucket".
+**Status 1 does not work on a Hero 4.** It reports a battery present with the
+battery physically removed. The parser uses it to gate the battery fields, and
+on this camera that gate can never fire — so it is dead code here, kept only
+because it is correct if a camera ever does report `0`. Statuses 3 and 4
+(`external_battery_present` / `_level`, §9) read `0` throughout, so the BacPac
+supplying power is invisible too.
 
-  **A battery-less, externally powered Hero 4 is indistinguishable from a
-  nearly-flat one** on this surface. That is a property of the camera, not of
-  the parser, and it has a consequence worth stating plainly: byte 6 reads `0`
-  and the camera card paints a low-battery warning, permanently, for a camera
-  that is not low on anything. For a permanent install — where running without
-  a battery is a reasonable choice, since there is no cell to swell or fail in
-  heat — that is a false alarm on exactly the configuration this feature exists
-  to serve. Reading `0` as an alarm is a decision taken in `app.js`, not
-  something the camera asked for, and it is the open question here.
-- The response is ~944 bytes of body against a 1122-byte transfer, so the head
-  is ~178 bytes. `RC_HTTP_STATUS_BUF_BYTES` at 8192 has ample margin.
+The consequence is not cosmetic: **a battery-less Hero 4 and one with a dead
+battery produce byte-for-byte identical telemetry.** Both report present with
+zero bars, so byte 6 reads `0` and the camera card paints a low-battery warning
+either way. For a permanent install — where running without a battery is a
+reasonable choice, since there is no cell to swell or fail in engine-bay heat —
+that is a false alarm on exactly the configuration this feature exists to
+serve, and nothing on this surface can tell the two apart. Reading `0` as an
+alarm is a decision in `app.js`, not something the camera asked for.
+
+**Status 35 is seconds.** Confirmed by arithmetic rather than assertion:
+`7217` with `28655488` kB free. As seconds that is 120 minutes; the same card
+holds roughly 130 minutes at a 1080p30 bitrate, so the two agree. As minutes it
+would be 120 hours, which would need about 1.3 TB on a 32 GB card. So
+`telemetry_minutes_from_seconds()` applies unchanged and reports 120 minutes,
+and §3.2's inference holds — the user-visible number is right rather than out
+by 60×.
+
+**Status 33 is confirmed at both ends**: `0` with a card in maps to
+`CAMERA_SD_OK`, `2` with the card out to `CAMERA_SD_REMOVED`, exactly as
+`telemetry_sd_state_from_gopro()` already assumed. Status 54's unit is kB, also
+confirmed: 28655488 kB is 28.7 GB, which is what a 32 GB card reports free when
+empty.
+
+**Status 70 is absent in both**, so a Hero 4 really has no battery percentage
+and §6's argument for a bars field was necessary rather than theoretical.
 
 Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
 
-1. **A card and a battery in the camera.** Every capture so far was taken with
-   neither: no SD card, which pins status 33's `2` but leaves 34, 35 and 54
-   reading `0`; and no battery, which leaves status 2 reading `0` and its
-   0–3 range untested. One capture with both fitted settles the two encodings
-   that drive user-visible numbers. This is the gating item.
-2. Against a capture with a card in, confirm the three inferred encodings in §3.1: status
+1. **A charged battery in the camera.** Status 2 has only ever been seen at
+   `0`, from a flat battery and from no battery alike, so the 0–3 range and the
+   `4 = charging` sentinel in §6.1 are both still untested. A charged cell is
+   the one capture that would settle them — and would also say whether the `0`
+   seen so far was the battery or the camera.
+2. Against a capture with a charged battery, confirm the three inferred encodings in §3.1: status
    2's bar values and its `4 = charging` sentinel; status 33's `0 = inserted` /
    `2 = no card`; and that status 35 is **seconds** — cross-check the reported
    minutes against the camera's own on-screen remaining time.

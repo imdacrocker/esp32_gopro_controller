@@ -23,8 +23,10 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   works whether or not the empty line is there. A reply it still cannot make
   sense of is logged with a sample of what arrived, and a reply that really is
   empty now says so instead of being reported as unreadable data.
-  Confirmed against a Hero 4 Black over USB: 944 bytes of camera data, read and
-  reported on the first attempt after boot.
+  Confirmed against a Hero 4 Black over USB: ~950 bytes of camera data, read and
+  reported on the first attempt after boot, with remaining recording time
+  cross-checked against the free space on the card to make sure the figure is
+  minutes and not something sixty times out.
   This affected every Hero 4 in every build that shipped with the feature, so
   anyone who saw blank telemetry should reflash.
 - **A Hero 4 dropping off the controller every 30-45 s** — reading telemetry
