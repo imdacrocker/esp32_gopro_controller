@@ -67,7 +67,7 @@ Both objects are keyed by **decimal strings**, not integers — `"35"`, not `35`
 | ID | Meaning | Encoding | Maps to | Confidence |
 |---|---|---|---|---|
 | 1 | internal battery present | 0 = none, 1 = present | gates both battery fields | **documented but does not work** on a Hero 4 — reports `1` with the battery physically removed (§8) |
-| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | documented; only `0` seen on hardware, from a flat battery and from no battery alike (§8) |
+| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | **range confirmed** — `2` of 3 read from a charged Hero 4 Black (§8); `4 = charging` still untested |
 | 6 | `system_hot` | 0/1 | `overheating` | **confirmed** — named only in the Hero 5 docs, but present in a Hero 4 Black capture (§8) |
 | 33 | SD card | 0 = inserted, 2 = no card | `sd_state` | **confirmed, both values** — see §3.2 and §8 |
 | 35 | remaining video time | seconds at current preset | `rec_min_remaining` | **confirmed seconds** — §8 has the arithmetic |
@@ -343,11 +343,11 @@ and §6's argument for a bars field was necessary rather than theoretical.
 
 Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
 
-1. **A charged battery in the camera.** Status 2 has only ever been seen at
-   `0`, from a flat battery and from no battery alike, so the 0–3 range and the
-   `4 = charging` sentinel in §6.1 are both still untested. A charged cell is
-   the one capture that would settle them — and would also say whether the `0`
-   seen so far was the battery or the camera.
+1. **The charging sentinel (§6.1).** Status 2 reporting `4`, and `batt_bars`
+   going to its sentinel while `charging` asserts, is the one documented
+   behaviour most likely to be mistaken for a dropout in the field, and it is
+   the last encoding untested. It needs USB power attached — see the warning
+   under "A camera-side lock-up" below before trying it.
 2. Against a capture with a charged battery, confirm the three inferred encodings in §3.1: status
    2's bar values and its `4 = charging` sentinel; status 33's `0 = inserted` /
    `2 = no card`; and that status 35 is **seconds** — cross-check the reported
@@ -366,6 +366,46 @@ Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:Sti
 8. **Negative check.** A Hero 3-class camera on the same AP must issue no HTTP
    at all — the predicate excludes it, and a GET there would burn the full TCP
    SYN-retry window for nothing.
+
+#### End to end, on a Hero 4 Black
+
+With a charged battery, a card in and USB detached, `/api/paired-cameras`
+reports the camera as the feature intended:
+
+```json
+"telemetry": { "battery_pct": null, "battery_bars": 2, "charging": false,
+               "overheating": false, "sd_state": "ok",
+               "minutes_remaining": 120 }
+```
+
+That settles two things at once. **Status 2's 0–3 range is confirmed** — `2` is a
+real mid-level reading, so the `0` seen in both earlier captures was the
+battery, not the camera. And `minutes_remaining: 120` agrees with the `7217`
+seconds arithmetic above at the API layer, not just in the parser.
+
+`battery_pct` staying `null` beside a populated `battery_bars` is the whole
+point of §6 working as designed: no percentage is invented, and the card shows
+`2/3`.
+
+#### A camera-side lock-up, for the record
+
+During bring-up the camera stopped powering on: it answered a WoL burst within
+20–140 ms, went silent for ~6 s, was demoted to PROBING, and cycled that way
+every ~15 s indefinitely — a radio answering from standby without the camera
+booting. It could not be powered on by hand either, and only pulling power
+cleared it. **Not a controller fault**: `connection.c` and `udp.c` have not
+changed except for one `rc_telemetry_reset()` call in the *disconnect* handler,
+WoL was firing correctly throughout (every 2 s, 5-packet bursts, right IP and
+MAC), and there is no power-on opcode to be missing. USB power was attached at
+the time, which is the suspected trigger and the reason the charging test in
+§8 carries a warning.
+
+Worth recording because the symptom reads exactly like a reconnect regression,
+and because it explains an observation that otherwise looks like a telemetry
+bug: `cam_core_get_telemetry` gates live fields on `ready`, so while the camera
+flapped, the API returned all-`null` telemetry even though the parse was
+working. Blank telemetry on a flapping camera is the readiness gate doing its
+job, not the parser failing.
 
 ### 8.1 A Hero 4 that drops off every 30–45 s
 
