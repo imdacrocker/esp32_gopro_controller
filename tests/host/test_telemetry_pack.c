@@ -172,6 +172,28 @@ void test_null_telemetry_still_yields_wellformed_frame(void)
     TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_UNKNOWN, out[6]);
 }
 
+/*
+ * The exact payload the post-shutdown all-off burst puts on the wire
+ * (docs/design/shutdown.md §6.3).  can_manager builds it with precisely this
+ * call, so pin every byte: a last-value observer holds this frame as its final
+ * reading for the rest of the session.
+ */
+void test_all_off_burst_payload(void)
+{
+    uint8_t out[8];
+    memset(out, 0xAA, sizeof(out));
+
+    telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, out);
+
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x00u, out[1]);                    /* no flags set */
+    TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_SD_UNKNOWN, out[2]);
+    TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_CAN_STATE_DISCONNECTED, out[3]);
+    TEST_ASSERT_EQUAL_HEX16(CAMERA_REC_MIN_UNKNOWN, minutes_le(out));
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_UNKNOWN, out[6]);
+    TEST_ASSERT_EQUAL_HEX8(0x00u, out[7]);
+}
+
 /* ---- The contract that matters: unknown is not zero ---------------------- */
 
 void test_zero_is_distinct_from_unknown(void)
@@ -445,6 +467,7 @@ int main(void)
     RUN_TEST(test_sd_remap_output_always_fits_one_byte);
     RUN_TEST(test_all_unknown_packs_sentinels);
     RUN_TEST(test_null_telemetry_still_yields_wellformed_frame);
+    RUN_TEST(test_all_off_burst_payload);
     RUN_TEST(test_zero_is_distinct_from_unknown);
     RUN_TEST(test_battery_full_range_passes_through);
     RUN_TEST(test_each_flag_bit_in_isolation);

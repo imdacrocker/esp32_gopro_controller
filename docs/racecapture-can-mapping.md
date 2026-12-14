@@ -207,7 +207,40 @@ Which cameras report telemetry:
 
 ---
 
-## 5. Checking it on the bench
+## 5. After a shutdown
+
+When the controller shuts down (the web UI's SHUTDOWN button, or a `0x603`
+frame), it does **not** simply stop transmitting. On reaching shutdown-complete
+it sends **five all-off ticks — about one second — and then goes quiet:**
+
+- `0x601`: all four bytes `1` (disconnected).
+- Every telemetry frame: the all-unknown encoding — battery `255`, bars `255`,
+  SD `0`, minutes `65535`, recording state `1`.
+
+Those values are fixed, not a final reading of the cameras.
+
+This matters because **a RaceCapture CAN channel holds its last received
+value.** Without the burst, every channel would freeze on whatever the last
+live frame happened to carry — and that frame was not reliably "all off", so a
+camera that had been switched off could keep reading as connected or even
+recording, differently from one shutdown to the next. Nothing synchronises a
+camera's teardown with the 5 Hz transmit tick, and a camera whose shutdown step
+times out can be left reading *recording*.
+
+The burst repeats because a frame can be dropped if the bus is busy at that
+moment; five gives it margin.
+
+**If you want the shutdown itself to show up as a dropout** rather than as
+"all cameras off", set a per-channel stale timeout (RaceCapture's "Stale
+Value"/timeout setting) on these channels — a couple of seconds is plenty
+against a 5 Hz cadence. The silence after the burst is permanent until the
+controller is rebooted, so the channels will go stale and stay stale. Both
+behaviours are correct; the burst just means you get a sensible reading
+whether or not you configured one.
+
+---
+
+## 6. Checking it on the bench
 
 If no telemetry appears at all, check in this order:
 

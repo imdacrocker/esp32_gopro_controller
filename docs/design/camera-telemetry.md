@@ -1205,11 +1205,21 @@ duplication in §6.6 incapable of drifting.
 Both existing guards must cover every frame:
 
 - `if (!s_can_tx_enabled) return;` — the bus-off gate.
-- `if (shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE) return;` —
-  [`shutdown.md`](shutdown.md) §6.3 makes CAN silence the shutdown indicator.
-  All telemetry frames must go silent with `cam_status`, or a RaceCapture
-  watching the telemetry block would see the controller as alive after
-  shutdown.
+- The shutdown-complete check. All telemetry frames must stop with
+  `cam_status`, or a RaceCapture watching the telemetry block would see the
+  controller as alive after shutdown.
+
+  **Revised after this design shipped.** This originally read
+  `if (shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE) return;`,
+  on the grounds that [`shutdown.md`](shutdown.md) §6.3 makes CAN silence the
+  shutdown indicator. Going straight to silence turned out to freeze every
+  channel on its last received value — a battery reading 2 bars forever on a
+  camera that is switched off. Reaching `COMPLETE` now transmits a short
+  all-off burst first, each telemetry frame packed as
+  `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)`, and
+  *then* goes quiet. See the rewritten `shutdown.md` §6.3 for why. The
+  structural point above is unchanged: both guards still sit at the top of
+  the callback and cover every frame.
 
 Both guards sit at the top of the callback and precede the loop, so this falls
 out naturally — but it is worth an explicit review check, because a `return`
@@ -1502,7 +1512,7 @@ Per §10.2. Ships in this release — not optional.
 | Response fragments across ATT notifications | Reassembled by `query.c`'s existing per-slot, per-channel GPBS reassembly. Expected at default MTU now (§7.1). |
 | Band query in flight when a periodic response arrives | Disjoint — `band_bridge_signal` only fires on `id == 0x4C`, never requested by the periodic poll (§7.4). |
 | Bus enters BUS_OFF | All frames suppressed by the existing `s_can_tx_enabled` gate; resumed together. |
-| `SHUTDOWN_STATE_COMPLETE` | All frames go silent together, preserving the CAN-silence shutdown indicator. |
+| `SHUTDOWN_STATE_COMPLETE` | All frames carry the all-off encoding for a 5-tick burst, then go silent together — last-value consumers settle on "off", and the CAN-silence indicator still follows ([`shutdown.md`](shutdown.md) §6.3). |
 | `SHUTTING_DOWN` (not yet complete) | Frames continue, showing slots transitioning as cameras are slept. Matches existing `cam_status` behaviour. |
 | `/api/paired-cameras` row grows past `BUF_SIZE` | Existing handler breaks out of the loop on truncation, dropping later cameras. Budget re-checked in §10.2. |
 | USB slot, or an RC slot whose model is not gpControl-capable | All-unknown, latch clear. The USB driver leaves `get_telemetry` NULL; the RC driver implements it but its cache stays at the unknown encoding for a camera it never polls ([`gopro-http-status.md`](gopro-http-status.md) §4). |
