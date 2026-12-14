@@ -14,6 +14,7 @@ The five CAN channels are user-configurable from the web UI (per channel `(ide, 
 - **Shutdown request (default `0x603`)**: On every received frame where byte 0 is non-zero, fire the `on_shutdown_request` callback. Idempotent — repeated frames during `SHUTTING_DOWN`/`SHUTDOWN_COMPLETE` are de-duped by the shutdown_manager. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md).
 - **Camera telemetry TX (default base `0x610`)**: Transmit one 8-byte telemetry frame per camera slot at 5 Hz, at `base + (N−1)`. Values read from `cam_core_get_telemetry()` and packed by `telemetry_pack_camera()`. See [`docs/design/camera-telemetry.md`](../../docs/design/camera-telemetry.md).
 - **Camera status TX (default `0x601`)**: Transmit camera states for all 4 slots at 5 Hz via a periodic `esp_timer`. Slot values read from `cam_core_get_can_state()`. The TX header's `ide` flag follows the configured channel — extended-ID configurations transmit 29-bit frames.
+- **All-off burst at shutdown**: On reaching `SHUTDOWN_STATE_COMPLETE`, the TX timer transmits `CAN_SHUTDOWN_ALL_OFF_TICKS` (5) ticks of **fixed all-off frames** — every `0x601` byte `CAMERA_CAN_STATE_DISCONNECTED`, every telemetry frame `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)` — and only then goes silent. Going straight to silence froze a last-value consumer such as RaceCapture on whatever the final live frame carried, which was not reliably "all off". The decision logic is the pure `shutdown_tx_burst.c`; it sits below the bus-off gate so suppressed ticks cannot consume the burst, and it is edge-triggered so repeated shutdown requests do not re-arm it. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md) §6.3.
 - **Per-channel ID configuration**: Boot-time-frozen `s_channels[CAN_CH_COUNT]` array loaded from NVS, with defaults substituted for missing keys. `can_manager_set_channel()` only writes NVS; the running dispatch table and TX header are not mutated mid-session, so changes apply only after reboot.
 - **Bitrate**: Persist a CAN bitrate in NVS, loaded at init, applied to the TWAI driver. Allowed values: 50k / 100k / 125k / 250k / 500k / 1M bps. Applies on next boot.
 - **Timezone offset**: Persist a UTC-to-local hour offset in NVS, loaded at init, applied when setting camera date/time.
@@ -38,6 +39,7 @@ REQUIRES: cam_core, shutdown_manager, esp_driver_twai, esp_timer, freertos, nvs_
 |------|---------------|
 | `include/can_manager.h` | Public API: types, callback typedefs, init, state queries, bitrate + channel config, timezone offset, manual UTC entry |
 | `can_manager.c` | TWAI node setup, ISR RX callback, RX task with 4-entry channel-lookup dispatch, TX timer, watchdog, UTC anchor + system-clock sync, NVS persistence (tz offset, last UTC, bitrate, per-channel IDs) |
+| `shutdown_tx_burst.c` / `include/shutdown_tx_burst.h` | What a TX tick should carry (live / all-off / nothing) given shutdown state. Pure logic, no ESP-IDF — host-tested by `tests/host/test_shutdown_tx_burst.c` |
 
 ---
 
@@ -124,6 +126,16 @@ All five CAN channels are independently configurable as Standard 11-bit or Exten
 | `0x610`–`0x613` std | ESP32 → RaceCapture | Per-camera telemetry, one 8-byte frame per slot at `base + (N−1)`, transmitted at 5 Hz. See below. | `CAN_CH_CAM_TELEMETRY_BASE` |
 
 Ready-made channel definitions for the telemetry block — byte offsets, widths, endianness, enum values and the flag bits — are in [`docs/racecapture-can-mapping.md`](../../docs/racecapture-can-mapping.md).
+
+**Both TX channels stop after shutdown, but not abruptly.** On reaching
+`SHUTDOWN_STATE_COMPLETE` the timer sends 5 ticks (≈ 1 s) of fixed all-off
+frames — `0x601` all `DISCONNECTED`, telemetry all-unknown — and then the bus
+goes quiet for good. A consumer that holds each channel at its last received
+value therefore settles on "everything off"; a consumer with a per-channel
+stale timeout still sees the silence that follows. During `SHUTTING_DOWN` both
+channels carry live state, so slots are seen falling to `DISCONNECTED` as their
+drivers tear down. Bus-off suppresses all frames and resumes them together,
+without spending the burst. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md) §6.3.
 
 RX dispatch matches the full `(id, ide)` tuple — a Standard `0x600` and an Extended `0x600` are distinct frames and reach distinct (or no) handlers. The bitrate is configurable independently; both bitrate and channel IDs apply on next boot.
 

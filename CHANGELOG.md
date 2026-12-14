@@ -97,6 +97,26 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
 ### Fixed
+- **RaceCapture showed stale camera state after a shutdown — a camera that was
+  off could still read as connected, or even recording.** On reaching
+  shutdown-complete the controller simply stopped transmitting, and a
+  RaceCapture CAN channel holds its last received value, so every channel froze
+  on whatever the final frame happened to carry. That frame was not reliably
+  "all off", for two reasons: per-slot teardown is not synchronised to the 5 Hz
+  transmit tick, so the last frame could fire up to 200 ms before the final
+  slots finished; and a slot whose shutdown step failed or timed out can still
+  read *idle* or *recording* when transmission ceases. Which slots were caught
+  varied from one shutdown to the next, which is why it looked intermittent.
+  The per-camera telemetry frames froze the same way, leaving a battery reading
+  two bars on a camera that was switched off.
+  The controller now announces the shutdown instead of just going quiet: on
+  reaching shutdown-complete it transmits five deliberate all-off ticks —
+  every slot *disconnected*, every telemetry field at its unknown sentinel —
+  and only then goes silent. Repeated rather than sent once, because a
+  transmit is dropped rather than queued when the bus is busy and a single
+  final frame can be lost. The silence that follows is unchanged, so a logger
+  configured with a per-channel stale timeout still sees the dropout it treats
+  as the shutdown indicator; both kinds of consumer now end up correct.
 - **Web UI could fail to load as its files grew, reporting a JavaScript syntax
   error.** Static assets were read into a buffer from `malloc()`, which on this
   build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset

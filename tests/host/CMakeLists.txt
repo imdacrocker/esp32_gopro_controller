@@ -45,6 +45,8 @@ set(REPO_ROOT     "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(CAM_CORE_DIR  "${REPO_ROOT}/components/cam_core")
 set(CAM_CORE_INC  "${CAM_CORE_DIR}/include")
 set(CAM_MGR_INC   "${REPO_ROOT}/apps/wireless/components/camera_manager_wireless/include")
+set(CAN_MGR_DIR   "${REPO_ROOT}/components/can_manager")
+set(CAN_MGR_INC   "${CAN_MGR_DIR}/include")
 set(GOPRO_DIR     "${REPO_ROOT}/components/gopro_model")
 set(GOPRO_INC     "${GOPRO_DIR}/include")
 set(OTA_IO_INC    "${REPO_ROOT}/components/ota_io/include")
@@ -59,8 +61,8 @@ enable_testing()
 function(add_host_test name test_src)
     add_executable(${name} ${test_src} ${ARGN})
     target_include_directories(${name} PRIVATE
-        "${CAM_CORE_INC}" "${CAM_MGR_INC}" "${GOPRO_INC}" "${OTA_IO_INC}"
-        "${BLE_CORE_INC}" "${RC_INC}")
+        "${CAM_CORE_INC}" "${CAM_MGR_INC}" "${CAN_MGR_INC}" "${GOPRO_INC}"
+        "${OTA_IO_INC}" "${BLE_CORE_INC}" "${RC_INC}")
     target_link_libraries(${name} PRIVATE unity)
     target_compile_options(${name} PRIVATE -Wall -Wextra)
     add_test(NAME ${name} COMMAND ${name})
@@ -81,6 +83,10 @@ add_host_test(test_reorder_validate
 add_host_test(test_telemetry_pack
     "${CMAKE_CURRENT_SOURCE_DIR}/test_telemetry_pack.c"
     "${CAM_CORE_DIR}/telemetry_pack.c")
+
+add_host_test(test_shutdown_tx_burst
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_shutdown_tx_burst.c"
+    "${CAN_MGR_DIR}/shutdown_tx_burst.c")
 
 add_host_test(test_gatt_write_queue
     "${CMAKE_CURRENT_SOURCE_DIR}/test_gatt_write_queue.c"

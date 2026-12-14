@@ -145,7 +145,7 @@ exposes:
 |---|---|
 | `IDLE` | Normal operation. CAN frames honoured, BLE reconnects active. |
 | `SHUTTING_DOWN` | Per-slot tasks are running. CAN 0x600 dropped. BLE reconnects suppressed. 0x601 still transmitting. Web UI shows spinner. |
-| `SHUTDOWN_COMPLETE` | All slots done. CAN 0x600 still dropped. 0x601 TX stopped. Web UI shows REBOOT button. |
+| `SHUTDOWN_COMPLETE` | All slots done. CAN 0x600 still dropped. TX sends an all-off burst (§6.3) and then stops. Web UI shows REBOOT button. |
 
 The transition `SHUTTING_DOWN → SHUTDOWN_COMPLETE` is driven by a
 per-slot-done counter incremented from each per-slot task on exit (success or
@@ -281,26 +281,86 @@ Reasoning for gating at can_manager rather than camera_manager: keeps the
 and means the existing `auto_control` flag retains its current meaning
 ("user wants manual control via web UI"), unrelated to shutdown.
 
-### 6.3 0x601 TX suppression
+### 6.3 TX behaviour at shutdown: the all-off burst
 
-The 5 Hz 0x601 transmit timer checks state on each tick:
+During `SHUTTING_DOWN` the 5 Hz TX timer keeps transmitting live state, so the
+bus sees slots transition to `DISCONNECTED` as their drivers tear down. On
+reaching `SHUTDOWN_COMPLETE` it transmits a short burst of deliberate all-off
+frames — `CAN_SHUTDOWN_ALL_OFF_TICKS` (5) ticks, ≈ 1 s — and only then goes
+quiet for good.
 
 ```c
-static void send_status_tick(void *arg) {
-    if (shutdown_manager_get_state() == SHUTDOWN_COMPLETE) return;
-    /* ...existing transmit logic... */
+static void tx_timer_cb(void *arg) {
+    if (!s_can_tx_enabled) return;              /* bus-off: transmit nothing */
+
+    static can_shutdown_burst_t s_burst;
+    const can_tx_tick_action_t action = can_shutdown_burst_tick(
+        &s_burst, shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE);
+    if (action == CAN_TX_TICK_SILENT) return;
+    const bool all_off = (action == CAN_TX_TICK_ALL_OFF);
+    /* ...one transmit path, payloads fixed when all_off... */
 }
 ```
 
-During `SHUTTING_DOWN` we keep transmitting so the bus sees slots transition
-to `DISCONNECTED` as their drivers tear down. Once `SHUTDOWN_COMPLETE`, the
-bus goes quiet — the RaceCapture-side observer treats CAN silence on 0x601
-as the shutdown indicator.
+The all-off payloads are **fixed, not read from `cam_core`**: every byte of the
+cam-status frame is `CAMERA_CAN_STATE_DISCONNECTED`, and each telemetry frame
+is `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)` — passing
+`NULL` is the supported way to ask for the canonical absent-slot encoding, so
+the burst needs no wire format of its own.
 
-(We do not actively send a final "all-disconnected" frame at the
-`SHUTTING_DOWN → SHUTDOWN_COMPLETE` boundary; the 5 Hz cadence guarantees
-the vehicle has already seen a frame with the final per-slot states within
-200 ms of teardown.)
+**This revises what this section originally said, which was wrong.** The
+original text waived the final frame outright:
+
+> (We do not actively send a final "all-disconnected" frame at the
+> `SHUTTING_DOWN → SHUTDOWN_COMPLETE` boundary; the 5 Hz cadence guarantees the
+> vehicle has already seen a frame with the final per-slot states within 200 ms
+> of teardown.)
+
+That guarantee does not hold, and the symptom was a test user reporting
+RaceCapture showing a camera that was off as still connected or recording,
+flakey from one shutdown to the next:
+
+1. **Nothing synchronises per-slot teardown with the TX tick.** The last live
+   frame fires up to 200 ms *before* `SHUTDOWN_COMPLETE` and misses any slot
+   that finished after it. Which slots those are varies per shutdown — that is
+   the flakiness.
+2. **A slot's terminal state is not guaranteed to be `DISCONNECTED`.** Per §10,
+   a per-camera step that fails or hits its 5 s deadline still marks the slot
+   done; such a slot can read `IDLE` or `RECORDING` when TX ceases. "The final
+   per-slot states" were never the same thing as "all off".
+3. **Telemetry frames were outside this section's scope entirely.** It was
+   written before the per-camera telemetry block existed (added later, commit
+   `f1f5732`) and reasons only about `0x601`. Those frames freeze too — a
+   battery stuck at 2 bars forever on a camera that is switched off.
+
+The remaining premise — that the observer treats CAN silence on the cam-status
+channel as the shutdown indicator — needs a per-channel stale timeout
+configured in RaceCapture, which cannot be assumed; a channel without one holds
+its last received value indefinitely. Burst-then-quiet serves both kinds of
+consumer: a last-value channel settles on all-off, and a channel with a stale
+timeout still sees the silence that follows. Hence *burst*, not "transmit
+all-off indefinitely".
+
+Why a burst of five rather than one frame: `twai_node_transmit(s_node, frame, 0)`
+is non-blocking and **drops** the frame when the driver's TX queue is full
+(the caller logs and moves on). A single final frame can simply be lost.
+
+Two properties the implementation has to keep, both covered by
+`tests/host/test_shutdown_tx_burst.c`:
+
+- **The burst counts frames put on the wire, not ticks elapsed.** The decision
+  call sits *below* the bus-off gate, so ticks suppressed during bus-off /
+  recovery cannot consume it.
+- **Arming is edge-triggered on entering `SHUTDOWN_COMPLETE`.** Repeated
+  shutdown requests leave the state at `COMPLETE` (§6.1 — they are no-ops) and
+  must not re-arm it, or the bus would never go quiet. A controller that
+  somehow leaves `COMPLETE` and returns does get a fresh burst, and an unspent
+  burst is dropped on leaving, so an all-off frame can never be queued behind
+  live state.
+
+The decision lives in `components/can_manager/shutdown_tx_burst.{c,h}`, kept
+free of ESP-IDF includes so it is testable on the host (§23.2 of the
+camera-manager design).
 
 ---
 
@@ -531,7 +591,8 @@ bounded and only occurs during the operator-triggered shutdown.
    `gopro_wifi_rc` and wire it into the RC driver's vtable.
 5. **can_manager extensions.** Add 0x603 callback type and RX dispatch;
    add `shutdown_manager_is_active()` guard at the 0x600 RX entry; add
-   `state != COMPLETE` check in the 0x601 TX timer. Update
+   the all-off burst then silence on `COMPLETE` in the TX timer (§6.3).
+   Update
    `can_manager/README.md` and the README's 0x6xx ID table.
 6. **ble_core gate.** Add `shutdown_manager_is_active()` check in the
    reconnect-decision function and in `open_gopro_ble`'s on-connect callback.

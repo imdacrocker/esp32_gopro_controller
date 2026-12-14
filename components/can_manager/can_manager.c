@@ -3,7 +3,9 @@
  *
  * Hardware: 1 Mbps, TX=GPIO7, RX=GPIO6, standard 11-bit IDs.
  * Receives:  0x600 (RaceCapture logging command), 0x602 (GPS UTC timestamp).
- * Transmits: 0x601 (camera status) at 5 Hz via esp_timer.
+ * Transmits: 0x601 (camera status) and 0x610..0x613 (per-camera telemetry) at
+ *            5 Hz via esp_timer.  On shutdown-complete those frames carry a
+ *            short all-off burst and then stop (shutdown.md §6.3).
  *
  * RX model: on_rx_done ISR callback reads the frame and enqueues it to a
  * FreeRTOS queue; the RX task (priority 5, core 1) dequeues and processes.
@@ -12,6 +14,7 @@
 #include "can_manager.h"
 #include "cam_core.h"
 #include "shutdown_manager.h"
+#include "shutdown_tx_burst.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_twai.h"
@@ -568,13 +571,45 @@ static void tx_timer_cb(void *arg)
         return;
     }
 
-    /* Once shutdown is complete, stop announcing camera status on the bus.
-     * RaceCapture-side observers treat CAN silence on 0x601 as the shutdown
-     * indicator.  We keep transmitting during SHUTTING_DOWN so the bus sees
-     * the per-slot state transition to DISCONNECTED in real time.
-     * See docs/design/shutdown.md §6.3. */
-    if (shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE) {
+    /*
+     * Decide what this tick carries.  During IDLE and SHUTTING_DOWN it is the
+     * live per-slot state, so the bus sees slots transition to DISCONNECTED
+     * as their drivers tear down.  On reaching SHUTDOWN_COMPLETE the tick
+     * instead carries a deliberate all-off frame, for a handful of ticks, and
+     * then the bus goes quiet for good.
+     *
+     * The burst exists because a last-value observer (RaceCapture holds each
+     * CAN channel at its most recent value) would otherwise freeze on
+     * whatever the final live frame happened to carry, and that frame is not
+     * reliably "all off": teardown is not synchronised to the 5 Hz tick, and
+     * a slot whose shutdown step failed or timed out can still read IDLE or
+     * RECORDING (shutdown.md §10).  Which slots those are varies per
+     * shutdown, which is exactly the flakiness this fixes.
+     *
+     * Burst-then-quiet serves both kinds of observer: last-value consumers
+     * end up on all-off, and anyone who configured a per-channel stale
+     * timeout still sees the silence that follows.  See
+     * docs/design/shutdown.md §6.3.
+     *
+     * The call sits below the bus-off gate on purpose — the burst counts
+     * frames actually put on the wire, not ticks elapsed, so ticks that
+     * transmit nothing must not consume it.
+     */
+    static can_shutdown_burst_t s_burst;
+
+    const can_tx_tick_action_t action = can_shutdown_burst_tick(
+        &s_burst, shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE);
+
+    if (action == CAN_TX_TICK_SILENT) {
         return;
+    }
+    const bool all_off = (action == CAN_TX_TICK_ALL_OFF);
+
+    if (all_off && s_burst.remaining == CAN_SHUTDOWN_ALL_OFF_TICKS - 1u) {
+        /* First tick of a burst.  One line, so a log pulled after a field
+         * shutdown shows whether the all-off announcement actually went out. */
+        ESP_LOGI(TAG, "shutdown complete — announcing all-off for %u ticks, then going quiet",
+                 (unsigned)CAN_SHUTDOWN_ALL_OFF_TICKS);
     }
 
     /* Frame and payload come from the static pool above — they must outlive
@@ -583,7 +618,11 @@ static void tx_timer_cb(void *arg)
     twai_frame_t *frame = tx_pool_take(&data);
 
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
-        data[i] = (uint8_t)cam_core_get_can_state(i);
+        /* All-off reports DISCONNECTED for every slot rather than reading
+         * cam_core: the point is to state that nothing is on the bus any
+         * more, not to relay a final snapshot. */
+        data[i] = all_off ? (uint8_t)CAMERA_CAN_STATE_DISCONNECTED
+                          : (uint8_t)cam_core_get_can_state(i);
     }
 
     const can_channel_t status_ch = s_channels[CAN_CH_CAM_STATUS];
@@ -622,11 +661,21 @@ static void tx_timer_cb(void *arg)
     const can_channel_t tele_ch = s_channels[CAN_CH_CAM_TELEMETRY_BASE];
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
         camera_telemetry_t tele;
-        cam_core_get_telemetry(i, &tele);
+        if (!all_off) {
+            cam_core_get_telemetry(i, &tele);
+        }
 
         uint8_t      *tbuf   = NULL;
         twai_frame_t *tframe = tx_pool_take(&tbuf);
-        telemetry_pack_camera(&tele, cam_core_get_can_state(i), tbuf);
+        /* NULL is the supported way to ask for the canonical absent-slot
+         * encoding — every field at its unknown sentinel — so the all-off
+         * burst needs no encoding of its own.  Without it the telemetry
+         * channels freeze too, leaving a battery reading 2 bars forever on a
+         * camera that is switched off. */
+        telemetry_pack_camera(all_off ? NULL : &tele,
+                              all_off ? CAMERA_CAN_STATE_DISCONNECTED
+                                      : cam_core_get_can_state(i),
+                              tbuf);
 
         *tframe = (twai_frame_t){
             .header = {
