@@ -100,6 +100,10 @@ target_include_directories(test_gpcontrol_status_parse PRIVATE
 set_source_files_properties("${cjson_SOURCE_DIR}/cJSON.c"
     PROPERTIES COMPILE_OPTIONS "-w")
 
+add_host_test(test_http_framing
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_http_framing.c"
+    "${RC_DIR}/http_framing.c")
+
 add_host_test(test_app_date_compare
     "${CMAKE_CURRENT_SOURCE_DIR}/test_app_date_compare.c"
     "${REPO_ROOT}/components/ota_io/app_date_compare.c")

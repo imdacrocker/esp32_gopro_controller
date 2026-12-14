@@ -172,7 +172,9 @@ Split in two so the mapping is host-testable:
 | [`gpcontrol_status_parse.c`](../../apps/wireless/components/gopro/gopro_wifi_rc/gpcontrol_status_parse.c) | **Pure.** JSON → `camera_telemetry_t`. cJSON and `camera_types.h` only, no ESP-IDF — the `telemetry_pack.c` pattern (`camera-manager.md` §23.2) |
 | [`gpcontrol_status.h`](../../apps/wireless/components/gopro/gopro_wifi_rc/include/gpcontrol_status.h) | Status-ID constants, the seen-mask bits, the parse result enum |
 | [`http_status.c`](../../apps/wireless/components/gopro/gopro_wifi_rc/http_status.c) | **Transport.** Task, cadence, heap buffer, per-slot atomic cache, logging |
+| [`http_framing.c`](../../apps/wireless/components/gopro/gopro_wifi_rc/http_framing.c) | **Pure.** Where an HTTP response's body starts. Its own unit because getting it wrong is easy and silent — §8 is what that cost |
 | [`test_gpcontrol_status_parse.c`](../../tests/host/test_gpcontrol_status_parse.c) | 18 host cases over captured Hero 4 and Hero 5 payload shapes |
+| [`test_http_framing.c`](../../tests/host/test_http_framing.c) | 18 host cases over the three framings, truncation and embedded NULs |
 
 ### 7.1 A task of its own
 
@@ -186,10 +188,17 @@ so a shutter or a connection event always preempts a telemetry poll.
 
 There is then never more than a single GET in flight, whatever the camera
 count: the load is bounded by construction rather than by timeout arithmetic.
-At `RC_HTTP_STATUS_POLL_INTERVAL_MS` = 2 s, a lone camera refreshes every 2 s
-and four cameras every 8 s. Battery, card state and recordable minutes all move
+At `RC_HTTP_STATUS_POLL_INTERVAL_MS` = 10 s, a lone camera refreshes every 10 s
+and four cameras every 40 s. Battery, card state and recordable minutes all move
 slowly enough that this is ample; matching the BLE path's 5 s per camera was
 never a goal.
+
+This was 2 s in the first cut, chosen on no evidence. Unlike the BLE path,
+which polls over one standing connection, every wake here is a fresh TCP
+connect-and-close against a camera that may be a decade old, and each leaves a
+TIME_WAIT behind on the camera. 10 s cuts that rate fivefold and costs the
+telemetry nothing. See §8.1 for what prompted it — and for why it is a
+reduction in pressure rather than a fix.
 
 A wake with nothing eligible costs one bounded scan and no network traffic,
 which is the common case — most installs run cameras this predicate excludes.
@@ -205,7 +214,7 @@ leave a stale `ok` behind.
 
 ### 7.4 Logging
 
-Three deliberate choices, because a 2 s cadence is a log-flooding machine:
+Three deliberate choices, because a periodic poll is a log-flooding machine:
 
 - `rc_http_get()` gained a `quiet` flag that demotes its five-line per-request
   trace to DEBUG. Periodic callers pass true; the one-shot date/time and sleep
@@ -233,15 +242,48 @@ outlive the disconnect.
 
 ## 8. Verification
 
-Host tests pass (`ctest --test-dir tests/host/build`). The following needs a
-Hero 4 Black or Silver paired over Smart Remote, and **none of it is done**:
+Host tests pass (`ctest --test-dir tests/host/build`).
 
-1. **The gate.** `GET /gp/gpControl/status` returns HTTP 200 and a parseable
-   body. The same server answers `setup/date_time` and `system/sleep` on these
-   models, so it should — but a GET may be gated differently from a command,
-   and the Hero 4 Session documentation's "App mode only" caveat is the warning
-   shot. Read the body back via the web UI's log download. **If this fails,
-   nothing below applies.**
+**The gate is cleared.** A Hero 4 Silver on `HD4.01.03.00.00`, paired over
+Smart Remote as a STA on our SoftAP, answers `GET /gp/gpControl/status` with
+HTTP 200 and ~1127 bytes, every time, within 70–260 ms. The Hero 4 Session
+documentation's "App mode only" caveat does not apply to this model in this
+mode, and the premise the whole feature rests on is sound.
+
+The first build to reach a camera nevertheless reported telemetry unknown on
+every poll, because `rc_http_get()` looked for the header/body separator with
+`strstr(buf, "\r\n\r\n")` and the camera does not frame its headers that way.
+The status line parsed (it only needs the first space), so the response was
+logged as `200` with a `0`-byte body — which reads like a camera that sent
+nothing, rather than like a payload we threw away. Three things came out of
+that, all in `http_framing.c` and its host tests:
+
+- The split is now length-aware and accepts `CRLF CRLF`, `LF LF` and `CR CR`.
+  RFC 9112 §2.2 asks recipients to accept bare LF; we did not.
+- A response whose headers have no end at all is WARNed with a bounded,
+  escaped prefix, so the framing of an unfamiliar camera is diagnosable from
+  one log download instead of a packet capture.
+- An empty body after a 200 is reported as exactly that, not as "not valid
+  JSON". Blaming the camera for our own parsing sent the first investigation
+  looking in the wrong place.
+
+The constant 1127-byte length across 26 polls, varying by a single byte once,
+is itself the evidence that a real payload with changing digits was arriving
+and being discarded.
+
+Which framing the camera actually uses is **not** settled: the capture records
+byte counts, not bytes. All that is proven is the absence of `CRLF CRLF`. Bare
+LF is the likeliest candidate and an embedded NUL ahead of an otherwise correct
+separator would produce the same symptom; the fix covers both, which is why
+pinning it down was not a prerequisite. The WARN above closes the question on
+the next camera that still fails.
+
+Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
+
+1. **A parsed body.** The capture above was taken before the framing fix, so
+   the payload itself has never been read. The first successful poll per camera
+   dumps the whole object at INFO — pull it from the web UI's log download.
+   Everything below depends on it.
 2. Against that capture, confirm the three inferred encodings in §3.1: status
    2's bar values and its `4 = charging` sentinel; status 33's `0 = inserted` /
    `2 = no card`; and that status 35 is **seconds** — cross-check the reported
@@ -251,7 +293,7 @@ Hero 4 Black or Silver paired over Smart Remote, and **none of it is done**:
    it does (§6.1). That is the designed behaviour, not a regression.
 5. **Keepalives undisturbed.** Four cameras paired; watch for any WoL retry or
    disconnect correlating with the poll cadence. This is the regression §7.1
-   exists to prevent.
+   exists to prevent, and §8.1 is the open question about it.
 6. **Log ring not flooded.** Download the log after ~10 minutes of polling; at
    the default level the per-request HTTP trace must be absent.
 7. **CAN frame** at `base + (N−1)`: byte 0 is `0xFF` (a Hero 4 has no
@@ -260,6 +302,50 @@ Hero 4 Black or Silver paired over Smart Remote, and **none of it is done**:
 8. **Negative check.** A Hero 3-class camera on the same AP must issue no HTTP
    at all — the predicate excludes it, and a GET there would burn the full TCP
    SYN-retry window for nothing.
+
+### 8.1 Open: a Hero 4 that drops off every 30–45 s
+
+On the same bring-up, the camera repeatedly went dead while **staying
+associated** to the AP: its gpControl server began answering SYN with RST
+(`ECONNRESET` on connect, so its IP stack was alive and actively refusing) and
+its UDP responder on 8484 stopped at the same moment. Two cycles were captured
+cleanly — ready at 256 s, dead at 277 s; ready at 326 s, dead at 366 s — each
+ending in `camera unresponsive — demoted to PROBING` and a re-association
+about 40 s later.
+
+What the log does establish:
+
+- **The AP's inactivity disassociation is a symptom, not the cause.** The
+  `wifi:inactive timer … leave, reason = 4` events sit at the *end* of a dead
+  window, roughly 60 s after the camera stopped transmitting. The camera goes
+  quiet first; our AP then evicts a station it has heard nothing from.
+- **The poll was not failing when the camera died.** In the second window the
+  camera served 19 consecutive 200s and kept acking keepalives throughout,
+  then stopped both at once between one poll and the next.
+- **It is not the parse failure.** That path touches no sockets.
+
+What it does **not** establish is whether the poll causes it. There is no
+control period in the capture: the poll begins as soon as `cv` identifies the
+model, so every ready window was also a polled window. Two mechanisms remain
+open, and nothing in the log separates them:
+
+- Camera-side resource exhaustion. A fresh TCP connect every 2 s leaves a
+  TIME_WAIT per poll on a 2014 camera whose PCB pool is likely single-digit;
+  once exhausted, new SYNs get RST, which is precisely the observed symptom. It
+  would also explain the HTTP server and the UDP responder failing together, if
+  both are serviced by one network task. Against it: the two windows died after
+  9 and 19 polls, which is not the repeatable count this predicts.
+- A camera-side fault independent of us. Hero 4 Smart-Remote sessions are
+  reported flaky in the field, and the third window never came back at all
+  despite no poll ever running in it.
+
+**The decisive test needs no new code:** flash `1aa20ec` (the commit before
+this feature) and leave the same camera paired. If it still drops every
+30–45 s, the poll is exonerated and this belongs to the RC connection
+lifecycle, not here. Until someone runs it, the 10 s cadence in §7.2 is a
+reduction in pressure on the leading hypothesis and nothing more — it should
+not be mistaken for a fix, and this section should not be deleted when the
+telemetry starts working.
 
 ## 9. Deferred
 

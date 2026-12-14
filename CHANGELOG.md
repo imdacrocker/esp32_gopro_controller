@@ -10,6 +10,22 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+### Fixed
+- **Hero 4 telemetry read "unknown" on every poll** — the camera was answering
+  correctly all along. The controller could not find where the camera's reply
+  ended its headers and began its data, so it discarded the whole payload and
+  logged the reply as empty, which looked like a camera with nothing to say.
+  The controller accepted only one way of marking that boundary, the
+  carriage-return-and-newline pair the standard specifies; it now accepts the
+  plain-newline and carriage-return-only forms that older devices use, which is
+  what the standard asks of a reader. A reply the controller still cannot make
+  sense of is now logged with a sample of what arrived — so the exact form a
+  Hero 4 uses, which this fix did not need to pin down, can be read off a log
+  download rather than guessed at. A reply that really is empty now says so,
+  instead of being reported as unreadable data.
+  This affected every Hero 4 in every build that shipped with the feature, so
+  anyone who saw blank telemetry should reflash.
+
 ### Added
 - **Telemetry for Hero 4 cameras, over their HTTP API** — a Hero 4 Black or
   Silver now reports battery level, charging, overheating, SD-card state and
@@ -20,7 +36,7 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   its robustness.
   The data comes from `GET /gp/gpControl/status` on the camera's own HTTP
   server — the same one the controller already uses to set the camera clock —
-  polled one camera at a time, every two seconds, on a task of its own so it
+  polled one camera at a time, every ten seconds, on a task of its own so it
   can never delay a shutter command or interrupt the keepalive that holds a
   camera on the link.
   **A Hero 4 reports its battery as a 0–3 bar level, not a percentage**, so

@@ -22,6 +22,7 @@
 #include "can_manager.h"
 #include "gopro_model.h"
 #include "gopro_wifi_rc_internal.h"
+#include "http_framing.h"
 
 static const char *TAG = "gopro_rc/cmd";
 
@@ -48,6 +49,36 @@ static const char *TAG = "gopro_rc/cmd";
         if (quiet) { ESP_LOGD(TAG, fmt, ##__VA_ARGS__); }      \
         else       { ESP_LOGI(TAG, fmt, ##__VA_ARGS__); }      \
     } while (0)
+
+/*
+ * Log a bounded, escaped prefix of a response whose headers we could not find
+ * the end of.  CR and LF are spelled out, since they are the whole question.
+ */
+static void log_framing_sample(const char *buf, int len)
+{
+    char   sample[160];
+    size_t o    = 0;
+    int    take = (len < 48) ? len : 48;
+
+    for (int i = 0; i < take && o + 5u < sizeof(sample); i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == '\r') {
+            sample[o++] = '\\';
+            sample[o++] = 'r';
+        } else if (c == '\n') {
+            sample[o++] = '\\';
+            sample[o++] = 'n';
+        } else if (c >= 0x20u && c < 0x7fu) {
+            sample[o++] = (char)c;
+        } else {
+            o += (size_t)snprintf(sample + o, sizeof(sample) - o, "\\x%02x", c);
+        }
+    }
+    sample[o] = '\0';
+
+    ESP_LOGW(TAG, "  └ no header/body separator in %d bytes, first %d: \"%s\"",
+             len, take, sample);
+}
 
 int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
                 char *resp_buf, size_t buf_len, bool quiet)
@@ -208,12 +239,22 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
 
     /* If the caller asked for the body, strip headers in-place. */
     if (resp_buf && buf_len > 0) {
-        char *body = strstr(rbuf, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            size_t body_len = (size_t)(rbuf + total - body);
-            memmove(rbuf, body, body_len + 1);  /* +1 to copy NUL */
+        int off = rc_http_body_offset(rbuf, (size_t)total);
+        if (off >= 0) {
+            size_t body_len = (size_t)total - (size_t)off;
+            memmove(rbuf, rbuf + off, body_len);
+            rbuf[body_len] = '\0';
         } else {
+            /*
+             * No header/body separator in any accepted framing.  Loud and
+             * unconditional: the caller sees an empty body and cannot tell
+             * this apart from a camera that genuinely sent none, so the only
+             * place the difference can be recorded is here.  The escaped
+             * prefix is what identifies the framing of a camera we have not
+             * seen before, and it is bounded so a wedged camera cannot flood
+             * the ring.
+             */
+            log_framing_sample(rbuf, total);
             rbuf[0] = '\0';
         }
     }

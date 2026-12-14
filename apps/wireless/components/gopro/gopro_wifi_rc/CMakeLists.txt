@@ -6,6 +6,7 @@ idf_component_register(
         "status.c"
         "http_status.c"
         "gpcontrol_status_parse.c"
+        "http_framing.c"
         "udp.c"
         "settings.c"
     INCLUDE_DIRS
