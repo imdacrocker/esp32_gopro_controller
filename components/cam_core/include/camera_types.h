@@ -129,6 +129,8 @@ typedef enum {
  */
 
 #define CAMERA_BATT_PCT_UNKNOWN  0xFFu    /* camera's own range is 0-100 */
+#define CAMERA_BATT_BARS_UNKNOWN 0xFFu    /* camera's own range is 0-3    */
+#define CAMERA_BATT_BARS_MAX     3u       /* 4 is "charging", not a 5th bar */
 #define CAMERA_REC_MIN_UNKNOWN   0xFFFFu
 #define CAMERA_REC_MIN_MAX       0xFFFEu  /* clamp; 0xFFFF reserved above */
 
@@ -180,8 +182,25 @@ typedef enum {
 #define CAMERA_SD_RAW_UNKNOWN       0xFFu  /* the signed -1 on the wire */
 
 typedef struct {
-    /* 0-100, or CAMERA_BATT_PCT_UNKNOWN.  GoPro status 70. */
+    /* 0-100, or CAMERA_BATT_PCT_UNKNOWN.  GoPro status 70.
+     *
+     * Hero5 and newer only.  A Hero 4 has no percentage field at all and
+     * leaves this at the sentinel, reporting `batt_bars` instead — see
+     * docs/design/gopro-http-status.md. */
     uint8_t           batt_pct;
+    /* 0-CAMERA_BATT_BARS_MAX, or CAMERA_BATT_BARS_UNKNOWN.  GoPro status 2.
+     *
+     * The coarse level every generation reports, carried alongside the
+     * percentage rather than instead of it so the two transports report the
+     * same shape.  On a Hero 4 it is the only battery level available.
+     *
+     * TRAP: status 2 is one field doing two jobs — 0-3 is a level and 4 means
+     * charging INSTEAD of a level.  So a CHARGING CAMERA REPORTS NO BARS: this
+     * sits at the sentinel whenever `charging` is true.  That is deliberate.
+     * Deriving a level from a charging camera would mean inventing one, and
+     * the percentage (where a camera reports it) is unaffected by charging and
+     * is the field to read instead (§4.4). */
+    uint8_t           batt_bars;
     /* Camera reports bars == CHARGING (status 2 == 4).  This is "the camera
      * says it is charging", NOT "a cable is attached" — a plugged-in camera
      * that is already full reports false (§4.4). */

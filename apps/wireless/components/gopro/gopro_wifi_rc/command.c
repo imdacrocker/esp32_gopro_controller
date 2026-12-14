@@ -1,7 +1,7 @@
 /*
- * command.c — Shutter task (UDP), minimal HTTP/1.0 GET helper used only by
- * identify + datetime, JSON substring extractor for the identify response,
- * and the date/time setter.
+ * command.c — Shutter task (UDP), the minimal HTTP/1.0 GET helper shared by
+ * every HTTP caller in this component (date/time, sleep, the telemetry status
+ * poll in http_status.c), and the date/time setter itself.
  *
  * §17.2.5 (identify), §17.2.6 (date/time), §17.7 (shutter), §17.8 (sync time).
  */
@@ -28,27 +28,38 @@ static const char *TAG = "gopro_rc/cmd";
 /* ---- Plain HTTP/1.0 GET helper ------------------------------------------- */
 
 /*
- * Minimal HTTP/1.0 GET via raw lwIP BSD sockets.  Used only for the identify
- * probe and date/time set; not on the recurring control path.  HTTP/1.0 closes
- * the connection after the response, so we read until EOF (or buf_len-1).
+ * Minimal HTTP/1.0 GET via raw lwIP BSD sockets.  HTTP/1.0 closes the
+ * connection after the response, so we read until EOF (or buf_len-1).
  *
  * Returns the HTTP status code (e.g. 200) on success, or -1 on transport
  * failure (connect / send / empty recv).  resp_buf, if non-NULL, receives the
  * body (after stripping the response headers) NUL-terminated; silently
  * truncated if buf_len-1 is exceeded.
+ *
+ * `quiet` demotes the per-stage trace below from INFO to DEBUG.  Pass true
+ * from anything that calls this on a timer: the trace is five lines per
+ * request, which at the telemetry poll's cadence would fill the 64 kB log ring
+ * with HTTP chatter and bury everything else.  One-shot callers (date/time,
+ * sleep) pass false and keep the trace, which is what makes a camera-specific
+ * failure legible.  Warnings are not affected by this flag.
  */
+#define HTTP_TRACE(fmt, ...)                                   \
+    do {                                                       \
+        if (quiet) { ESP_LOGD(TAG, fmt, ##__VA_ARGS__); }      \
+        else       { ESP_LOGI(TAG, fmt, ##__VA_ARGS__); }      \
+    } while (0)
+
 int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
-                char *resp_buf, size_t buf_len)
+                char *resp_buf, size_t buf_len, bool quiet)
 {
     /* Format IP for logs and Host header (ip is in network byte order). */
     char ip_str[16];
     ip4_addr_t a = { .addr = ip };
     ip4addr_ntoa_r(&a, ip_str, sizeof(ip_str));
 
-    /* DEBUG-TRACE: log each HTTP transaction stage at INFO so we can see
-     * exactly where a camera-specific failure (RST, slow recv, etc.) lands.
-     * Lower to LOGD once the legacy-camera HTTP paths are confirmed. */
-    ESP_LOGI(TAG, "HTTP GET http://%s%s (timeout %d ms)",
+    /* Each HTTP transaction stage is traced so we can see exactly where a
+     * camera-specific failure (RST, slow recv, etc.) lands.  See `quiet`. */
+    HTTP_TRACE("HTTP GET http://%s%s (timeout %d ms)",
              ip_str, path, timeout_ms);
 
     int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -85,7 +96,7 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
     TickType_t t0 = xTaskGetTickCount();
     int rc = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
     if (rc < 0 && errno != EINPROGRESS) {
-        ESP_LOGI(TAG, "  └ connect failed immediately: errno=%d", errno);
+        HTTP_TRACE("  └ connect failed immediately: errno=%d", errno);
         close(sock);
         return -1;
     }
@@ -102,7 +113,7 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
         };
         int sel = select(sock + 1, NULL, &wfds, NULL, &ctv);
         if (sel <= 0) {
-            ESP_LOGI(TAG, "  └ connect timed out after %lu ms (sel=%d errno=%d) "
+            HTTP_TRACE("  └ connect timed out after %lu ms (sel=%d errno=%d) "
                           "— camera has no HTTP server on STA",
                      (unsigned long)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS),
                      sel, errno);
@@ -115,7 +126,7 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
         socklen_t conn_err_len = sizeof(conn_err);
         if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &conn_err, &conn_err_len) < 0
             || conn_err != 0) {
-            ESP_LOGI(TAG, "  └ connect failed after %lu ms: errno=%d (%s)",
+            HTTP_TRACE("  └ connect failed after %lu ms: errno=%d (%s)",
                      (unsigned long)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS),
                      conn_err,
                      conn_err == 104 ? "ECONNRESET — no HTTP server on STA" :
@@ -126,7 +137,7 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
             return -1;
         }
     }
-    ESP_LOGI(TAG, "  └ connected in %lu ms",
+    HTTP_TRACE("  └ connected in %lu ms",
              (unsigned long)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
 
     /* Restore blocking mode for send/recv (driven by SO_RCVTIMEO/SO_SNDTIMEO,
@@ -148,11 +159,11 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
     TickType_t t1 = xTaskGetTickCount();
     int sent = send(sock, req, req_len, 0);
     if (sent < 0) {
-        ESP_LOGI(TAG, "  └ send failed: errno=%d", errno);
+        HTTP_TRACE("  └ send failed: errno=%d", errno);
         close(sock);
         return -1;
     }
-    ESP_LOGI(TAG, "  └ sent %d/%d bytes in %lu ms",
+    HTTP_TRACE("  └ sent %d/%d bytes in %lu ms",
              sent, req_len,
              (unsigned long)((xTaskGetTickCount() - t1) * portTICK_PERIOD_MS));
 
@@ -180,7 +191,7 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
     rbuf[total] = '\0';
     close(sock);
 
-    ESP_LOGI(TAG, "  └ recv: %d bytes in %lu ms (last n=%d errno=%d)",
+    HTTP_TRACE("  └ recv: %d bytes in %lu ms (last n=%d errno=%d)",
              total,
              (unsigned long)((xTaskGetTickCount() - t2) * portTICK_PERIOD_MS),
              n, recv_errno);
@@ -193,7 +204,7 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
         const char *sp = strchr(rbuf, ' ');
         if (sp) status = atoi(sp + 1);
     }
-    ESP_LOGI(TAG, "  └ HTTP status=%d", status);
+    HTTP_TRACE("  └ HTTP status=%d", status);
 
     /* If the caller asked for the body, strip headers in-place. */
     if (resp_buf && buf_len > 0) {
@@ -209,6 +220,8 @@ int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
 
     return status;
 }
+
+#undef HTTP_TRACE
 
 /* ---- Shutter task (priority 7) ------------------------------------------- */
 
@@ -299,7 +312,8 @@ void rc_send_datetime(int slot)
              slot, now.tm_year + 1900, now.tm_mon + 1, now.tm_mday,
              now.tm_hour, now.tm_min, now.tm_sec, (int)tz);
 
-    int code = rc_http_get(ctx->last_ip, path, RC_HTTP_TIMEOUT_MS, NULL, 0);
+    int code = rc_http_get(ctx->last_ip, path, RC_HTTP_TIMEOUT_MS, NULL, 0,
+                           false /* one-shot: keep the trace */);
     if (code == 200) {
         ESP_LOGI(TAG, "slot %d: datetime (HTTP) set OK", slot);
     } else {
@@ -325,7 +339,8 @@ esp_err_t rc_send_sleep(int slot)
 
     ESP_LOGI(TAG, "slot %d: sleep (HTTP) → %s", slot, RC_HTTP_PATH_SLEEP);
     int code = rc_http_get(ctx->last_ip, RC_HTTP_PATH_SLEEP,
-                           RC_HTTP_TIMEOUT_MS, NULL, 0);
+                           RC_HTTP_TIMEOUT_MS, NULL, 0,
+                           false /* one-shot: keep the trace */);
     if (code >= 200 && code < 300) {
         ESP_LOGI(TAG, "slot %d: sleep (HTTP) OK (status %d)", slot, code);
     } else {

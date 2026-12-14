@@ -430,6 +430,7 @@ camera_can_state_t cam_core_get_can_state(int idx)
 static void telemetry_set_unknown(camera_telemetry_t *out)
 {
     out->batt_pct          = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
+    out->batt_bars         = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
     out->charging          = false;
     out->overheating       = false;
     out->cold              = false;

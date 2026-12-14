@@ -27,7 +27,7 @@ unaffected. See [`design/shutdown.md`](design/shutdown.md).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/paired-cameras` | All configured camera slots with connection + recording status, plus a per-camera `telemetry` object (battery, charging, thermal, SD state, remaining minutes). Unreported values are `null`, never `0` — see `docs/design/camera-telemetry.md` §10.2. Wireless variant only; the wired handler omits the object, as `gopro_usb` reports no telemetry |
+| GET | `/api/paired-cameras` | All configured camera slots with connection + recording status, plus a per-camera `telemetry` object (`battery_pct`, `battery_bars`, charging, thermal, SD state, remaining minutes). Unreported values are `null`, never `0` — see `docs/design/camera-telemetry.md` §10.2. `battery_pct` is `null` on a Hero 4, which reports only the coarse `battery_bars` level; `battery_bars` is `null` while charging. Both: `docs/design/gopro-http-status.md` §6. Wireless variant only; the wired handler omits the object, as `gopro_usb` reports no telemetry |
 | POST | `/api/shutter` | Start or stop recording (all cameras or a specific slot) |
 | POST | `/api/remove-camera` | Remove a paired camera (compacts slot array) |
 | POST | `/api/repair-camera` | Clear `first_pair_complete` so the legacy WiFi pair-complete handshake re-runs on the next BLE reconnect (Hero6/7/8 — use after the camera's Reset Connections wipes its paired-apps list) |

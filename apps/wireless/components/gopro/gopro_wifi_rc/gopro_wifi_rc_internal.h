@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
@@ -37,6 +38,26 @@ typedef struct {
     TickType_t                 last_response_tick;
     esp_timer_handle_t         keepalive_timer;  /* 3 s periodic, armed per slot */
     esp_timer_handle_t         wol_retry_timer;  /* 2 s periodic, armed on silence */
+
+    /* ---- gpControl HTTP telemetry cache (http_status.c) ------------------
+     *
+     * Written by the HTTP status task, read by drv_get_telemetry under the
+     * cam_core lock.  Atomics rather than a mutex because the vtable contract
+     * requires the read to be non-blocking, and each field is independently
+     * meaningful — a reader that catches a half-updated set sees one stale
+     * field, not an inconsistent camera.
+     *
+     * Reset to the unknown encoding on disconnect and at ctx_create, so a
+     * camera that drops off never leaves a stale battery reading behind. */
+    _Atomic uint8_t            tele_batt_pct;
+    _Atomic uint8_t            tele_batt_bars;
+    _Atomic bool               tele_charging;
+    _Atomic bool               tele_overheating;
+    _Atomic uint8_t            tele_sd_state;     /* camera_sd_state_t      */
+    _Atomic uint16_t           tele_rec_min;
+    _Atomic uint8_t            tele_seen_mask;    /* GPCONTROL_SEEN_* bits  */
+    _Atomic bool               tele_body_logged;  /* raw-capture dump done  */
+    _Atomic bool               tele_parse_failed; /* last parse failed      */
 } gopro_wifi_rc_ctx_t;
 
 /* ---- Work queue message (§17.4) ------------------------------------------ */
@@ -118,16 +139,20 @@ void rc_send_datetime(int slot);
 esp_err_t rc_send_sleep(int slot);
 
 /*
- * Issue a plain HTTP/1.0 GET to camera at ip:RC_HTTP_PORT.  Used today only
- * by rc_send_datetime — identification went over UDP `cv` instead.
+ * Issue a plain HTTP/1.0 GET to camera at ip:RC_HTTP_PORT.  Used by
+ * rc_send_datetime, rc_send_sleep and the telemetry status poll —
+ * identification went over UDP `cv` instead.
  *
  * timeout_ms applies independently to connect (via O_NONBLOCK + select),
  * send, and recv.  Returns HTTP status code (200 / 4xx / 5xx) or -1 on
  * transport failure.  resp_buf, if non-NULL and buf_len > 0, receives the
  * body (NUL-terminated, silently truncated on overflow).
+ *
+ * `quiet` demotes the per-stage transaction trace from INFO to DEBUG; pass
+ * true from any periodic caller so the trace does not flood the log ring.
  */
 int rc_http_get(uint32_t ip, const char *path, int timeout_ms,
-                char *resp_buf, size_t buf_len);
+                char *resp_buf, size_t buf_len, bool quiet);
 
 /* ---- status.c ------------------------------------------------------------ */
 
@@ -146,6 +171,24 @@ void rc_parse_st_response(int slot, const uint8_t *buf, int len);
  * the UDP RX task on receipt of an opcode-`cv` datagram from a known slot.
  */
 void rc_parse_cv_response(int slot, const uint8_t *buf, int len);
+
+/* ---- http_status.c ------------------------------------------------------ */
+
+/*
+ * Periodic `GET /gp/gpControl/status` poll.  Runs on a task of its own — NOT
+ * the work task, which also services the keepalive tick and must not block on
+ * HTTP.  Polls one eligible camera per wake, round-robin.
+ */
+void rc_http_status_task(void *arg);
+
+/* Return the slot's cached telemetry.  Non-blocking atomic reads only: called
+ * from the camera_driver_t.get_telemetry vtable entry with the cam_core lock
+ * held.  Leaves `cold` and `overheat_latched` as the caller initialised them. */
+void rc_get_telemetry(gopro_wifi_rc_ctx_t *ctx, camera_telemetry_t *out);
+
+/* Reset the telemetry cache to the all-unknown encoding.  Called at
+ * ctx_create and on station disconnect. */
+void rc_telemetry_reset(gopro_wifi_rc_ctx_t *ctx);
 
 /* ---- udp.c --------------------------------------------------------------- */
 

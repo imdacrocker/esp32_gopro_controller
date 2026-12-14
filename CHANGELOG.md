@@ -11,6 +11,33 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 ## [Unreleased]
 
 ### Added
+- **Telemetry for Hero 4 cameras, over their HTTP API** — a Hero 4 Black or
+  Silver now reports battery level, charging, overheating, SD-card state and
+  remaining recording time, on the same CAN frames and the same camera cards
+  as a Hero 9. Until now only BLE-control cameras (Hero 6 and newer) reported
+  anything; a Hero 4 could be started and stopped and nothing more, which is
+  awkward given it is the camera most people run in a permanent install for
+  its robustness.
+  The data comes from `GET /gp/gpControl/status` on the camera's own HTTP
+  server — the same one the controller already uses to set the camera clock —
+  polled one camera at a time, every two seconds, on a task of its own so it
+  can never delay a shutter command or interrupt the keepalive that holds a
+  camera on the link.
+  **A Hero 4 reports its battery as a 0–3 bar level, not a percentage**, so
+  there is now a separate battery-bars channel (CAN frame byte 6, and
+  `battery_bars` in the API) and the camera card shows `2/3`. The controller
+  deliberately does **not** convert bars into a percentage: a log reading
+  "35 %" when the camera only ever said "one bar" is a number nothing stands
+  behind. Expect bars to read *unknown* while a camera is charging — the
+  camera reports charging instead of a level, not alongside one. Cameras that
+  do report a percentage (Hero 5 and newer, and every BLE camera) now report
+  both.
+  Hero 4 Black and Silver are enabled today. Hero 4 Session, Hero 5, HERO+ and
+  HERO 2018 serve the same endpoint and need only to be switched on once each
+  has been checked on real hardware. **Hero 3, Hero 3+ and Hero 2 cannot ever
+  report telemetry** — they have no status endpoint the controller can reach,
+  so they will keep reading as all-unknown, which is the correct answer for
+  them rather than a fault. See `docs/design/gopro-http-status.md`.
 - **Camera telemetry on the CAN bus and the camera cards** — battery level,
   charging state, thermal flags, SD-card state and remaining recording time
   are now read from BLE-control cameras and published both on the bus and in

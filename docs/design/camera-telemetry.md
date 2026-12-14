@@ -114,10 +114,18 @@ from the thermal additions. Only the framing and channel configuration moved.
 
 ### Non-goals (v1)
 
-- **Non-BLE transports.** RC-emulation (Hero 4 and older, UDP) has no
-  equivalent status query implemented, and the wired/USB variant doesn't call
-  `can_manager_init()` at all. Both report "unknown" and are explicitly out of
-  scope. See §13 for why the wired variant is nearly free to add later.
+- ~~**Non-BLE transports.**~~ **Superseded.** RC-emulation was listed here on
+  the premise that Hero 4 exposes only battery and clock, over an unimplemented
+  UDP opcode. That premise was wrong: a Hero 4 serves the same
+  `/gp/gpControl/status` endpoint this project already drives for
+  `setup/date_time`, carrying battery, SD state, recordable minutes and a
+  thermal flag. Hero 4 Black/Silver now feed this pipeline — see
+  [`gopro-http-status.md`](gopro-http-status.md). The **wired/USB variant** is
+  still out of scope: `gopro_usb` implements no `get_telemetry` and the wired
+  app doesn't call `can_manager_init()` at all. See §13.
+- **Hero 3-class and Hero 2.** Not deferred — impossible. No `/gp/gpControl`
+  endpoint and no STA-side HTTP server at all
+  ([`gopro-http-status.md`](gopro-http-status.md) §4).
 - **Raw SD space in bytes or gigabytes.** Status 54 (`SD_CARD_REMAINING`) is
   available and an earlier revision carried it. Superseded by remaining
   minutes per the scope decisions. Deferred to §13 if a consumer ever wants
@@ -148,10 +156,10 @@ from the thermal additions. Only the framing and channel configuration moved.
 
 | Topic | Decision |
 |---|---|
-| Transport | BLE-control GoPro models only (`gopro_model_uses_ble_control`) |
+| Transport | BLE-control models (`gopro_model_uses_ble_control`), plus Hero 4-class over gpControl HTTP (`gopro_model_supports_http_status` — [`gopro-http-status.md`](gopro-http-status.md)) |
 | Acquisition | Extra status IDs appended to the existing 5 s `GetStatusValue` (`0x13`) poll in [`status.c`](../../apps/wireless/components/gopro/open_gopro_ble/status.c) — no new request, no new timer |
 | Status IDs polled | 2, 6, 33, 35, 70, 85 (plus existing 10) |
-| Battery level source | Status 70 (`INTERNAL_BATTERY_PERCENTAGE`), 0–100 |
+| Battery level source | Status 70 (`INTERNAL_BATTERY_PERCENTAGE`), 0–100; plus status 2's 0–3 bar level in `batt_bars` (§4.4) |
 | Charging source | Status 2 (`INTERNAL_BATTERY_BARS`) `== 4`, and nothing else (§4.4) |
 | Thermal source | Status 6 (`OVERHEATING`) and 85 (`COLD`), both bool. No numeric temperature exists (§4.5) |
 | Remaining-time source | Status 35 (`REMAINING_VIDEO_TIME`), 4-byte big-endian, seconds |
@@ -322,6 +330,20 @@ charging = (status_2 == 4)      /* InternalBatteryBars.CHARGING */
 the camera telling us it is charging. Note that when it reads 4 you lose the
 bars *level* — which is exactly why the level comes from status 70 and the two
 are kept as independent reads. Status 70 is unaffected by charging state.
+
+**Revised: the bar level is now carried too, in `batt_bars`.** This section
+originally had the parser discard it, on the grounds that status 70 is strictly
+better. That holds wherever status 70 exists — but it does not exist on a
+Hero 4, which reports status 2 and nothing else, so discarding the level there
+would mean reporting no battery at all. `batt_bars` gives it somewhere honest
+to go (frame byte 6), and both transports now fill both fields so the frame and
+the UI stay transport-agnostic.
+
+The consequence of the paragraph above is unchanged and is now a documented
+property of that field: **a charging camera reports no bar level**, so
+`batt_bars` reads its sentinel whenever `charging` is set. Deriving a level
+there would mean inventing one. See
+[`gopro-http-status.md`](gopro-http-status.md) §6.
 
 Status 115 (`USB_CONNECTED`) is **not polled**. An earlier revision ORed it
 into the charging bit to mean "externally powered and/or charging"; the
@@ -714,7 +736,8 @@ mappings — offsets, widths, multipliers, enum values — is in
 | 2 | SD state | `camera_sd_state_t`, 0–6 (§5.1) |
 | 3 | Recording state | `CAMERA_CAN_STATE_*`, 0–3 (§6.6) |
 | 4–5 | Minutes remaining | uint16 **little-endian**, `0xFFFF` = unknown |
-| 6–7 | Reserved | zero |
+| 6 | Battery bars | 0–3, `0xFF` = unknown — **also while charging** (§4.4) |
+| 7 | Reserved | zero |
 
 Flag bits in detail:
 
@@ -730,8 +753,11 @@ Byte 2 gets a whole byte for the SD enum rather than the nibble the
 field-major layout forced, so there is no nibble extraction on the consumer
 side and the enum has room to grow past 6.
 
-**Growth room: two full bytes plus five flag bits per camera.** That is what
-"not sure how much we will add" needs. Candidates that would fit without any
+**Growth room: one full byte plus four flag bits per camera.** Byte 6 has since
+been spent on the battery bar level, which is what that room was for: adding it
+needed no new CAN identifier and no channel reconfiguration
+([`gopro-http-status.md`](gopro-http-status.md) §6). Candidates that would fit
+in what is left, without any
 channel-configuration change: SD capacity, remaining photos, GPS lock, active
 preset ID, zoom level, a numeric temperature if GoPro ever exposes one.
 
@@ -987,8 +1013,9 @@ New **nullable** entry on `camera_driver_t`:
  * Nullable — non-blocking cache read of per-camera telemetry (battery,
  * charging, thermal, SD state, recordable minutes).  Same contract as
  * get_recording_status: invoked under the cam_core lock, must not block.
- * Drivers with no telemetry source (RC-emulation, USB) leave this NULL and
- * cam_core reports all-unknown.  Does NOT populate overheat_latched — that
+ * A driver with no telemetry source leaves this NULL and cam_core reports
+ * all-unknown (the USB driver today; the RC driver implements the entry but
+ * reports unknown for a model it does not poll).  Does NOT populate overheat_latched — that
  * is cam_core's, since it must outlive this driver's context.
  * See docs/design/camera-telemetry.md.
  */
@@ -1478,7 +1505,8 @@ Per §10.2. Ships in this release — not optional.
 | `SHUTDOWN_STATE_COMPLETE` | All frames go silent together, preserving the CAN-silence shutdown indicator. |
 | `SHUTTING_DOWN` (not yet complete) | Frames continue, showing slots transitioning as cameras are slept. Matches existing `cam_status` behaviour. |
 | `/api/paired-cameras` row grows past `BUF_SIZE` | Existing handler breaks out of the loop on truncation, dropping later cameras. Budget re-checked in §10.2. |
-| RC-emulation or USB slot | `get_telemetry` is `NULL`; all-unknown, latch clear. Drivers not edited. |
+| USB slot, or an RC slot whose model is not gpControl-capable | All-unknown, latch clear. The USB driver leaves `get_telemetry` NULL; the RC driver implements it but its cache stays at the unknown encoding for a camera it never polls ([`gopro-http-status.md`](gopro-http-status.md) §4). |
+| Hero 4-class RC slot | Battery **bars** (not a percentage), charging, overheating, SD state, minutes. `cold` is always false — that status does not exist on this surface. |
 
 ---
 
@@ -1497,13 +1525,18 @@ Per §10.2. Ships in this release — not optional.
   is roughly a dozen lines of extra cJSON lookups plus the same scaling
   helper. The wired app would also need `can_manager_init()` uncommented,
   which is a separate decision.
-- **RC-emulation telemetry.** Hero 4 and older expose battery and clock via
-  the `YY` UDP opcode, documented but unimplemented (`camera-manager.md`
-  §17.2). No SD-space or thermal equivalent is known.
+- ~~**RC-emulation telemetry.**~~ **Done, and the reasoning here was wrong.**
+  This entry claimed Hero 4 exposes only battery and clock via the `YY` UDP
+  opcode, with no SD-space or thermal equivalent known. In fact Hero 4-class
+  cameras serve `/gp/gpControl/status` over HTTP with battery (status 2), SD
+  state (33), recordable seconds (35) and a thermal flag (6) — the data was
+  behind HTTP, not UDP. Implemented for Hero 4 Black/Silver; see
+  [`gopro-http-status.md`](gopro-http-status.md). Hero 3-class genuinely has
+  nothing, for the reason in §2.
 - **Absolute SD space** (status 54, `Int64ub` kB). Superseded by remaining
   minutes. If a consumer later wants capacity *alongside* time — to tell
   "nearly full card" from "high-bitrate preset", which minutes alone cannot
-  distinguish (§4.2) — it now fits in a camera's reserved bytes 6–7 with **no
+  distinguish (§4.2) — it now fits in a camera's reserved byte 7 with **no
   new CAN identifier**, which is exactly the flexibility §6.1 was chosen for.
 - **"USB connected" / externally powered** (status 115). Declined for v1.
   Fits a reserved flag bit if the need appears.

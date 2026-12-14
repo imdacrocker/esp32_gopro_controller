@@ -14,7 +14,8 @@
  *   byte 2    SD state           camera_sd_state_t, 0-6
  *   byte 3    recording state    camera_can_state_t, 0-3
  *   byte 4-5  minutes remaining  uint16 LITTLE-endian, 0xFFFF = unknown
- *   byte 6-7  reserved, zero
+ *   byte 6    battery bars       0-3, 0xFF = unknown (also while charging)
+ *   byte 7    reserved, zero
  *
  * Little-endian on bytes 4-5 matches the existing gps_utc frame and
  * RaceCapture's default for multi-byte channel mapping (§6.7).  Note the
@@ -61,7 +62,7 @@ void telemetry_pack_camera(const camera_telemetry_t *tele,
     out[3] = (uint8_t)rec_state;
     out[4] = (uint8_t)(CAMERA_REC_MIN_UNKNOWN & 0xFFu);
     out[5] = (uint8_t)((CAMERA_REC_MIN_UNKNOWN >> 8) & 0xFFu);
-    out[6] = 0u;
+    out[6] = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
     out[7] = 0u;
 
     if (tele == NULL) {
@@ -84,6 +85,11 @@ void telemetry_pack_camera(const camera_telemetry_t *tele,
 
     out[4] = (uint8_t)(tele->rec_min_remaining & 0xFFu);
     out[5] = (uint8_t)((tele->rec_min_remaining >> 8) & 0xFFu);
+
+    /* Passed through verbatim like byte 0, sentinel included.  Expect this to
+     * read 0xFF whenever the charging bit is set — status 2 reports charging
+     * INSTEAD of a level, so there is no bar count to carry (§4.4). */
+    out[6] = tele->batt_bars;
 }
 
 camera_sd_state_t telemetry_sd_state_from_gopro(uint8_t raw)

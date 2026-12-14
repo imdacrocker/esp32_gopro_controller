@@ -172,6 +172,12 @@ void rc_handle_station_disconnected(const uint8_t mac[6])
     rc_disarm_wol_retry_timer(ctx);
     ctx->wifi_ready       = false;
     ctx->recording_status = CAMERA_RECORDING_UNKNOWN;
+    /* Telemetry back to unknown.  A camera that has gone away must not keep
+     * reporting the battery and card state it had when it left — the whole
+     * point of the sentinels is that absent data is distinguishable from a
+     * reading (camera-telemetry.md §5.2).  The overheat latch is cam_core's
+     * and deliberately survives this. */
+    rc_telemetry_reset(ctx);
     /* Clear last_ip so a subsequent UDP datagram for that IP (e.g. the
      * SoftAP reassigned it to a different client) doesn't get attributed
      * to this slot by find_slot_by_ip in udp.c.  Re-populated on the next
