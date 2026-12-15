@@ -156,7 +156,7 @@ A frame is transmitted for **every** slot, including slots with no camera. An ab
 
 | Byte | Field | Encoding |
 |---|---|---|
-| 0 | Battery | 0–100 percent, `0xFF` = unknown |
+| 0 | Battery | 0–100 percent, `101` = charging (camera reports no percentage of its own), `0xFF` = unknown |
 | 1 | Flags | bit 0 charging · bit 1 overheating · bit 2 cold · bit 3 overheat latched · bits 4–7 reserved |
 | 2 | SD state | 0 unknown · 1 OK · 2 full · 3 removed · 4 format error · 5 busy · 6 swapped |
 | 3 | Recording state | `CAMERA_CAN_STATE_*`, same values as the `0x601` frame |
@@ -176,7 +176,7 @@ Note that overheating is a **late** signal. GoPro asserts it once the camera is 
 
 Telemetry is populated for cameras on the BLE (Open GoPro) path, and for Hero 4-class cameras over the legacy gpControl HTTP API (see [`docs/design/gopro-http-status.md`](../../docs/design/gopro-http-status.md)). Hero 3-class and USB cameras leave the driver hook unimplemented and report all-unknown.
 
-**A Hero 4's battery percentage moves in jumps of a third.** It has no battery-percentage status at all — all it reports is a 0-3 bar level, which byte 6 carries untouched. Byte 0 is filled in from that level (0/33/67/100), so one battery channel works across every camera generation, at the cost of a reading that steps rather than slides. A drop of 33 points in one sample is the quantisation, not a flat battery. Where there is no bar level either — a disconnected camera, or a charging one — byte 0 stays at the `0xFF` sentinel. See [`docs/design/gopro-http-status.md`](../../docs/design/gopro-http-status.md) §6.2.
+**A Hero 4's battery percentage moves in jumps of a third.** It has no battery-percentage status at all — all it reports is a 0-3 bar level, which byte 6 carries untouched. Byte 0 is filled in from that level (0/33/67/100), so one battery channel works across every camera generation, at the cost of a reading that steps rather than slides. A drop of 33 points in one sample is the quantisation, not a flat battery. A charging camera of this kind reports charging *instead of* a level, so there is nothing to derive and byte 0 reads **`101`** — one past the top of the camera's range, so "charging" can never be read as a battery level. Byte 0 keeps the `0xFF` sentinel for a camera that is genuinely saying nothing, which is now the only thing it means on the bus. See [`docs/design/gopro-http-status.md`](../../docs/design/gopro-http-status.md) §6.1-§6.2.
 
 ---
 

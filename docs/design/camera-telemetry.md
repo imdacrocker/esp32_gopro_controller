@@ -561,9 +561,18 @@ One deliberate exception, at the packer and nowhere else: where a camera
 reports no percentage at all but does report a bar level — a Hero 4 — frame
 byte 0 carries a percentage derived from the bars, in steps of a third
 ([`gopro-http-status.md`](gopro-http-status.md) §6.2). The struct field, and
-the `battery_pct` the web API serves from it, stay at the sentinel. The
-sentinel still means "no data" everywhere it appears; it just appears on the
-bus only where there is no bar level either.
+the `battery_pct` the web API serves from it, stay at the sentinel.
+
+Such a camera reports charging *instead of* a level (§4.4), so there is
+nothing to derive while it is plugged in, and byte 0 then carries **`101`** —
+`CAMERA_BATT_PCT_CHARGING`, one past the top of the camera's own range so it
+cannot be read as a battery level. That is a marker, not a reading, which is
+why it sits outside 0–100 rather than being pinned to 100.
+
+The sentinel still means "no data" everywhere it appears. On the bus it now
+appears only where the camera is genuinely saying nothing — unreachable, or
+connected with no battery status of any kind — and never for a camera that is
+merely on charge.
 
 The bools have no unknown state, and don't need one: when the camera is
 unreachable `batt_pct` is already `0xFF`, which is the field a consumer gates
@@ -739,7 +748,7 @@ mappings — offsets, widths, multipliers, enum values — is in
 
 | Byte | Field | Encoding |
 |---|---|---|
-| 0 | Battery % | 0–100, `0xFF` = unknown. On a camera with no percentage of its own, derived from byte 6 in steps of a third ([`gopro-http-status.md`](gopro-http-status.md) §6.2) |
+| 0 | Battery % | 0–100, **`101` = charging and this camera reports no percentage**, `0xFF` = unknown. On a camera with no percentage of its own, derived from byte 6 in steps of a third ([`gopro-http-status.md`](gopro-http-status.md) §6.2) |
 | 1 | Flags | bit0 charging · bit1 overheating · bit2 cold · bit3 overheat latched · bits 4–7 reserved |
 | 2 | SD state | `camera_sd_state_t`, 0–6 (§5.1) |
 | 3 | Recording state | `CAMERA_CAN_STATE_*`, 0–3 (§6.6) |

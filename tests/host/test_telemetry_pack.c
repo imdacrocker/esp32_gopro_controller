@@ -440,8 +440,9 @@ void test_bars_unknown_while_charging(void)
     TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_CHARGING,
                            (uint8_t)(out[1] & CAMERA_TELE_FLAG_CHARGING));
     TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_UNKNOWN, out[6]);
-    /* And byte 0 derives nothing from a level that does not exist. */
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
+    /* Byte 0 derives nothing from a level that does not exist, but it does
+     * say "charging" rather than "no data" — see the byte 0 tests below. */
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_CHARGING, out[0]);
 }
 
 void test_bars_and_pct_coexist(void)
@@ -497,6 +498,78 @@ void test_pct_derived_only_when_camera_reports_none(void)
     TEST_ASSERT_EQUAL_HEX8(0x00u, out[0]);
 }
 
+/* ---- Byte 0: charging, on a camera with no percentage -------------------- */
+
+void test_charging_without_percentage_reads_101(void)
+{
+    /* A plugged-in Hero 4: status 2 reports charging INSTEAD of a level, so
+     * there is no percentage and no bar count to derive one from.  Byte 0
+     * says "charging" instead of "no data". */
+    camera_telemetry_t t = unknown_telemetry();
+    t.charging = true;
+
+    uint8_t out[8];
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, out);
+
+    TEST_ASSERT_EQUAL_UINT8(101u, out[0]);
+    TEST_ASSERT_EQUAL_UINT8(CAMERA_BATT_PCT_CHARGING, out[0]);
+    /* Outside the camera's own range, so it can never be a real reading. */
+    TEST_ASSERT_TRUE(CAMERA_BATT_PCT_CHARGING > 100u);
+    TEST_ASSERT_TRUE(CAMERA_BATT_PCT_CHARGING != CAMERA_BATT_PCT_UNKNOWN);
+    /* The flag byte still carries charging too — 101 is a convenience for a
+     * consumer watching one channel, not a replacement for bit 0. */
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_CHARGING,
+                           (uint8_t)(out[1] & CAMERA_TELE_FLAG_CHARGING));
+}
+
+void test_charging_does_not_override_a_real_percentage(void)
+{
+    /* Hero 5 and newer report a percentage that charging does not affect, and
+     * it is the better reading — 101 must not displace it. */
+    camera_telemetry_t t = unknown_telemetry();
+    t.charging = true;
+    t.batt_pct = 42u;
+
+    uint8_t out[8];
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
+
+    TEST_ASSERT_EQUAL_HEX8(42u, out[0]);
+
+    /* Including a camera sitting at a genuine 0% on the charger. */
+    t.batt_pct = 0u;
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
+    TEST_ASSERT_EQUAL_HEX8(0x00u, out[0]);
+}
+
+void test_charging_does_not_override_a_derived_level(void)
+{
+    /* Status 2 cannot report both, so this should not arise from a camera —
+     * but if a level is present it is the more informative value, and the
+     * order the packer applies them in is worth pinning down. */
+    camera_telemetry_t t = unknown_telemetry();
+    t.charging  = true;
+    t.batt_bars = 2u;
+
+    uint8_t out[8];
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
+
+    TEST_ASSERT_EQUAL_HEX8(telemetry_pct_from_bars(2u), out[0]);
+}
+
+void test_unreachable_camera_is_not_charging(void)
+{
+    /* The distinction 101 has to preserve: a camera that is not there reports
+     * nothing at all, and must not look like one that is plugged in. */
+    camera_telemetry_t absent = unknown_telemetry();
+    uint8_t out[8];
+    telemetry_pack_camera(&absent, CAMERA_CAN_STATE_DISCONNECTED, out);
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
+
+    /* And the all-off / NULL frame likewise. */
+    telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, out);
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -527,5 +600,9 @@ int main(void)
     RUN_TEST(test_pct_from_bars_mapping);
     RUN_TEST(test_pct_from_bars_rejects_non_levels);
     RUN_TEST(test_pct_derived_only_when_camera_reports_none);
+    RUN_TEST(test_charging_without_percentage_reads_101);
+    RUN_TEST(test_charging_does_not_override_a_real_percentage);
+    RUN_TEST(test_charging_does_not_override_a_derived_level);
+    RUN_TEST(test_unreachable_camera_is_not_charging);
     return UNITY_END();
 }

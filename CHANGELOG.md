@@ -113,6 +113,21 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   reads "no data" rather than inventing a number. The web UI is unchanged:
   these cameras' cards still show a bars badge rather than a percentage the
   camera never gave.
+- **A camera on charge now reads `101` on the battery channel instead of "no
+  data".** An older camera reports *charging* in place of a battery level, not
+  alongside one, so there was nothing to send while it was plugged in and the
+  channel read `255` — the same thing it reads for a camera that has dropped
+  off the bus entirely, and it read that for as long as the camera stayed on
+  charge. The channel now carries `101`, which is one step past the top of the
+  camera's own range on purpose: it cannot be confused with a real percentage,
+  and a gauge that clamps to 0-100 shows full rather than something
+  nonsensical. It is a marker meaning "charging", not a claim about how full
+  the battery is — the camera does not say, and neither does this. `255` on
+  that channel now means only what it always claimed to: no reading at all.
+  The charging flag and the bar-level channel are unchanged, so nothing that
+  already reads those needs to change. Cameras that report their own
+  percentage are unaffected: charging does not disturb that reading, so they
+  keep sending it.
 
 ### Fixed
 - **RaceCapture showed stale camera state after a shutdown — a camera that was

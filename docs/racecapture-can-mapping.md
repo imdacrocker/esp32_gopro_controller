@@ -81,8 +81,9 @@ channel you'll line up against video and lap boundaries.
 
 Set the battery maximum to **255, not 100** — 255 is the "unknown" value and
 clipping it to 100 would turn "no data" into "full battery", which is exactly
-the confusion the wire format is designed to prevent. Same for `CamNBars`:
-255, not 3.
+the confusion the wire format is designed to prevent. `101` is a real value on
+this channel too, meaning *charging* (§3), so a maximum of 100 would swallow
+that as well. Same for `CamNBars`: 255, not 3.
 
 ---
 
@@ -99,9 +100,14 @@ battery-percentage status at all; it reports a coarse 0-3 bar count, and the
 controller converts it — 0/33/67/100 — so one battery channel works for every
 camera. Expect `100 → 67 → 33 → 0`, four values and nothing between: a 33-point
 drop between samples is the conversion, not a sudden discharge. `CamNBars`
-still carries the camera's own level if you want the raw reading, and `255`
-here still means no reading at all (disconnected, or charging — a charging
-camera reports no level to convert).
+still carries the camera's own level if you want the raw reading.
+
+**`101` means charging**, on a camera that reports no percentage of its own.
+Those cameras report charging *instead of* a level, so there is no percentage
+to send while one is plugged in; `101` is one past the top of the range on
+purpose, so it cannot be mistaken for a reading and a gauge clamped to 0–100
+shows full rather than something nonsensical. `255` here now means only what
+it says: no reading at all.
 
 ### Battery bars (byte 6)
 
@@ -111,8 +117,8 @@ Two things to expect, neither of which is a fault:
 
 - **It reads 255 whenever the charging bit is set.** The camera reports
   charging *instead of* a level, not alongside one, so there is genuinely no
-  bar count while it charges. Read the percentage then, where the camera gives
-  one.
+  bar count while it charges. Read the percentage then: the camera's own,
+  where it gives one, or `101` where it does not.
 - **Cameras that report a percentage report bars too.** Hero 5 and newer, and
   every BLE camera, fill in both, and there `CamNBatt` is the camera's own
   figure — the bars-to-percentage conversion applies only where the camera

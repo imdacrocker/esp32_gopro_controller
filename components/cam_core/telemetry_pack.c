@@ -7,8 +7,10 @@
  * Wire format: docs/design/camera-telemetry.md §6.3.  One 8-byte frame per
  * camera, identical layout in each, transmitted on base + (slot index):
  *
- *   byte 0    battery %          0-100, 0xFF = unknown; on a camera that
- *                                reports no percentage, derived from byte 6
+ *   byte 0    battery %          0-100, 101 = charging (no percentage from
+ *                                this camera), 0xFF = unknown; on a camera
+ *                                that reports no percentage of its own,
+ *                                derived from byte 6
  *   byte 1    flags              bit0 charging      bit1 overheating
  *                                bit2 cold          bit3 overheat latched
  *                                bits 4-7 reserved, zero
@@ -93,10 +95,20 @@ void telemetry_pack_camera(const camera_telemetry_t *tele,
          * bar level that generation does report (gopro-http-status.md §6).
          * Only byte 0 is derived — `tele->batt_pct`, and the `battery_pct`
          * the web API serves from it, still read unknown, so the UI goes on
-         * showing bars as bars.  Byte 0 stays at the sentinel when there is
-         * no bar level either, which includes every charging camera (§4.4),
-         * and a genuine 0% is untouched because 0 is not the sentinel. */
+         * showing bars as bars.  A genuine 0% is untouched, because 0 is not
+         * the sentinel. */
         out[0] = telemetry_pct_from_bars(tele->batt_bars);
+
+        if (out[0] == (uint8_t)CAMERA_BATT_PCT_UNKNOWN && tele->charging) {
+            /* Such a camera reports charging INSTEAD of a level (§4.4), so
+             * there is nothing to derive and byte 0 would otherwise read
+             * "no data" for as long as the camera is plugged in — which is
+             * exactly when an operator looks at it.  101 says "charging"
+             * from outside the camera's own 0-100 range, so it can never be
+             * mistaken for a reading.  Still the sentinel when the camera is
+             * simply unreachable: that is not charging, it is nothing. */
+            out[0] = (uint8_t)CAMERA_BATT_PCT_CHARGING;
+        }
     }
 
     uint8_t flags = 0u;

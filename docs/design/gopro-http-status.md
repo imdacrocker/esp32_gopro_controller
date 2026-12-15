@@ -142,8 +142,9 @@ kind of growth — no new CAN identifier, no channel reconfiguration.
 own: 0/1/2/3 bars become 0/33/67/100 %. Only the CAN frame is derived.
 `camera_telemetry_t.batt_pct`, and the `battery_pct` the web API serves from
 it, stay at the sentinel, so the UI goes on showing a bars badge rather than a
-percentage the camera never gave. §6.2 is why that split, and not the blanket
-refusal this section used to describe.
+percentage the camera never gave. A charging camera of this kind reports no
+level to convert, and byte 0 carries **`101`** for it (§6.1). §6.2 is why that
+split, and not the blanket refusal this section used to describe.
 
 ### 6.1 The trap: a charging camera reports no level
 
@@ -157,6 +158,18 @@ the last one, and both put a number on the dash that the camera is not standing
 behind. Where a camera reports status 70, the percentage is unaffected by
 charging and is the field to read instead — which is the other half of why
 these are two fields and not one.
+
+**On the bus, byte 0 says `101` for this case** (`CAMERA_BATT_PCT_CHARGING`).
+Field-tested behaviour drove it: plug a Hero 4 in and the percentage channel
+went to `255` and stayed there for as long as it was charging — which is
+exactly when someone is looking at it, and is indistinguishable on that channel
+from a camera that has dropped off the bus. `101` is deliberately **not** a
+level: it is one past the top of the camera's range, so it cannot be mistaken
+for a reading, cannot be averaged into one, and a consumer that clamps to
+0–100 degrades to "full" rather than to nonsense. It says only what the camera
+said — *charging* — on the channel someone is already watching. `batt_bars`
+and flag bit 0 are unchanged, so a consumer that wants the distinction without
+the marker still has it.
 
 The BLE path previously discarded the bar level outright for this reason
 (§4.4). It now carries it too: with somewhere honest to put it, throwing the
@@ -189,9 +202,9 @@ What keeps it from being the failure the original rule was guarding against:
   that wants the raw reading has it and the derivation is reversible by
   inspection.
 - **Nothing is derived where there is nothing to derive from.** Bars unknown
-  means byte 0 unknown — a disconnected camera, and every charging one
-  (§6.1) — and bars above `3` (GoPro's `4` is charging, not a fifth bar) are
-  rejected rather than scaled.
+  means byte 0 is not a level: `101` for a charging camera (§6.1) and the
+  `0xFF` sentinel for one that is simply unreachable. Bars above `3` (GoPro's
+  `4` is charging, not a fifth bar) are rejected rather than scaled.
 - **A camera's own percentage always wins.** Byte 0 is only filled in where it
   was already the sentinel, so a genuine `0 %` is never mistaken for "no
   reading" and overwritten.
@@ -376,20 +389,25 @@ empty.
 **Status 70 is absent in both**, so a Hero 4 really has no battery percentage
 and §6's argument for a bars field was necessary rather than theoretical.
 
-Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
+Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
 
-1. **The charging sentinel (§6.1).** Status 2 reporting `4`, and `batt_bars`
-   going to its sentinel while `charging` asserts, is the one documented
-   behaviour most likely to be mistaken for a dropout in the field, and it is
-   the last encoding untested. It needs USB power attached — see the warning
-   under "A camera-side lock-up" below before trying it.
+1. **The charging sentinel (§6.1) — partly observed.** Plugging a Hero 4 in
+   drove the percentage channel to `255`, which is what status 2 reporting `4`
+   produces: `batt_bars` to its sentinel, no level to derive from. That is the
+   behaviour §6.1 describes, and it is why byte 0 now carries `101` there
+   instead. **What has not been read back off the same frame is flag bit 0 and
+   byte 6** — a `255` percentage alone is also what a camera that has gone
+   quiet produces, so confirm the charging bit asserts before trusting `101`
+   to appear. It needs USB power attached — see the warning under "A
+   camera-side lock-up" below before trying it.
 2. Against a capture with a charged battery, confirm the three inferred encodings in §3.1: status
    2's bar values and its `4 = charging` sentinel; status 33's `0 = inserted` /
    `2 = no card`; and that status 35 is **seconds** — cross-check the reported
    minutes against the camera's own on-screen remaining time.
 3. Pull the SD card → `sd_state` reads `removed` on CAN and on the card.
-4. Apply USB power → `charging` asserts, and `batt_bars` goes to `0xFF` while
-   it does (§6.1). That is the designed behaviour, not a regression.
+4. Apply USB power → `charging` asserts, `batt_bars` goes to `0xFF` while it
+   does, and byte 0 reads `101` (§6.1). That is the designed behaviour, not a
+   regression.
 5. **Keepalives undisturbed.** Four cameras paired; watch for any WoL retry or
    disconnect correlating with the poll cadence. This is the regression §7.1
    exists to prevent, and §8.1 is the open question about it.
