@@ -1,8 +1,8 @@
 /*
  * log_ring.h — In-RAM diagnostic log ring buffer.
  *
- * Captures ESP_LOG output to a fixed-size circular buffer in internal SRAM
- * for user-facing diagnostic reports. See docs/design/log-capture.md.
+ * Captures ESP_LOG output to a fixed-size circular buffer in PSRAM for
+ * user-facing diagnostic reports. See docs/design/log-capture.md.
  *
  * Boot sequence (from app_main):
  *   log_ring_init();                       // first call, before NVS
@@ -22,10 +22,19 @@ extern "C" {
 #endif
 
 /*
- * Install the esp_log vprintf hook and raise the runtime level to DEBUG so
- * the hook receives DEBUG (and VERBOSE, if compiled in) lines. The ring
- * starts ENABLED so any logs emitted before NVS is up are captured. Safe to
- * call as the very first line of app_main(). Idempotent.
+ * Allocate the ring from PSRAM, install the esp_log vprintf hook, and raise
+ * the runtime level to DEBUG so the hook receives DEBUG (and VERBOSE, if
+ * compiled in) lines. The ring starts ENABLED so any logs emitted before NVS
+ * is up are captured. Safe to call as the very first line of app_main():
+ * PSRAM is mapped and heap-registered during startup, before app_main runs.
+ * Idempotent.
+ *
+ * Returns ESP_ERR_NO_MEM if the PSRAM allocation fails (an app built without
+ * PSRAM). In that case the hook is NOT installed and nothing is captured;
+ * console logging keeps IDF's default behaviour and every other entry point
+ * here degrades to a no-op, with log_ring_get_stats reporting capacity 0.
+ * There is no internal-RAM fallback — the sizes this ring is built for do
+ * not fit in internal DRAM.
  */
 esp_err_t log_ring_init(void);
 
@@ -58,8 +67,9 @@ void log_ring_load_persisted_enabled(void);
  * The callback receives chunks of up to ~2 KB. Return ESP_OK to continue;
  * return any other value to abort, which log_ring_stream propagates back.
  *
- * No heap allocation. Cannot fail with NO_MEM. Safe to call against a full
- * 64 KB ring even when the heap is fragmented.
+ * No heap allocation on this path (the chunk buffer is on the stack), so it
+ * cannot fail with NO_MEM and is safe to call against a full ring of any
+ * configured size even when the heap is fragmented.
  */
 typedef esp_err_t (*log_ring_write_cb_t)(void *arg, const char *data, size_t n);
 
@@ -70,7 +80,7 @@ esp_err_t log_ring_stream(log_ring_write_cb_t cb, void *arg);
 void log_ring_clear(void);
 
 typedef struct {
-    size_t   capacity;
+    size_t   capacity;            /* 0 if the ring was never allocated */
     size_t   used;
     uint64_t bytes_written_total;
     uint64_t lines_dropped_total;

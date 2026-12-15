@@ -50,11 +50,12 @@ CONFIG_LOG_TIMESTAMP_SOURCE_RTOS=y
 CONFIG_LOG_COLORS=y                   # ANSI colors over USB serial
 
 # Diagnostic log ring buffer (docs/design/log-capture.md).
-# Kept at 64 KB because 128 KB starved the heap (largest contiguous block
-# dropped to ~7.7 KB, smaller than the smallest web UI file). To enlarge,
-# move the ring to PSRAM rather than growing static DRAM. See §10 of
-# docs/design/log-capture.md.
-CONFIG_LOG_RING_SIZE_KB=64
+# The ring is allocated from PSRAM, not static DRAM, so this costs no internal
+# SRAM at all -- the 64 KB .bss array it replaced is gone. 1 MB buys ~29 h of
+# today's steady-state logging, or ~75 min with the per-packet sites raised to
+# DEBUG, which 64 KB could not do at all. Must stay a power of two (see
+# components/log_ring/Kconfig). See §10 of docs/design/log-capture.md.
+CONFIG_LOG_RING_SIZE_KB=1024
 
 # Increase the CPU clock.  This may be causing issues when only on USB power?  Leaving off for now
 #CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
