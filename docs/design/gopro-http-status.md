@@ -128,22 +128,22 @@ whichever landed last.
 
 Telemetry is a read-only side channel here. It does not participate in control.
 
-## 6. Battery: bars, and why there is no fake percentage
+## 6. Battery: bars, and the percentage derived from them
 
 **A Hero 4 has no battery percentage.** Status 70 first appears on Hero 5.
 All a Hero 4 reports is status 2: a level of 0–3 bars.
 
-The obvious move is to map bars onto `batt_pct` — 0/1/2/3 to 10/35/60/90 or
-similar — and let every existing consumer, CAN channel and UI pill work
-unchanged. It was rejected. The whole telemetry design is built on the rule
-that a value must never be fabricated (`camera-telemetry.md` §5.2: unknown is
-never zero, because a precise-looking number on a dash gets believed). A
-RaceCapture log showing "35 %" when the camera said "one bar" is exactly that
-failure, and it would be indistinguishable from a real reading forever after.
-
 So bars get a field of their own: `camera_telemetry_t.batt_bars`, carried in
 **frame byte 6**, which `camera-telemetry.md` §6.1 reserved for precisely this
 kind of growth — no new CAN identifier, no channel reconfiguration.
+
+**CAN frame byte 0 is then filled in from byte 6**, by
+`telemetry_pct_from_bars()`, for any camera that reports no percentage of its
+own: 0/1/2/3 bars become 0/33/67/100 %. Only the CAN frame is derived.
+`camera_telemetry_t.batt_pct`, and the `battery_pct` the web API serves from
+it, stay at the sentinel, so the UI goes on showing a bars badge rather than a
+percentage the camera never gave. §6.2 is why that split, and not the blanket
+refusal this section used to describe.
 
 ### 6.1 The trap: a charging camera reports no level
 
@@ -162,6 +162,41 @@ The BLE path previously discarded the bar level outright for this reason
 (§4.4). It now carries it too: with somewhere honest to put it, throwing the
 reading away was the worse of the two options, and both transports reporting
 the same shape is what keeps the CAN frame and the UI transport-agnostic.
+
+### 6.2 Why byte 0 is derived, when it originally was not
+
+The first version of this design refused the mapping outright. The whole
+telemetry design is built on the rule that a value must never be fabricated
+(`camera-telemetry.md` §5.2: unknown is never zero, because a precise-looking
+number on a dash gets believed), and a log reading "35 %" when the camera only
+ever said "one bar" is exactly that failure.
+
+**Bench testing with a Hero 4 reversed it.** The honest version of byte 0 is a
+channel that reads `255` forever for a whole camera generation: a gauge that
+never moves and a logged channel that has to be masked per camera — the same
+"no data" the sentinel exists to signal, with none of the usefulness. A
+percentage that steps in thirds is coarse, but it moves when the battery moves,
+it needs no per-camera channel configuration, and it means one battery channel
+works across every generation.
+
+What keeps it from being the failure the original rule was guarding against:
+
+- **The steps are visible as steps.** Byte 0 takes four values only — 0, 33,
+  67, 100 — so a log that drops 33 points in one sample is showing the
+  quantisation, not a sudden discharge. **This is accepted, not a defect**: the
+  alternative on these cameras was no reading at all.
+- **Byte 6 still carries the camera's own level**, untouched, so a consumer
+  that wants the raw reading has it and the derivation is reversible by
+  inspection.
+- **Nothing is derived where there is nothing to derive from.** Bars unknown
+  means byte 0 unknown — a disconnected camera, and every charging one
+  (§6.1) — and bars above `3` (GoPro's `4` is charging, not a fifth bar) are
+  rejected rather than scaled.
+- **A camera's own percentage always wins.** Byte 0 is only filled in where it
+  was already the sentinel, so a genuine `0 %` is never mistaken for "no
+  reading" and overwritten.
+- **Only the bus sees it.** `/api/cameras` and the web UI are unchanged — the
+  percentage field there is still the camera's own or `null`.
 
 ## 7. Implementation
 

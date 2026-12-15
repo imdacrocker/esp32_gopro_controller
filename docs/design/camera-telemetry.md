@@ -557,6 +557,14 @@ reads as a genuine emergency. The sentinels let RaceCapture mask the channel
 instead. `batt_pct` of `0xFF` is unambiguous because the camera's own range
 is 0–100.
 
+One deliberate exception, at the packer and nowhere else: where a camera
+reports no percentage at all but does report a bar level — a Hero 4 — frame
+byte 0 carries a percentage derived from the bars, in steps of a third
+([`gopro-http-status.md`](gopro-http-status.md) §6.2). The struct field, and
+the `battery_pct` the web API serves from it, stay at the sentinel. The
+sentinel still means "no data" everywhere it appears; it just appears on the
+bus only where there is no bar level either.
+
 The bools have no unknown state, and don't need one: when the camera is
 unreachable `batt_pct` is already `0xFF`, which is the field a consumer gates
 on. A stray `charging = 0` beside it carries no additional claim. Spending a
@@ -731,7 +739,7 @@ mappings — offsets, widths, multipliers, enum values — is in
 
 | Byte | Field | Encoding |
 |---|---|---|
-| 0 | Battery % | 0–100, `0xFF` = unknown |
+| 0 | Battery % | 0–100, `0xFF` = unknown. On a camera with no percentage of its own, derived from byte 6 in steps of a third ([`gopro-http-status.md`](gopro-http-status.md) §6.2) |
 | 1 | Flags | bit0 charging · bit1 overheating · bit2 cold · bit3 overheat latched · bits 4–7 reserved |
 | 2 | SD state | `camera_sd_state_t`, 0–6 (§5.1) |
 | 3 | Recording state | `CAMERA_CAN_STATE_*`, 0–3 (§6.6) |

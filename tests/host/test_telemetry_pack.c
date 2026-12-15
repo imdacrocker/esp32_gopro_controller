@@ -398,9 +398,10 @@ void test_bars_full_range_passes_through(void)
         telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
 
         TEST_ASSERT_EQUAL_HEX8(bars, out[6]);
-        /* Bars must not disturb the percentage, which stays unknown here —
-         * a Hero4 reports bars and no percentage at all. */
-        TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
+        /* A Hero4 reports bars and no percentage at all, so byte 0 carries
+         * the percentage derived from them while byte 6 keeps the camera's
+         * own reading untouched. */
+        TEST_ASSERT_EQUAL_HEX8(telemetry_pct_from_bars(bars), out[0]);
     }
 }
 
@@ -439,6 +440,8 @@ void test_bars_unknown_while_charging(void)
     TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_CHARGING,
                            (uint8_t)(out[1] & CAMERA_TELE_FLAG_CHARGING));
     TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_UNKNOWN, out[6]);
+    /* And byte 0 derives nothing from a level that does not exist. */
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
 }
 
 void test_bars_and_pct_coexist(void)
@@ -453,6 +456,45 @@ void test_bars_and_pct_coexist(void)
 
     TEST_ASSERT_EQUAL_HEX8(84u, out[0]);
     TEST_ASSERT_EQUAL_HEX8(3u,  out[6]);
+}
+
+/* ---- Byte 0 derived from bars -------------------------------------------- */
+
+void test_pct_from_bars_mapping(void)
+{
+    /* Quantised in thirds, rounded, and 3 bars is exactly full. */
+    TEST_ASSERT_EQUAL_UINT8(0u,   telemetry_pct_from_bars(0u));
+    TEST_ASSERT_EQUAL_UINT8(33u,  telemetry_pct_from_bars(1u));
+    TEST_ASSERT_EQUAL_UINT8(67u,  telemetry_pct_from_bars(2u));
+    TEST_ASSERT_EQUAL_UINT8(100u, telemetry_pct_from_bars(CAMERA_BATT_BARS_MAX));
+}
+
+void test_pct_from_bars_rejects_non_levels(void)
+{
+    /* No level in, no percentage out.  A charging camera lands here (§4.4). */
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN,
+                           telemetry_pct_from_bars((uint8_t)CAMERA_BATT_BARS_UNKNOWN));
+    /* GoPro's 4 is "charging", not a fifth bar — never 133%. */
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, telemetry_pct_from_bars(4u));
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, telemetry_pct_from_bars(254u));
+}
+
+void test_pct_derived_only_when_camera_reports_none(void)
+{
+    /* A camera with its own percentage keeps it, whatever the bars say. */
+    camera_telemetry_t t = unknown_telemetry();
+    t.batt_pct  = 12u;
+    t.batt_bars = CAMERA_BATT_BARS_MAX;
+
+    uint8_t out[8];
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
+    TEST_ASSERT_EQUAL_HEX8(12u, out[0]);
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_BARS_MAX, out[6]);
+
+    /* And a genuine 0% is not mistaken for "no reading" and overwritten. */
+    t.batt_pct = 0u;
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
+    TEST_ASSERT_EQUAL_HEX8(0x00u, out[0]);
 }
 
 int main(void)
@@ -482,5 +524,8 @@ int main(void)
     RUN_TEST(test_bars_zero_is_distinct_from_unknown);
     RUN_TEST(test_bars_unknown_while_charging);
     RUN_TEST(test_bars_and_pct_coexist);
+    RUN_TEST(test_pct_from_bars_mapping);
+    RUN_TEST(test_pct_from_bars_rejects_non_levels);
+    RUN_TEST(test_pct_derived_only_when_camera_reports_none);
     return UNITY_END();
 }

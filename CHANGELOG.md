@@ -96,6 +96,24 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   wired firmware's USB driver reports no telemetry yet. See
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
+### Changed
+- **An older camera's battery now reaches the CAN bus as a percentage, in
+  steps of a third.** A Hero 4 has no battery percentage of its own — all it
+  reports is a coarse 0-3 bar level — so the battery channel read "no data"
+  for those cameras however full the battery was, and a dash gauge fed from it
+  never moved. The controller now fills that channel in from the bar level:
+  100, then 67, then 33, then 0. The reading therefore **drops in large jumps
+  instead of sliding**, which is the conversion and not a sudden discharge, and
+  it is not comparable with a camera that reports its own figure. The camera's
+  own bar level is still sent alongside it, untouched, for anyone who wants the
+  raw reading. Cameras that do report a percentage (Hero 5 and newer, and every
+  Bluetooth camera) are unaffected and still send their own, including a
+  genuine 0 %. Where there is no bar level either — a disconnected camera, or a
+  charging one, which reports charging *instead of* a level — the channel still
+  reads "no data" rather than inventing a number. The web UI is unchanged:
+  these cameras' cards still show a bars badge rather than a percentage the
+  camera never gave.
+
 ### Fixed
 - **RaceCapture showed stale camera state after a shutdown — a camera that was
   off could still read as connected, or even recording.** On reaching

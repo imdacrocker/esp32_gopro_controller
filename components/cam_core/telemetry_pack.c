@@ -7,7 +7,8 @@
  * Wire format: docs/design/camera-telemetry.md §6.3.  One 8-byte frame per
  * camera, identical layout in each, transmitted on base + (slot index):
  *
- *   byte 0    battery %          0-100, 0xFF = unknown
+ *   byte 0    battery %          0-100, 0xFF = unknown; on a camera that
+ *                                reports no percentage, derived from byte 6
  *   byte 1    flags              bit0 charging      bit1 overheating
  *                                bit2 cold          bit3 overheat latched
  *                                bits 4-7 reserved, zero
@@ -40,6 +41,20 @@ uint16_t telemetry_minutes_from_seconds(uint32_t seconds)
     return (uint16_t)minutes;
 }
 
+uint8_t telemetry_pct_from_bars(uint8_t bars)
+{
+    if (bars > CAMERA_BATT_BARS_MAX) {
+        /* Covers CAMERA_BATT_BARS_UNKNOWN (0xFF) and GoPro's 4 ("charging",
+         * not a fifth bar) alike: no level in, no percentage out. */
+        return (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
+    }
+    /* Rounded, so 2 bars reads 67 rather than 66 and 3 bars reads exactly
+     * 100.  The same mapping the web UI already uses to fill its battery
+     * glyph from a bar count. */
+    return (uint8_t)((bars * 100u + CAMERA_BATT_BARS_MAX / 2u)
+                     / CAMERA_BATT_BARS_MAX);
+}
+
 /* ---- Packing -------------------------------------------------------------- */
 
 void telemetry_pack_camera(const camera_telemetry_t *tele,
@@ -69,10 +84,20 @@ void telemetry_pack_camera(const camera_telemetry_t *tele,
         return;
     }
 
-    /* Passed through verbatim, including the 0xFF sentinel.  No clamping:
+    /* Passed through verbatim where the camera reports one.  No clamping:
      * the value's range is the camera's business and a silent fix-up here
      * would hide a parser bug rather than surface it. */
     out[0] = tele->batt_pct;
+    if (out[0] == (uint8_t)CAMERA_BATT_PCT_UNKNOWN) {
+        /* Hero 4-class: no status 70 at all, so byte 0 is filled in from the
+         * bar level that generation does report (gopro-http-status.md §6).
+         * Only byte 0 is derived — `tele->batt_pct`, and the `battery_pct`
+         * the web API serves from it, still read unknown, so the UI goes on
+         * showing bars as bars.  Byte 0 stays at the sentinel when there is
+         * no bar level either, which includes every charging camera (§4.4),
+         * and a genuine 0% is untouched because 0 is not the sentinel. */
+        out[0] = telemetry_pct_from_bars(tele->batt_bars);
+    }
 
     uint8_t flags = 0u;
     if (tele->charging)         { flags |= (uint8_t)CAMERA_TELE_FLAG_CHARGING; }

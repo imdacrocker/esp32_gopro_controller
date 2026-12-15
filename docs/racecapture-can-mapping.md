@@ -94,11 +94,14 @@ the confusion the wire format is designed to prevent. Same for `CamNBars`:
 reported a battery level (disconnected, or an older model that doesn't answer
 that status). It is not 0%, and it is not an error.
 
-**A Hero 4 always reads 255 here.** That generation has no battery-percentage
-status at all; it reports a coarse bar count instead, in byte 6. If you run
-Hero 4s, map `CamNBars` and ignore `CamNBatt` — the controller deliberately
-does not convert bars into a percentage, because a log showing "35 %" when the
-camera only ever said "one bar" is a number nothing stands behind.
+**On a Hero 4 this channel steps in thirds.** That generation has no
+battery-percentage status at all; it reports a coarse 0-3 bar count, and the
+controller converts it — 0/33/67/100 — so one battery channel works for every
+camera. Expect `100 → 67 → 33 → 0`, four values and nothing between: a 33-point
+drop between samples is the conversion, not a sudden discharge. `CamNBars`
+still carries the camera's own level if you want the raw reading, and `255`
+here still means no reading at all (disconnected, or charging — a charging
+camera reports no level to convert).
 
 ### Battery bars (byte 6)
 
@@ -111,9 +114,11 @@ Two things to expect, neither of which is a fault:
   bar count while it charges. Read the percentage then, where the camera gives
   one.
 - **Cameras that report a percentage report bars too.** Hero 5 and newer, and
-  every BLE camera, fill in both. They do not always agree closely — bars are
-  quantised to four steps — so pick one as your primary channel per camera
-  type rather than averaging them.
+  every BLE camera, fill in both, and there `CamNBatt` is the camera's own
+  figure — the bars-to-percentage conversion applies only where the camera
+  reports no percentage at all. The two do not always agree closely, bars
+  being quantised to four steps, so pick one as your primary channel per
+  camera type rather than averaging them.
 
 ### Flags (byte 1)
 

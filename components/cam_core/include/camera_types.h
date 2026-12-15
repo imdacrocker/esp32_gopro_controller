@@ -186,7 +186,14 @@ typedef struct {
      *
      * Hero5 and newer only.  A Hero 4 has no percentage field at all and
      * leaves this at the sentinel, reporting `batt_bars` instead — see
-     * docs/design/gopro-http-status.md. */
+     * docs/design/gopro-http-status.md.
+     *
+     * This field stays exactly as the camera reported it, sentinel included,
+     * and so does the `battery_pct` the web API serves from it.  The CAN
+     * frame's byte 0 does not: the packer fills it in from `batt_bars` via
+     * telemetry_pct_from_bars() when this is unknown, because a dash channel
+     * reading "no data" for a whole camera generation turned out to be worse
+     * than one that steps in thirds (gopro-http-status.md §6). */
     uint8_t           batt_pct;
     /* 0-CAMERA_BATT_BARS_MAX, or CAMERA_BATT_BARS_UNKNOWN.  GoPro status 2.
      *
@@ -267,6 +274,25 @@ uint16_t telemetry_minutes_from_seconds(uint32_t seconds);
  * No side effects, no platform dependencies (§23.2).
  */
 camera_sd_state_t telemetry_sd_state_from_gopro(uint8_t raw);
+
+/*
+ * Map a 0-CAMERA_BATT_BARS_MAX bar level onto the 0-100 percentage CAN frame
+ * byte 0 carries, for the Hero 4-class cameras that report no percentage of
+ * their own (GoPro status 70 first appears on Hero 5).
+ *
+ * Bars are quantised, so the result is: 0, 33, 67, 100 and nothing between.
+ * A channel fed from this drops in large steps and is not comparable with a
+ * camera's own percentage — accepted deliberately, because byte 0 sitting at
+ * the sentinel for every Hero 4 was the worse of the two
+ * (docs/design/gopro-http-status.md §6).
+ *
+ * CAMERA_BATT_BARS_UNKNOWN, and any value above CAMERA_BATT_BARS_MAX (GoPro's
+ * 4 means charging, not a fifth bar), map to CAMERA_BATT_PCT_UNKNOWN: no
+ * level in, no percentage out.  Lives here so the mapping is host-testable;
+ * telemetry_pack_camera() calls it.
+ * No side effects, no platform dependencies (§23.2).
+ */
+uint8_t telemetry_pct_from_bars(uint8_t bars);
 
 /*
  * Pack one camera's telemetry plus its recording state into the 8-byte CAN
