@@ -31,11 +31,25 @@ static const char *TAG = "ble_core";
  * NimBLE reports event->disconnect.reason as a host error code
  * (BLE_HS_HCI_ERR(x) == 0x200 + x), so the raw value printed as a decimal —
  * "reason=574" — told a field reader nothing.  Which code it is matters a lot
- * when diagnosing flakiness: 0x3E means the link-layer connection never
- * established, 0x08 means we lost an established link (range or radio
- * coexistence), and 0x13/0x16 mean somebody asked for the disconnect — either
- * the camera, or our own stack (e.g. NimBLE killing a connection whose GATT
- * procedure never completed).
+ * when diagnosing flakiness, and 0x13 vs 0x16 in particular says WHO hung up:
+ *
+ *   0x3E  the link-layer connection never established.
+ *   0x08  we lost an established link: it went deaf and the supervision
+ *         timeout expired (range, radio coexistence, camera crash/battery).
+ *   0x13  BLE_ERR_REM_USER_CONN_TERM — the REMOTE side terminated.  The peer
+ *         sent LL_TERMINATE_IND; the camera chose to hang up (power-off,
+ *         sleep, its own policy).  This code never comes from our own stack.
+ *   0x16  BLE_ERR_CONN_TERM_LOCAL — our host terminated a live link, and the
+ *         peer acknowledged it.
+ *
+ * The 0x13 label used to read "remote user or local host", which conflated the
+ * two and cost a real diagnosis: a capture showing a camera hanging up on us
+ * read as "could have been either".  The distinction is not a guess — it was
+ * measured on hardware.  Our own ble_gap_terminate() passes 0x13 as the reason
+ * sent TO the peer, but what the LOCAL controller reports for our own
+ * termination is 0x16 (observed: a watchdog terminate on a live link reported
+ * 0x16 30 ms later).  When we terminate a link the controller has already
+ * lost, it reports the real cause instead — 0x08, not 0x16.
  */
 static const char *hci_reason_str(uint8_t reason)
 {
@@ -46,7 +60,7 @@ static const char *hci_reason_str(uint8_t reason)
     case BLE_ERR_MEM_CAPACITY:       return "memory capacity exceeded";
     case BLE_ERR_CONN_SPVN_TMO:      return "supervision timeout";
     case BLE_ERR_CONN_ESTABLISHMENT: return "connection failed to be established";
-    case BLE_ERR_REM_USER_CONN_TERM: return "terminated by remote user or local host";
+    case BLE_ERR_REM_USER_CONN_TERM: return "terminated by remote (the camera hung up)";
     case BLE_ERR_RD_CONN_TERM_RESRCS:return "remote terminated: low resources";
     case BLE_ERR_RD_CONN_TERM_PWROFF:return "remote terminated: powering off";
     case BLE_ERR_CONN_TERM_LOCAL:    return "terminated by local host";
