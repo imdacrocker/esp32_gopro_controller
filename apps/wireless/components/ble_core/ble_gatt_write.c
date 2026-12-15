@@ -57,12 +57,42 @@ static const char *TAG = "ble_core";
  *
  * On expiry we terminate the link rather than sending the next queued write:
  * NimBLE offers no way to cancel the orphaned proc, so transmitting again
- * would recreate exactly the pipelining this file exists to prevent.  A
- * camera that has not answered a Write Request in 5 s is not usable, and
- * dropping the link lets the background scan reconnect in a few seconds
- * instead of stalling silently until NimBLE's own 30 s timeout.
+ * would recreate exactly the pipelining this file exists to prevent.  That
+ * part is forced on us; what the deadline should be is not.
+ *
+ * A single 5 s deadline was wrong, and hardware showed why.  A status-poll
+ * write went unanswered, this watchdog terminated, and the camera
+ * acknowledged our terminate 30 ms later with reason 0x16 — it was alive and
+ * healthy at the link layer, merely slow to answer one ATT request (a GoPro
+ * busy with SD or a mode change can be).  We destroyed a working link and
+ * then spent ~8 s on a reconnect plus a 4.7 s uncached GATT re-walk.
+ *
+ * The supervision timeout gives the honest dividing line.  A link that is
+ * genuinely deaf is dropped by the controller after
+ * CONN_SUPERVISION_TIMEOUT_10MS (6 s, ble_scan.c) and the DISCONNECT handler
+ * calls ble_core_gatt_write_flush(), so the dead-link case never needs this
+ * watchdog at all.  Anything still outstanding past 6 s is therefore a live
+ * peer that has not answered — and killing it is the wrong response.
+ *
+ * So the deadline follows the entry's priority:
+ *
+ *   PERIODIC — a keepalive or status poll.  Nothing is waiting on it and it
+ *              comes round again, so give the camera room to be busy.  Well
+ *              past the supervision timeout, well under NimBLE's 30 s.
+ *   COMMAND  — the shutter path.  The latency contract above says a command
+ *              is never queued behind more than one request, so a stuck write
+ *              must still fail fast; a late shutter is worthless.
+ *
+ * A COMMAND arriving behind an in-flight PERIODIC therefore pulls the
+ * deadline in to the command bound (see wdog_arm_locked), so the generous
+ * periodic timeout can never delay a shutter.
  */
-#define GATT_WRITE_TIMEOUT_MS  5000
+#define GATT_WRITE_TIMEOUT_CMD_MS       5000
+#define GATT_WRITE_TIMEOUT_PERIODIC_MS 12000
+
+/* Shortest deadline worth arming: one tick at the lowest plausible FreeRTOS
+ * rate (100 Hz).  Below this the callout can round down to zero ticks. */
+#define WDOG_MIN_ARM_MS                   10
 
 /*
  * Ordering lives in gatt_write_queue.c (pure, host-tested).  This file owns
@@ -87,6 +117,10 @@ typedef struct {
     gatt_wq_t                q;
     struct ble_npl_callout   wdog;
     bool                     wdog_inited;
+    /* When the in-flight request was transmitted, for an accurate "unanswered
+     * after N ms" in the log and so a COMMAND can shorten an already-running
+     * periodic deadline without extending it. */
+    uint32_t                 in_flight_since;
 } gatt_write_link_t;
 
 /*
@@ -98,6 +132,16 @@ typedef struct {
                                                    ((uint32_t)(idx) & 0x0Fu)))
 #define WDONE_IDX(tok)        ((int)((uintptr_t)(tok) & 0x0Fu))
 #define WDONE_GEN(tok)        ((uint32_t)((uintptr_t)(tok) >> 4))
+
+/*
+ * NimBLE's clock is a tick counter; the write deadlines are in ms.  Unsigned
+ * subtraction of two of these is wraparound-safe for the intervals here (a
+ * single request, always well under a minute).
+ */
+static inline uint32_t npl_now_ms(void)
+{
+    return ble_npl_time_ticks_to_ms32(ble_npl_time_get());
+}
 
 static gatt_write_link_t s_links[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
 static bool              s_links_inited;
@@ -221,14 +265,61 @@ static int on_write_done(uint16_t conn_handle, const struct ble_gatt_error *erro
     return 0;
 }
 
+/*
+ * (Re)arm the watchdog for the in-flight entry, measured from when that entry
+ * actually went on the wire.
+ *
+ * `to_command_bound` is for a COMMAND landing behind an in-flight PERIODIC: the
+ * deadline is pulled in to the command bound, never pushed out, so unrelated
+ * traffic can never hand a stuck periodic write a fresh lease.
+ */
+static void wdog_arm_locked(gatt_write_link_t *lk, bool to_command_bound)
+{
+    if (!lk->in_flight) {
+        return;
+    }
+
+    uint32_t budget = (to_command_bound ||
+                       lk->in_flight->prio == GATT_WQ_PRIO_COMMAND)
+                          ? GATT_WRITE_TIMEOUT_CMD_MS
+                          : GATT_WRITE_TIMEOUT_PERIODIC_MS;
+
+    /* Clamp to a whole tick: ble_npl_time_ms_to_ticks32() truncates, so a
+     * sub-tick value becomes a 0-tick callout, which is not reliably armed. */
+    uint32_t elapsed = npl_now_ms() - lk->in_flight_since;
+    uint32_t remain  = (elapsed >= budget) ? 0u : (budget - elapsed);
+    if (remain < WDOG_MIN_ARM_MS) {
+        remain = WDOG_MIN_ARM_MS;
+    }
+
+    ble_npl_callout_stop(&lk->wdog);
+    ble_npl_callout_reset(&lk->wdog, ble_npl_time_ms_to_ticks32(remain));
+}
+
 static void wdog_fire(struct ble_npl_event *ev)
 {
     gatt_write_link_t *lk = ble_npl_event_get_arg(ev);
     if (!lk || !lk->in_flight) return;
 
-    uint16_t conn = lk->conn_handle;
-    ESP_LOGW(TAG, "gatt write unanswered after %d ms: conn=%u attr=%u — terminating link",
-             GATT_WRITE_TIMEOUT_MS, conn, lk->in_flight->attr_handle);
+    uint16_t conn    = lk->conn_handle;
+    uint32_t elapsed = npl_now_ms() - lk->in_flight_since;
+
+    /*
+     * A deaf link is dropped by the controller after the supervision timeout
+     * and cleaned up by the DISCONNECT handler, so a connection still present
+     * here is one whose peer is answering at the link layer: alive, and simply
+     * not answering this request.  Record which it was — the two have
+     * different causes and the ring is all a field reader gets.
+     */
+    struct ble_gap_conn_desc desc;
+    bool link_up = (ble_gap_conn_find(conn, &desc) == 0);
+
+    ESP_LOGW(TAG,
+             "gatt write unanswered after %u ms: conn=%u attr=%u prio=%s (%s) — terminating link",
+             (unsigned)elapsed, conn, lk->in_flight->attr_handle,
+             lk->in_flight->prio == GATT_WQ_PRIO_COMMAND ? "command" : "periodic",
+             link_up ? "link still up — camera alive but unresponsive at ATT"
+                     : "link already gone");
 
     gatt_wq_entry_t *e = lk->in_flight;
     lk->in_flight = NULL;
@@ -239,8 +330,10 @@ static void wdog_fire(struct ble_npl_event *ev)
     ble_core_gatt_write_flush(conn);
 
     /* The orphaned NimBLE proc cannot be cancelled, so do not transmit again
-     * on this bearer.  Drop the link; reconnect is seconds, NimBLE's own
-     * timeout would be 30 s. */
+     * on this bearer: with the bearer wedged the link is unusable either way,
+     * and NimBLE would terminate it itself at 30 s.  Dropping it now hands the
+     * slot back to the background scan sooner.  What changed is the deadline
+     * that gets us here, not this: see GATT_WRITE_TIMEOUT_PERIODIC_MS. */
     ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
 }
 
@@ -259,8 +352,8 @@ static void pump_locked(gatt_write_link_t *lk)
                                        e->data, e->len, on_write_done,
                                        WDONE_TOKEN(lk - s_links, lk->generation));
         if (rc == 0) {
-            ble_npl_callout_reset(&lk->wdog,
-                                  ble_npl_time_ms_to_ticks32(GATT_WRITE_TIMEOUT_MS));
+            lk->in_flight_since = npl_now_ms();
+            wdog_arm_locked(lk, false);
             return;
         }
 
@@ -299,11 +392,23 @@ static void do_gatt_write(struct ble_npl_event *ev)
         return;
     }
 
+    /* gatt_wq_push may hand e straight back as overflow, after which it is
+     * freed by finish_dropped — read what we need from it first. */
+    gatt_wq_prio_t pushed_prio = e->prio;
+
     gatt_wq_entry_t *dropped = NULL;
     gatt_wq_push(&lk->q, e, &dropped);
     finish_dropped(conn, dropped);
 
     pump_locked(lk);
+
+    /* Bearer was busy with a periodic write and a command is now waiting on it:
+     * hold that write to the command deadline so the generous periodic budget
+     * cannot delay a shutter. */
+    if (pushed_prio == GATT_WQ_PRIO_COMMAND && lk->in_flight &&
+        lk->in_flight->prio == GATT_WQ_PRIO_PERIODIC) {
+        wdog_arm_locked(lk, true);
+    }
 }
 
 esp_err_t ble_core_gatt_write_ex(uint16_t conn_handle, uint16_t attr_handle,
