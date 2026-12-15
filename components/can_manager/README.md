@@ -176,7 +176,7 @@ Note that overheating is a **late** signal. GoPro asserts it once the camera is 
 
 Telemetry is populated for cameras on the BLE (Open GoPro) path, and for Hero 4-class cameras over the legacy gpControl HTTP API (see [`docs/design/gopro-http-status.md`](../../docs/design/gopro-http-status.md)). Hero 3-class and USB cameras leave the driver hook unimplemented and report all-unknown.
 
-**A Hero 4 reports `255` battery with a real bar count.** It has no battery-percentage status at all — byte 0 stays at the unknown sentinel and byte 6 carries the camera's own 0-3 level. That is not a fault; it is the only battery reading that generation gives, and byte 0 is deliberately not filled in with a number derived from it.
+**A Hero 4's battery percentage moves in jumps of a third.** It has no battery-percentage status at all — all it reports is a 0-3 bar level, which byte 6 carries untouched. Byte 0 is filled in from that level (0/33/67/100), so one battery channel works across every camera generation, at the cost of a reading that steps rather than slides. A drop of 33 points in one sample is the quantisation, not a flat battery. Where there is no bar level either — a disconnected camera, or a charging one — byte 0 stays at the `0xFF` sentinel. See [`docs/design/gopro-http-status.md`](../../docs/design/gopro-http-status.md) §6.2.
 
 ---
 
