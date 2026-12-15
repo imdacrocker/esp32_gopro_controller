@@ -37,16 +37,24 @@ static const char *TAG = "gopro_rc/cmd";
  * body (after stripping the response headers) NUL-terminated; silently
  * truncated if buf_len-1 is exceeded.
  *
- * `quiet` demotes the per-stage trace below from INFO to DEBUG.  Pass true
+ * `quiet` demotes the per-stage trace below from INFO to VERBOSE.  Pass true
  * from anything that calls this on a timer: the trace is five lines per
  * request, which at the telemetry poll's cadence would fill the 64 kB log ring
  * with HTTP chatter and bury everything else.  One-shot callers (date/time,
  * sleep) pass false and keep the trace, which is what makes a camera-specific
  * failure legible.  Warnings are not affected by this flag.
+ *
+ * VERBOSE rather than DEBUG, because DEBUG did not actually achieve the
+ * paragraph above: log_ring_init() raises "*" to ESP_LOG_DEBUG so the
+ * diagnostic ring captures DEBUG, and this component is not on its denylist of
+ * silenced tags.  The quiet path therefore still landed in every field
+ * capture — 14% of a real 64 kB report, next to under 1% for the BLE cameras
+ * the report was pulled to diagnose.  Anything demoted for volume has to clear
+ * the ring's floor, not just INFO.
  */
 #define HTTP_TRACE(fmt, ...)                                   \
     do {                                                       \
-        if (quiet) { ESP_LOGD(TAG, fmt, ##__VA_ARGS__); }      \
+        if (quiet) { ESP_LOGV(TAG, fmt, ##__VA_ARGS__); }      \
         else       { ESP_LOGI(TAG, fmt, ##__VA_ARGS__); }      \
     } while (0)
 

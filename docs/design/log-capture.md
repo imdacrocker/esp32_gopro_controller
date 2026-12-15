@@ -40,7 +40,8 @@ report flow. Companion to [`camera-manager.md`](camera-manager.md),
 | Noisy-tag silencing | A short allow-list of known-noisy ESP-IDF internal tags (`httpd_*`, `vfs_calls`, `efuse`, `intr_alloc`, `temperature_sensor_hal`, `nvs`) is held at `ESP_LOG_INFO` even though the global runtime level is `DEBUG`. Cuts ring volume by ~85% — the first field test was 99.9% IDF internals with zero useful content. |
 | Persistence | None. Reboot clears the ring. |
 | Console behaviour | UART continues to show INFO+ only; ring receives DEBUG+ |
-| Compile-time max level | `CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y` (VERBOSE excluded) |
+| Compile-time max level | `CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y` — VERBOSE is compiled in and filtered at runtime, which is what makes the row below possible. (This table said `..._DEBUG=y` / "VERBOSE excluded" until the ring budget fix; the shipped `sdkconfig.defaults` had already moved to VERBOSE as the "ceiling for runtime override".) |
+| Periodic per-packet traces | **`ESP_LOGV`, never `ESP_LOGD`.** The ring's floor is DEBUG, so DEBUG means "in every field capture". Any trace that fires per packet, per poll or per timer tick has to sit at VERBOSE to be genuinely off by default — see §10.1. |
 | Default runtime level | `CONFIG_LOG_DEFAULT_LEVEL_INFO=y` (clean boot before hook installs) |
 | Runtime level after hook install | `esp_log_level_set("*", ESP_LOG_DEBUG)` |
 | Component layout | New `components/log_ring/`. HTTP endpoints live in `http_server_core/api_logs.c`. |
@@ -272,12 +273,18 @@ Add to `apps/wireless/sdkconfig.defaults`:
 
 ```
 # Diagnostic log ring
-CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 ```
 
-Result: DEBUG strings are compiled into the binary (+1–3 KB flash), but the
-boot path stays quiet on UART until `log_ring_init()` runs.
+Result: DEBUG and VERBOSE strings are compiled into the binary (+1–3 KB flash),
+but the boot path stays quiet on UART until `log_ring_init()` runs.
+
+`MAXIMUM_LEVEL_VERBOSE` rather than `..._DEBUG` is load-bearing, not slack:
+`log_ring_init()` sets the runtime floor to DEBUG, so VERBOSE is the only level
+a chatty call site can sit at and still be *present* for someone who raises its
+tag deliberately. Lowering this to `..._DEBUG` would compile those call sites
+out and silently retire that escape hatch.
 
 ---
 
@@ -571,6 +578,54 @@ build time. If `apps/wireless` ever runs tight on internal SRAM, options in orde
 of preference: lower `LOG_RING_SIZE_KB` to 32; switch the ring to PSRAM if a
 hardware module with PSRAM gets adopted; gzip the download to allow a smaller
 ring without sacrificing capture history.
+
+### 10.1 Ring budget — what may log at DEBUG
+
+The scarce resource is not RAM, it is **minutes of history**. 64 KB buys a fixed
+number of bytes, so the only question that matters for any new log line is how
+much wall-clock time the ring still covers once that line is in it.
+
+A field capture pulled 2026-12-15 (`dev-cf236a3`, one Hero 4 on the SoftAP plus
+two BLE cameras, 2019 s uptime) shows what gets this wrong:
+
+| Tag | Bytes of 65,476 | Share |
+|---|---|---|
+| `gopro_rc/udp` | 53,049 | **81.0%** |
+| `gopro_rc/cmd` | 9,100 | 13.9% |
+| `gopro_rc/http_status` | 2,184 | 3.3% |
+| `gopro_ble/ctrl` | 630 | **0.96%** |
+| everything else | 513 | 0.8% |
+
+The ring covered **4 min 46 s of a 33.6 min run** — 13% — and 5,583 lines had
+already been evicted. The report was pulled to diagnose intermittent BLE camera
+drops; the two BLE cameras got under 1% of the ring between them, and the drop
+itself was long gone. One connected Hero 4 answering a 3 s keepalive and a 5 s
+status probe was emitting ~180 lines/min, four of them per datagram including a
+full `ESP_LOG_BUFFER_HEXDUMP`.
+
+Both offending sites were already *commented* as mitigated — `HTTP_TRACE`'s
+`quiet` flag said it existed to avoid exactly this, and the hexdump said it was
+at DEBUG so it "doesn't spam during normal operation". Both demoted to DEBUG,
+which is the ring's floor. **Demoting to DEBUG is not a volume mitigation.**
+Moving the five steady-state sites to VERBOSE took the same 64 KB from ~4.8
+minutes to ~110 minutes of coverage, about 23x.
+
+Rules of thumb for new call sites:
+
+- **Per packet / per poll / per timer tick → `ESP_LOGV`.** Not DEBUG.
+- **State *changes* → `ESP_LOGI`.** `recording → ACTIVE`, `charging → yes`,
+  `disconnected: reason=0x08`. These are what a capture is read for and they
+  cost nothing when nothing is happening.
+- **A periodic heartbeat is worth its bytes, but budget it.** One line per
+  camera per minute is the pattern (`gopro_ble/ctrl`'s
+  `link ok — keepalive 20/20 acked`, which replaced per-ack DEBUG lines that
+  were themselves 98% of the ring). `gopro_rc/http_status`' one line per 10 s
+  poll is kept deliberately — it is the RC path's only liveness signal — but at
+  ~458 B/min it is itself ~40% of a one-hour budget and is the next thing to
+  summarise if the window needs to grow again.
+- **A camera that has dropped goes silent.** Absence of a heartbeat is the only
+  evidence, and a reader has to know to look for it. Prefer logging the
+  transition loudly over relying on silence.
 
 ---
 
