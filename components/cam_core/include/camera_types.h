@@ -129,6 +129,12 @@ typedef enum {
  */
 
 #define CAMERA_BATT_PCT_UNKNOWN  0xFFu    /* camera's own range is 0-100 */
+/* CAN frame byte 0 only, never camera_telemetry_t.batt_pct: "charging, and
+ * this camera reports no percentage of its own".  Deliberately one past the
+ * top of the camera's range, so it cannot collide with a real reading and a
+ * consumer that only knows 0-100 reads it as "full" rather than as nonsense
+ * (§6.3). */
+#define CAMERA_BATT_PCT_CHARGING 101u
 #define CAMERA_BATT_BARS_UNKNOWN 0xFFu    /* camera's own range is 0-3    */
 #define CAMERA_BATT_BARS_MAX     3u       /* 4 is "charging", not a 5th bar */
 #define CAMERA_REC_MIN_UNKNOWN   0xFFFFu
@@ -193,7 +199,10 @@ typedef struct {
      * frame's byte 0 does not: the packer fills it in from `batt_bars` via
      * telemetry_pct_from_bars() when this is unknown, because a dash channel
      * reading "no data" for a whole camera generation turned out to be worse
-     * than one that steps in thirds (gopro-http-status.md §6). */
+     * than one that steps in thirds (gopro-http-status.md §6).  A charging
+     * such camera reports no level at all, and byte 0 then carries
+     * CAMERA_BATT_PCT_CHARGING (101) — out of the camera's own range on
+     * purpose, so "charging" cannot be read as a battery reading. */
     uint8_t           batt_pct;
     /* 0-CAMERA_BATT_BARS_MAX, or CAMERA_BATT_BARS_UNKNOWN.  GoPro status 2.
      *
@@ -288,8 +297,10 @@ camera_sd_state_t telemetry_sd_state_from_gopro(uint8_t raw);
  *
  * CAMERA_BATT_BARS_UNKNOWN, and any value above CAMERA_BATT_BARS_MAX (GoPro's
  * 4 means charging, not a fifth bar), map to CAMERA_BATT_PCT_UNKNOWN: no
- * level in, no percentage out.  Lives here so the mapping is host-testable;
- * telemetry_pack_camera() calls it.
+ * level in, no percentage out.  Charging is not this function's business —
+ * it takes a level, and a charging camera has none; the packer substitutes
+ * CAMERA_BATT_PCT_CHARGING for that case.  Lives here so the mapping is
+ * host-testable; telemetry_pack_camera() calls it.
  * No side effects, no platform dependencies (§23.2).
  */
 uint8_t telemetry_pct_from_bars(uint8_t bars);
