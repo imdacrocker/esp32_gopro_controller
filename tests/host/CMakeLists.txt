@@ -92,6 +92,10 @@ add_host_test(test_gatt_write_queue
     "${CMAKE_CURRENT_SOURCE_DIR}/test_gatt_write_queue.c"
     "${BLE_CORE_DIR}/gatt_write_queue.c")
 
+add_host_test(test_edone_policy
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_edone_policy.c"
+    "${BLE_CORE_DIR}/edone_policy.c")
+
 # The only host test that needs cJSON; its source is listed here rather than in
 # add_host_test so every other test keeps its zero-dependency build.
 add_host_test(test_gpcontrol_status_parse

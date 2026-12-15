@@ -178,6 +178,9 @@ int connection_event_cb(struct ble_gap_event *event, void *arg)
             /* Only deliver the callback if we can resolve the descriptor —
                guards against a garbage peer_id_addr if the conn vanished. */
             if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
+                /* This peer is reachable again, so retire any BLE_HS_EDONE
+                   streak recorded against it. */
+                ble_core_edone_streak_reset(&desc.peer_id_addr);
                 /* Reconnect to a bonded peer: guard against the camera never
                    answering the encryption request. */
                 if (peer_has_bond(&desc.peer_id_addr)) {
