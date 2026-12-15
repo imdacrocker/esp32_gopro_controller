@@ -16,6 +16,15 @@ Octal PSRAM occupies `GPIO33`–`GPIO37` for its extra MSPI data lines. Those pi
 
 PSRAM is enabled in the wireless and wired apps as `CONFIG_SPIRAM_USE_CAPS_ALLOC`, **not** `..._USE_MALLOC`: plain `malloc()` keeps returning internal DRAM, and PSRAM is reachable only through an explicit `heap_caps_malloc(..., MALLOC_CAP_SPIRAM)`. That keeps existing BLE/WiFi/httpd allocations where they are. Recovery deliberately leaves PSRAM off — it needs no large buffers and is size-constrained.
 
+Two things ask for PSRAM by name today:
+
+| Consumer | Size | Lifetime |
+|---|---|---|
+| Static web UI assets (`http_server_core/driver.c`) | tens of KB per file | per request, with an internal-RAM fallback |
+| Diagnostic log ring (`log_ring`) | `CONFIG_LOG_RING_SIZE_KB`, 1 MB by default | allocated at the top of `app_main`, never freed, **no** fallback |
+
+Because `.bss` placement in PSRAM is *not* enabled (`CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` stays off), anything that wants external memory must allocate it. That is deliberate: the option is a global linker-placement switch that also relocates the pre-attributed `.ext_ram.bss` sections of `lwip`/`net80211`/`pp`/`bt`, and it is mutually exclusive with `SPIRAM_MEMTEST` and `SPIRAM_IGNORE_NOTFOUND` — too much blast radius for a buffer owned by one component.
+
 ## Partition Layout
 
 8 MB total. A/B updates enabled — the bootloader picks whichever OTA slot `otadata` last marked valid, and falls back to `factory` (recovery) on a bad image or if the 30 s rollback timer fires before `app_main` calls `esp_ota_mark_app_valid_cancel_rollback()`.

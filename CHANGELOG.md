@@ -97,6 +97,23 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
 ### Changed
+- **The diagnostic log now holds about a day of history instead of under two
+  hours.** The log buffer has grown from 64 KB to 1 MB. It was small because it
+  used to sit in the controller's own working memory, where it competed with
+  the cameras, the network and the web page for the same scarce space — an
+  earlier attempt to double it to 128 KB had to be reverted because it left too
+  little room to serve the web UI. The buffer has been moved into the 8 MB of
+  separate memory on the module, which nothing else was using, so the larger
+  size costs the controller nothing; in fact it **gives back** the 64 KB the old
+  buffer was occupying. Nothing about downloading or emailing a log changes, and
+  a 1 MB log still downloads in a second or two.
+  The practical difference is for chasing a fault that only shows up
+  occasionally: at 64 KB a detailed capture filled up and threw away the
+  evidence within a few minutes of starting, which is exactly how one field
+  report missed the camera drop it was pulled to explain. There is now room for
+  roughly an hour of full detail, or about a day of normal logging.
+  The size is adjustable from 8 KB up to 4 MB for anyone building their own
+  firmware. Note that a 4 MB log is an unwieldy thing to attach to an email.
 - **An older camera's battery now reaches the CAN bus as a percentage, in
   steps of a third.** A Hero 4 has no battery percentage of its own — all it
   reports is a coarse 0-3 bar level — so the battery channel read "no data"
