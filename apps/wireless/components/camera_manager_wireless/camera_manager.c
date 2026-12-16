@@ -971,6 +971,30 @@ bool camera_manager_should_reconnect_ble_addr(ble_addr_t addr)
     return ok;
 }
 
+/*
+ * ble_core is_peer_linked callback: true while this camera's slot holds a
+ * working BLE link.
+ *
+ * Same predicate as the connected arm of camera_manager_has_disconnected_
+ * cameras(), per address instead of across all slots.  READY counts as well as
+ * CONNECTED: a slot part-way through its readiness sequence is mid-handshake on
+ * a live link, and redialling it is the one thing that must not happen.
+ *
+ * An address with no slot reads false — ble_core only asks about peers
+ * is_known_addr() already recognised, so that is the defensive branch, and
+ * false leaves ble_core on its NimBLE-only fallback.
+ */
+bool camera_manager_is_ble_addr_linked(ble_addr_t addr)
+{
+    int slot = camera_manager_find_by_mac(addr.val);
+    if (slot < 0) return false;
+    lock();
+    bool linked = (s_slots[slot].ble_status == CAM_BLE_CONNECTED ||
+                   s_slots[slot].ble_status == CAM_BLE_READY);
+    unlock();
+    return linked;
+}
+
 static const char *repair_reason_str(uint8_t r)
 {
     switch (r) {
