@@ -458,8 +458,13 @@ static void wdog_fire(struct ble_npl_event *ev)
 
         entry_finish(e, BLE_HS_ETIMEOUT);
 
-        /* Queued periodics stay queued: a newer keepalive supersedes an older
-         * one, so they cannot pile up, and they go out if the bearer frees. */
+        /* Queued periodics stay queued, and they do accumulate: only a
+         * COMMAND push discards them.  Across a blocked window the keepalive
+         * (3 s, and it self-skips when other traffic went out) and the status
+         * poll (5 s) fill the queue to GATT_WQ_DEPTH, after which the excess
+         * sheds as overflow with a warning apiece.  Harmless: both payloads
+         * are fixed and repeat, so a dropped copy costs nothing.  Whatever is
+         * still queued drains when the bearer frees. */
         wdog_arm_at(lk, lk->orphan_since, GATT_WRITE_ORPHAN_WINDOW_MS);
         return;
     }
