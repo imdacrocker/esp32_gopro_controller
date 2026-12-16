@@ -132,6 +132,29 @@ void ble_core_edone_streak_reset(const ble_addr_t *addr)
  */
 static void edone_recover(const ble_addr_t *addr)
 {
+    /*
+     * The refusal says the host holds a connection object for this peer.  It
+     * does NOT say that object is orphaned — a live link produces the same
+     * EDONE — and terminating a live link is a self-inflicted outage.  Ask the
+     * application which it is before touching anything.
+     *
+     * Normally unreachable: the DISC handler already declines to redial a
+     * linked peer, so a connect is not attempted for one.  It stays as the
+     * backstop for the paths that do not go through that gate (a caller-driven
+     * connect, a racing advertisement).  Deliberately ahead of
+     * edone_policy_on_refusal(): a live link is not a failed reconnect, and
+     * counting it would push the policy toward its stuck threshold, whose 30 s
+     * rescan gap would then delay the OTHER cameras — the rescan is global.
+     */
+    if (g_cbs.is_peer_linked && g_cbs.is_peer_linked(*addr)) {
+        ESP_LOGW(TAG, "%02x:%02x:%02x:%02x:%02x:%02x: connect refused as already "
+                      "connected, and the link is live — leaving it up",
+                 addr->val[5], addr->val[4], addr->val[3],
+                 addr->val[2], addr->val[1], addr->val[0]);
+        defer_rescan_ms(EDONE_RESCAN_DELAY_MS);
+        return;
+    }
+
     edone_decision_t d = edone_policy_on_refusal(&s_edone, addr->val, addr->type);
 
     struct ble_gap_conn_desc desc;
@@ -201,6 +224,16 @@ static int scan_event_cb(struct ble_gap_event *event, void *arg)
             if (!s_connecting &&
                 g_cbs.is_known_addr &&
                 g_cbs.is_known_addr(event->disc.addr) &&
+                /*
+                 * A GoPro refreshes its advertising when its recording state
+                 * changes, so a camera we are connected to advertises for a
+                 * moment after every shutter command.  That is not a camera
+                 * asking to be reconnected: redialling it gets BLE_HS_EDONE
+                 * and used to cost the link.  See
+                 * ble_core_is_peer_linked_cb_t.
+                 */
+                !(g_cbs.is_peer_linked &&
+                  g_cbs.is_peer_linked(event->disc.addr)) &&
                 !(g_cbs.should_reconnect &&
                   !g_cbs.should_reconnect(event->disc.addr)) &&
                 !(g_cbs.is_shutdown_active && g_cbs.is_shutdown_active())) {
