@@ -628,6 +628,10 @@ const STATUS_LABEL = {
     idle:         'Idle',
     recording:    'Recording',
     needs_repair: 'Needs Re-pair',
+    /* Not a status the API reports — a card-level substitute for `idle`, see
+     * badgeStatus().  A camera with no card is idle in the strict sense and
+     * useless in every other, so the badge says the useful thing. */
+    no_sd:        'No SD',
 };
 
 /* Shown on a card flagged needs_repair.  The camera is never removed
@@ -659,6 +663,11 @@ const STATUS_ICON = {
     connecting:   `<span class="status-icon connecting-icon"></span>`,
     pairing:      `<span class="status-icon connecting-icon"></span>`,
     needs_repair: `<span class="status-icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 1.8 L12.8 12 H1.2 Z"/><line x1="7" y1="5.6" x2="7" y2="8.4"/><circle cx="7" cy="10.2" r="0.4" fill="currentColor"/></svg></span>`,
+    /* Deliberately the same warning triangle as needs_repair: both mean "this
+     * camera will not record until you do something to it", and a second
+     * glyph for the same class of problem is a distinction without a
+     * difference. The colour separates them. */
+    no_sd:        `<span class="status-icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 1.8 L12.8 12 H1.2 Z"/><line x1="7" y1="5.6" x2="7" y2="8.4"/><circle cx="7" cy="10.2" r="0.4" fill="currentColor"/></svg></span>`,
 };
 
 function makeBadge(status) {
@@ -674,10 +683,30 @@ function makeShutterBtn(cam) {
     if (cam.status !== 'idle' && cam.status !== 'recording') return '';
     const isRec = cam.status === 'recording';
     const lock  = shutterLocked[cam.slot];
-    const dis   = lock ? 'disabled' : '';
+    /*
+     * No card, no command.  The firmware withholds the shutter for this
+     * camera (camera-manager.md §13.3c), so a live button would promise
+     * something the controller will not do, and the operator would be left
+     * pressing it and watching nothing happen.
+     *
+     * Greyed out rather than hidden, on purpose: a button that vanishes reads
+     * as a bug in the page, while a disabled one with a reason on hover reads
+     * as a problem with the camera — which is what it is.
+     *
+     * Applied to Stop as well as Record, because the firmware gate does not
+     * distinguish either.  A camera reporting `recording` with no card in it
+     * is self-contradictory and should not happen (a GoPro stops when the
+     * card leaves); if it ever does, a disabled Stop tells the truth about
+     * what this controller will send, which a live one would not.
+     */
+    const noSd  = camShutterBlocked(cam);
+    const dis   = (lock || noSd) ? 'disabled' : '';
+    const title = noSd
+        ? ' title="This camera reports no SD card, so the controller will not send it a shutter command."'
+        : '';
     const cls   = isRec ? 'cam-shutter-stop' : 'cam-shutter-start';
     const label = isRec ? 'Stop' : 'Record';
-    return `<button class="cam-shutter-btn ${cls}" ${dis}
+    return `<button class="cam-shutter-btn ${cls}" ${dis}${title}
         data-slot="${cam.slot}" data-on="${isRec ? 'false' : 'true'}">${label}</button>`;
 }
 
@@ -698,6 +727,51 @@ const SD_STATE_TEXT = {
     busy:         'SD card busy',
     swapped:      'SD card changed',
 };
+
+/*
+ * The subset of SD_STATE_TEXT that means the controller will NOT send this
+ * camera a shutter command at all — telemetry_sd_blocks_recording() in
+ * camera_types.h, mirrored here so the card's badge and its Record button say
+ * what the firmware actually does.  Keep the two in step: a state added to
+ * one and not the other leaves the UI telling the operator the opposite of
+ * the truth.
+ */
+const SD_STATE_BLOCKS_SHUTTER = {
+    removed: true,
+};
+
+/*
+ * True when this camera positively reports an empty card slot, and the
+ * firmware will therefore send it no shutter command.  The single question
+ * both the card's badge and its Record button ask — defined here, beside the
+ * table it reads, rather than twice at the two call sites above.
+ *
+ * False for a camera that has told us nothing about its card: a variant with
+ * no telemetry object at all (wired), a Hero 3, a slot whose first poll has
+ * not landed. That mirrors the firmware gate, which fails open on exactly the
+ * same cases — the UI must not grey out a button the controller would honour.
+ */
+function camShutterBlocked(cam) {
+    return !!(cam.telemetry && SD_STATE_BLOCKS_SHUTTER[cam.telemetry.sd_state]);
+}
+
+/*
+ * The status the card's badge shows, which is not always the camera's own.
+ *
+ * A camera that is ready but has no card reads an orange "No SD" instead of a
+ * green "Idle". "Idle" is strictly true and operationally useless: it is the
+ * same word, in the same green, as a camera that will record the moment it is
+ * asked. The badge is the first thing read on a card, so it should carry the
+ * reason this one will not.
+ *
+ * ONLY `idle` is replaced. On any other status the camera's own state is the
+ * more important message — "Not Connected" and "Needs Re-pair" are already
+ * telling the operator something actionable, and a `recording` camera must
+ * never have the fact that it is rolling hidden behind a card warning.
+ */
+function badgeStatus(cam) {
+    return (cam.status === 'idle' && camShutterBlocked(cam)) ? 'no_sd' : cam.status;
+}
 
 /*
  * Inline SVG pill icons.  These are constants and contain no device-supplied
@@ -795,9 +869,19 @@ function makeTelemetry(cam) {
      * "0m left" (camera-telemetry.md §10.2). */
     const sdMsg = SD_STATE_TEXT[t.sd_state];
     if (sdMsg) {
+        /* One amber for every card warning, "No SD card" included.  The
+         * no-card case is the serious one — the firmware withholds the shutter
+         * for it (camera-manager.md §13.3c) — but that is now said by the
+         * badge at the top of the card and by the greyed-out Record button,
+         * both in this same orange.  A third, louder colour down here would
+         * make one condition look like two. */
         bits.push(`<span class="cam-sd-warn">${ICON_SD}${sdMsg}</span>`);
     } else if (Number.isFinite(t.minutes_remaining)) {
-        bits.push(`<span class="cam-rec-left">${ICON_SD}${formatMinutes(t.minutes_remaining)} left</span>`);
+        /* A card with no minutes left records nothing, even while the camera
+         * still calls the card OK — so zero carries the SD warning's amber
+         * instead of sitting in the same neutral grey as "2h 22m left". */
+        const empty = t.minutes_remaining <= 0 ? ' is-empty' : '';
+        bits.push(`<span class="cam-rec-left${empty}">${ICON_SD}${formatMinutes(t.minutes_remaining)} left</span>`);
     }
 
     /* Thermal.  Live overheating and the latched flag render differently on
@@ -848,7 +932,7 @@ function renderCameraCards(cameras) {
         const inner = `
             <div class="cam-meta">
                 <span class="cam-number">Camera ${cam.index}</span>
-                ${makeBadge(cam.status)}
+                ${makeBadge(badgeStatus(cam))}
             </div>
             ${modelLine}
             ${nameLine}

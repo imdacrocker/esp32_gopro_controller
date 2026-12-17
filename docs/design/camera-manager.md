@@ -1049,7 +1049,7 @@ Total recovery time for ready slots is bounded by the CAN logging-state heartbea
 | Immediate dispatch (§13.3a) | `set_desired_recording_*()` call where the new intent differs from the previous value | 0 ms (synchronous in the API call) | Fast shutter response on CAN/UI input |
 | Mismatch correction (§13.3b / §13.4) | Per-slot `esp_timer` firing every 2 s | up to one poll interval | Catches slots that weren't ready at API call time, recovers from missed/dropped commands, corrects state divergence |
 
-Both paths arm the same per-slot `grace_until_us` deadline after issuing a command, so they cannot fire duplicate corrections at each other inside the grace window. They route through different vtable entries depending on whether the driver advertises broadcast capability — see §13.3a.
+Both paths arm the same per-slot `grace_until_us` deadline after issuing a command, so they cannot fire duplicate corrections at each other inside the grace window. Both also consult the SD-card gate first and send nothing to a camera that reports no card (§13.3c). They route through different vtable entries depending on whether the driver advertises broadcast capability — see §13.3a.
 
 ### 13.3a Immediate dispatch
 
@@ -1062,6 +1062,8 @@ for each affected slot (in order):
     if new intent == DESIRED_RECORDING_UNKNOWN  → skip (no command to issue)
     if no driver assigned                       → skip (mismatch poll will catch when assigned)
     if wifi_status != WIFI_CAM_READY            → skip (mismatch poll will catch when ready)
+    if per-slot path && camera reports no SD card
+                                                → log, skip dispatch; leave grace UNARMED (§13.3c)
     if driver->broadcasts_to_all && already enrolled in this wave:
                                                 → arm grace_until_us; skip enrollment (broadcast already covers this slot)
     enroll (driver, ctx_or_NULL, slot, broadcast_flag); arm grace_until_us
@@ -1106,6 +1108,65 @@ Each driver is responsible for keeping its own cache fresh through whatever inte
 
 The per-slot timer is stopped when the slot leaves `WIFI_CAM_READY` and restarted when it re-enters it.
 
+### 13.3c SD-card gate — no card, no command
+
+**Both** dispatch paths consult the slot's telemetry before issuing a shutter
+command, and suppress it when the camera reports **no SD card**. A camera with
+no card cannot record, so the command is noise: it never changes the camera's
+state, it keeps the mismatch loop firing against it forever (the problem the
+note at the end of §13.4 used to describe), and on an RC camera every one of
+those unicast retries is a UDP burst spent on a camera that will ignore it.
+
+The decision is one pure predicate, `telemetry_sd_blocks_recording()` in
+[`camera_types.h`](../../components/cam_core/include/camera_types.h) /
+[`telemetry_pack.c`](../../components/cam_core/telemetry_pack.c), fed by the
+driver's own telemetry cache — the same non-blocking read the CAN frame and
+`/api/paired-cameras` serve from, so a card pulled or pushed in mid-session
+takes effect at the next dispatch with no extra plumbing. `cam_core` asks the
+driver rather than caching a flag of its own, which keeps one source of truth.
+
+**Only `CAMERA_SD_REMOVED` gates.** The exclusions carry the design:
+
+- **`UNKNOWN` never gates.** It is what every camera with no card status at
+  all reports — a Hero 4 over RC emulation whose model fails
+  `gopro_model_supports_http_status`, the USB driver (no `get_telemetry` at
+  all), and any slot whose first telemetry poll has not landed yet. Gating on
+  "we have not heard" would silently break the shutter for a whole camera
+  generation. The gate **fails open** in every can't-tell case.
+- **`FULL`, `FORMAT_ERROR`, `BUSY` and `SWAPPED` never gate.** A card is in
+  the slot in all four. The camera is the right authority on whether it can
+  write to it, a `BUSY` or `SWAPPED` card recovers on its own, and
+  second-guessing from here would withhold a start the operator could
+  otherwise have had.
+
+**Intent is still recorded, and grace is deliberately left unarmed.** A
+suppressed command updates `desired_recording` exactly as a dispatched one
+does, and does *not* arm `grace_until_us` — so the moment a card goes in, the
+very next mismatch poll dispatches. Nothing has to be re-pressed.
+
+**Logging is split by path, because the two differ by three orders of
+magnitude in frequency.** Immediate dispatch logs at **warn**: an operator or
+the CAN channel asked for a state change exactly once, and a silent no-op is
+the thing that wastes a session. The mismatch poll logs at **debug**: it would
+otherwise fire every 2 s for as long as the intent stands, and the durable
+record of why nothing happened is the SD state already on the telemetry frame
+(byte 2) and on the camera card.
+
+**Broadcast drivers are exempt, on purpose.** A `broadcasts_to_all` driver
+sends one UDP `SH` that every camera it owns obeys — there is no per-camera
+frame to withhold. Suppressing the wave because one card is missing would stop
+the *other* cameras recording, which is far worse than a cardless camera
+ignoring a shutter it was always going to ignore. The per-slot paths
+(`set_desired_recording_slot` and the mismatch poll) do gate, so a broadcast
+`set_desired_recording_all` is the only command such a camera ever sees.
+
+**Scope.** This gates the *controller's* commands only. It does not stop the
+camera's own physical shutter button, and it is not a recording-readiness
+check in general: an overheating camera, or one whose card is full, is still
+commanded, because the camera is the authority on those and the operator can
+see both on the card (§10.2 of
+[`camera-telemetry.md`](camera-telemetry.md)).
+
 ### 13.4 Mismatch correction
 
 §13.3a's immediate-dispatch path covers the happy case where the user/CAN changes intent and the camera is ready. The mismatch-correction loop is the **safety net** for everything else: slots that weren't ready when intent changed, dropped commands, cameras whose actual state diverges from what we commanded (e.g. user pressed the physical shutter button on the camera body), and intent established before a slot reaches `WIFI_CAM_READY`.
@@ -1133,7 +1194,7 @@ A shorter window risked re-issuing a Start to a camera that was already recordin
 
 **UNKNOWN suppresses correction (both sides).** If `desired_recording == DESIRED_RECORDING_UNKNOWN`, the system has no established intent and takes no action — this is the boot state before the first CAN frame or UI command. If `status == CAMERA_RECORDING_UNKNOWN`, the driver has not yet observed the camera and correction is suppressed to avoid re-issuing commands repeatedly during a transient transport failure when the camera might already be in the desired state.
 
-**Note:** if a camera cannot record for hardware reasons (no SD card, storage full, overheating), the mismatch will persist indefinitely and a correction command will be sent on every poll cycle. This is acceptable for the current use case — these are operator errors in a race context. A retry counter or error-state detection can be added later if log spam becomes a problem.
+**Hardware that cannot record.** The "no SD card" case is now handled before dispatch — see §13.3c; the mismatch still persists, but no command is sent and the poll logs at debug rather than re-issuing a shutter every 2 s. The remaining cases (storage full, overheating) are deliberately still commanded on every poll cycle: the camera is the authority on both, and withholding a start from a camera that has merely reported itself hot is worse than a retry that costs one UDP datagram. A retry counter or wider error-state detection can be added later if log spam becomes a problem.
 
 ### 13.5 Vtable
 

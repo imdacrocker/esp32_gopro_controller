@@ -10,7 +10,54 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+### Changed
+- **The separate camera-status CAN frame is gone; its one value now rides in
+  the per-camera telemetry frames.** The controller used to send a small frame
+  on `0x601` carrying nothing but whether each camera was recording, alongside
+  one frame per camera that already carried the same value in byte 3 — the
+  second copy came from the same reading at the same moment, so the extra
+  frame told nobody anything the others did not. It has been removed. Every
+  camera's recording state is now read from byte 3 of its own frame, where it
+  sits next to that camera's battery, card and temperature readings instead of
+  in a separate message you have to line up against them.
+  **If you have `0x601` mapped in RaceCapture those channels will go quiet**
+  and need re-pointing: a camera's recording state moves from `0x601` byte *N*
+  to byte 3 of that camera's own id — camera 1 to `0x610`, camera 2 to `0x611`,
+  and so on, with the same four values meaning the same four things.
+  `docs/racecapture-can-mapping.md` §1 spells the move out row by row. Nothing
+  else moved, and `0x601` is now left unused rather than handed to another
+  channel, so a bus that was already set up keeps every other id it had. The
+  CAN settings screen loses the "Camera Status (TX)" row along with the frame.
+- **Camera data now goes out once a second instead of five times a second.**
+  The controller was transmitting camera readings at 5 Hz even though the
+  cameras themselves are only asked for those readings every five seconds, so
+  four out of every five frames repeated what was already on the wire. It now
+  sends once a second. Nothing on this channel is time-critical — it is there
+  so you can see at a glance that a camera is connected, charging and has card
+  space — and the result is a fifth of the bus traffic and a fifth of the log
+  rows for the same information.
+  **This does not slow down recording.** Starting and stopping cameras is
+  driven the other way, by the logging command the controller *receives*, and
+  that is acted on the moment the frame arrives, with no waiting on any timer.
+  Two things to know if you tuned RaceCapture around the old rate: recording
+  state is now reported once a second rather than five times a second, so if
+  you were using it to find the exact moment a camera started, use the camera's
+  own footage timestamps instead; and a per-channel stale timeout, if you set
+  one, now wants 3–5 seconds rather than a couple — anything under about two
+  will trip on ordinary traffic.
+  The all-off announcement sent at shutdown has been shortened from five
+  repeats to three to suit the slower cadence, so it still finishes in about
+  three seconds rather than stretching to five.
+
+## [1.4.0] - 2026-12-17
+
 ### Fixed
+- **The SD-card warnings on a camera card were drawn in plain grey** — "SD
+  card full", "SD card busy", "SD card changed" and "SD needs formatting" were
+  all meant to stand out in amber, and a conflict between two style rules left
+  them looking exactly like the ordinary "2h 22m left" beside them. They now
+  read amber as intended. The low-battery and overheating badges were never
+  affected.
 - **Hero 4 telemetry read "unknown" on every poll** — the camera was answering
   correctly all along. The controller could not find where the camera's reply
   ended its headers and began its data, so it discarded the whole payload and
@@ -39,6 +86,41 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   telemetry every ten seconds rather than every two. Cameras on the BLE path
   were never affected, and nor was any camera on a build without Hero 4
   telemetry.
+- **RaceCapture showed stale camera state after a shutdown — a camera that was
+  off could still read as connected, or even recording.** On reaching
+  shutdown-complete the controller simply stopped transmitting, and a
+  RaceCapture CAN channel holds its last received value, so every channel froze
+  on whatever the final frame happened to carry. That frame was not reliably
+  "all off", for two reasons: per-slot teardown is not synchronised to the 5 Hz
+  transmit tick, so the last frame could fire up to 200 ms before the final
+  slots finished; and a slot whose shutdown step failed or timed out can still
+  read *idle* or *recording* when transmission ceases. Which slots were caught
+  varied from one shutdown to the next, which is why it looked intermittent.
+  The per-camera telemetry frames froze the same way, leaving a battery reading
+  two bars on a camera that was switched off.
+  The controller now announces the shutdown instead of just going quiet: on
+  reaching shutdown-complete it transmits five deliberate all-off ticks —
+  every slot *disconnected*, every telemetry field at its unknown sentinel —
+  and only then goes silent. Repeated rather than sent once, because a
+  transmit is dropped rather than queued when the bus is busy and a single
+  final frame can be lost. The silence that follows is unchanged, so a logger
+  configured with a per-channel stale timeout still sees the dropout it treats
+  as the shutdown indicator; both kinds of consumer now end up correct.
+- **Web UI could fail to load as its files grew, reporting a JavaScript syntax
+  error.** Static assets were read into a buffer from `malloc()`, which on this
+  build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset
+  competed with BLE, WiFi and per-camera state for internal RAM. Once
+  `app.js.gz` passed ~19 KB a single contiguous internal allocation began
+  failing intermittently under load, and the failure path answered the
+  *script* request with the "Web UI not flashed" HTML placeholder as `200 OK`.
+  The browser parsed HTML as JavaScript and reported
+  `Uncaught SyntaxError: Unexpected token '<'`, so the page loaded with its
+  camera list stuck on the spinner and nothing pointing at memory. Assets are
+  now allocated from PSRAM (falling back to internal RAM where there is none),
+  a failed read answers anything that is not a document with `500` instead of
+  a plausible-looking page, and the error log reports the internal and PSRAM
+  heaps separately — the old line printed totals that include PSRAM, so it
+  claimed megabytes free at the moment a 20 KB internal allocation failed.
 
 ### Added
 - **Telemetry for Hero 4 cameras, over their HTTP API** — a Hero 4 Black or
@@ -97,43 +179,36 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
 ### Changed
-- **The separate camera-status CAN frame is gone; its one value now rides in
-  the per-camera telemetry frames.** The controller used to send a small frame
-  on `0x601` carrying nothing but whether each camera was recording, alongside
-  one frame per camera that already carried the same value in byte 3 — the
-  second copy came from the same reading at the same moment, so the extra
-  frame told nobody anything the others did not. It has been removed. Every
-  camera's recording state is now read from byte 3 of its own frame, where it
-  sits next to that camera's battery, card and temperature readings instead of
-  in a separate message you have to line up against them.
-  **If you have `0x601` mapped in RaceCapture those channels will go quiet**
-  and need re-pointing: a camera's recording state moves from `0x601` byte *N*
-  to byte 3 of that camera's own id — camera 1 to `0x610`, camera 2 to `0x611`,
-  and so on, with the same four values meaning the same four things.
-  `docs/racecapture-can-mapping.md` §1 spells the move out row by row. Nothing
-  else moved, and `0x601` is now left unused rather than handed to another
-  channel, so a bus that was already set up keeps every other id it had. The
-  CAN settings screen loses the "Camera Status (TX)" row along with the frame.
-- **Camera data now goes out once a second instead of five times a second.**
-  The controller was transmitting camera readings at 5 Hz even though the
-  cameras themselves are only asked for those readings every five seconds, so
-  four out of every five frames repeated what was already on the wire. It now
-  sends once a second. Nothing on this channel is time-critical — it is there
-  so you can see at a glance that a camera is connected, charging and has card
-  space — and the result is a fifth of the bus traffic and a fifth of the log
-  rows for the same information.
-  **This does not slow down recording.** Starting and stopping cameras is
-  driven the other way, by the logging command the controller *receives*, and
-  that is acted on the moment the frame arrives, with no waiting on any timer.
-  Two things to know if you tuned RaceCapture around the old rate: recording
-  state is now reported once a second rather than five times a second, so if
-  you were using it to find the exact moment a camera started, use the camera's
-  own footage timestamps instead; and a per-channel stale timeout, if you set
-  one, now wants 3–5 seconds rather than a couple — anything under about two
-  will trip on ordinary traffic.
-  The all-off announcement sent at shutdown has been shortened from five
-  repeats to three to suit the slower cadence, so it still finishes in about
-  three seconds rather than stretching to five.
+- **A camera with no SD card is no longer sent start or stop commands.** It
+  cannot record, so the command only ever did two things: nothing at the
+  camera, and a retry every two seconds for as long as the operator's intent
+  stood — on a WiFi RC camera, a burst of traffic spent on a camera that was
+  always going to ignore it. The controller now checks what the camera says
+  about its card first and holds the command back, saying so in the log the
+  first time. **The intent is still remembered**: push a card in and the
+  camera starts on the next check, with nothing to press again. Only a camera
+  that positively reports *no card* is held back — a camera that has not
+  reported its card at all (a Hero 3, or one that has only just connected) is
+  commanded exactly as before, so nothing that worked yesterday stops working.
+  A card that is full, busy or unformatted is still commanded too: the camera
+  is the authority on those, and the operator can see them on the card in the
+  web UI. One exception by nature: "fire all" to a group of WiFi RC cameras is
+  a single broadcast every one of them hears, so it cannot be withheld from
+  one of them without stopping the others recording.
+- **A camera with no card now says so at the top of its card in the web UI,
+  and its Record button is greyed out.** It used to read a green "Idle" — the
+  same word, in the same green, as a camera that was ready to go — with a
+  working Record button beside it that sent a command nothing came of. The
+  badge now reads an orange **"No SD"** with a warning triangle, and the
+  button is greyed out with the reason on hover. The pill lower down still
+  reads "No SD card". Only "Idle" is replaced: a camera that is connecting,
+  disconnected or needs re-pairing still says so, and one that is recording
+  still plainly reads "Recording".
+- **"0m left" now reads amber** instead of sitting in the same grey as "2h 22m
+  left" — a card with no minutes on it records nothing even though the camera
+  still calls the card healthy. That camera's badge and Record button are left
+  alone on purpose: the controller does still command it, and changing the
+  camera's resolution can put minutes back on the same card.
 - **The diagnostic log now holds about a day of history instead of under two
   hours.** The log buffer has grown from 64 KB to 1 MB. It was small because it
   used to sit in the controller's own working memory, where it competed with
@@ -182,43 +257,6 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   already reads those needs to change. Cameras that report their own
   percentage are unaffected: charging does not disturb that reading, so they
   keep sending it.
-
-### Fixed
-- **RaceCapture showed stale camera state after a shutdown — a camera that was
-  off could still read as connected, or even recording.** On reaching
-  shutdown-complete the controller simply stopped transmitting, and a
-  RaceCapture CAN channel holds its last received value, so every channel froze
-  on whatever the final frame happened to carry. That frame was not reliably
-  "all off", for two reasons: per-slot teardown is not synchronised to the 5 Hz
-  transmit tick, so the last frame could fire up to 200 ms before the final
-  slots finished; and a slot whose shutdown step failed or timed out can still
-  read *idle* or *recording* when transmission ceases. Which slots were caught
-  varied from one shutdown to the next, which is why it looked intermittent.
-  The per-camera telemetry frames froze the same way, leaving a battery reading
-  two bars on a camera that was switched off.
-  The controller now announces the shutdown instead of just going quiet: on
-  reaching shutdown-complete it transmits five deliberate all-off ticks —
-  every slot *disconnected*, every telemetry field at its unknown sentinel —
-  and only then goes silent. Repeated rather than sent once, because a
-  transmit is dropped rather than queued when the bus is busy and a single
-  final frame can be lost. The silence that follows is unchanged, so a logger
-  configured with a per-channel stale timeout still sees the dropout it treats
-  as the shutdown indicator; both kinds of consumer now end up correct.
-- **Web UI could fail to load as its files grew, reporting a JavaScript syntax
-  error.** Static assets were read into a buffer from `malloc()`, which on this
-  build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset
-  competed with BLE, WiFi and per-camera state for internal RAM. Once
-  `app.js.gz` passed ~19 KB a single contiguous internal allocation began
-  failing intermittently under load, and the failure path answered the
-  *script* request with the "Web UI not flashed" HTML placeholder as `200 OK`.
-  The browser parsed HTML as JavaScript and reported
-  `Uncaught SyntaxError: Unexpected token '<'`, so the page loaded with its
-  camera list stuck on the spinner and nothing pointing at memory. Assets are
-  now allocated from PSRAM (falling back to internal RAM where there is none),
-  a failed read answers anything that is not a document with `500` instead of
-  a plausible-looking page, and the error log reports the internal and PSRAM
-  heaps separately — the old line printed totals that include PSRAM, so it
-  claimed megabytes free at the moment a 20 KB internal allocation failed.
 
 ## [1.3.0] - 2026-12-11
 

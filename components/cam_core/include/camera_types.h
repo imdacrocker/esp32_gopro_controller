@@ -275,6 +275,28 @@ bool reorder_is_valid_permutation(const int *order, int count, int domain_size);
 uint16_t telemetry_minutes_from_seconds(uint32_t seconds);
 
 /*
+ * True iff this card state means "there is no card to record onto", and a
+ * shutter command must therefore NOT be sent to the camera.
+ *
+ * Only CAMERA_SD_REMOVED qualifies, and the exclusions are the whole point of
+ * having a named predicate rather than an inline comparison:
+ *
+ *   - UNKNOWN must never block.  It is the state of every camera that reports
+ *     no card status at all — a Hero 4 over RC emulation, the USB driver,
+ *     any slot whose first telemetry poll has not landed yet.  Blocking on
+ *     "we have not heard" would silently break the shutter for a whole
+ *     camera generation.
+ *   - FULL, FORMAT_ERROR, BUSY and SWAPPED all have a card in the slot.  The
+ *     camera itself is the right authority on whether it can write to it, and
+ *     a swapped or briefly-busy card recovers on its own; second-guessing
+ *     from here would suppress a start the operator could otherwise have got.
+ *
+ * Pure: no side effects, no platform dependencies (§23.2), so cam_core, the
+ * host tests and any future variant share one definition.
+ */
+bool telemetry_sd_blocks_recording(camera_sd_state_t sd);
+
+/*
  * Map a GoPro status-33 raw byte onto camera_sd_state_t (§4.3).  Any value
  * GoPro does not define — including the 0xFF that is its signed -1 — becomes
  * CAMERA_SD_UNKNOWN, so an unrecognised card state is reported as "no data"

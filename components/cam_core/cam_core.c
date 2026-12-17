@@ -173,6 +173,43 @@ bool cam_core_slot_requires_ble(int idx)
 }
 
 /* ================================================================
+ * Shutter gate: no card, no command
+ * ================================================================ */
+
+static void telemetry_set_unknown(camera_telemetry_t *out);
+
+/*
+ * True iff this slot must not be sent a shutter command right now because
+ * its camera reports no SD card (docs/design/camera-manager.md §13.3c).
+ *
+ * Asking the driver rather than caching a flag keeps one source of truth —
+ * the driver's own telemetry cache, the same read the CAN frame and the web
+ * API serve from — so a card pulled or pushed in mid-session takes effect at
+ * the next dispatch with no extra plumbing.  The call is the non-blocking
+ * cache read the vtable contract already requires, and the lock is held, as
+ * everywhere else a driver method is invoked.
+ *
+ * Fails OPEN in every "we cannot tell" case: a driver with no telemetry
+ * source, or one whose cache still reads UNKNOWN, is never gated.  An
+ * operator pressing Record must get a shutter command unless we positively
+ * know there is no card to record onto.
+ *
+ * Must be called with the cam_core mutex held.
+ */
+static bool slot_sd_blocks_shutter_locked(const cam_core_slot_t *sl)
+{
+    if (!sl->driver || !sl->driver->get_telemetry) {
+        return false;
+    }
+
+    camera_telemetry_t tele;
+    telemetry_set_unknown(&tele);
+    sl->driver->get_telemetry(sl->driver_ctx, &tele);
+
+    return telemetry_sd_blocks_recording(tele.sd_state);
+}
+
+/* ================================================================
  * Mismatch poll timer (§13.3 / §13.4)
  * ================================================================ */
 
@@ -195,6 +232,17 @@ static void poll_timer_cb(void *arg)
 
     mismatch_action_t action =
         mismatch_step(sl->desired, status, grace_active);
+
+    if (action != MISMATCH_ACTION_NONE && slot_sd_blocks_shutter_locked(sl)) {
+        /* Debug, not warn: this fires every 2 s for as long as the intent
+         * stands against a cardless camera, and the durable record of WHY
+         * nothing happened is the SD state already on the telemetry frame
+         * and the camera card.  Grace is deliberately left unarmed, so the
+         * correction lands on the very next poll once a card appears. */
+        ESP_LOGD(TAG, "slot %d: mismatch — no SD card, shutter suppressed", idx);
+        unlock();
+        return;
+    }
 
     /* Dispatch the driver call WHILE the lock is still held.  An earlier
      * version snapshotted the driver pointer + ctx, unlocked, and then
@@ -285,13 +333,24 @@ void cam_core_set_desired_slot(int idx, desired_recording_t intent)
     sl->desired = intent;
     if (transitioned && intent != DESIRED_RECORDING_UNKNOWN
         && sl->driver && sl->ready) {
-        sl->grace_until_us = grace_deadline();
-        if (intent == DESIRED_RECORDING_START) {
-            ESP_LOGI(TAG, "slot %d: immediate dispatch — start_recording", idx);
-            sl->driver->start_recording(sl->driver_ctx);
-        } else { /* DESIRED_RECORDING_STOP */
-            ESP_LOGI(TAG, "slot %d: immediate dispatch — stop_recording", idx);
-            sl->driver->stop_recording(sl->driver_ctx);
+        if (slot_sd_blocks_shutter_locked(sl)) {
+            /* Warn, not debug: this path is an operator or the CAN channel
+             * asking for a state change exactly once, and a silent no-op is
+             * the thing that wastes a session.  The intent above is still
+             * recorded, and grace deliberately left unarmed, so the mismatch
+             * poll dispatches the moment a card goes in. */
+            ESP_LOGW(TAG, "slot %d: no SD card — %s not sent", idx,
+                     intent == DESIRED_RECORDING_START ? "start_recording"
+                                                       : "stop_recording");
+        } else {
+            sl->grace_until_us = grace_deadline();
+            if (intent == DESIRED_RECORDING_START) {
+                ESP_LOGI(TAG, "slot %d: immediate dispatch — start_recording", idx);
+                sl->driver->start_recording(sl->driver_ctx);
+            } else { /* DESIRED_RECORDING_STOP */
+                ESP_LOGI(TAG, "slot %d: immediate dispatch — stop_recording", idx);
+                sl->driver->stop_recording(sl->driver_ctx);
+            }
         }
     }
     unlock();
@@ -329,6 +388,16 @@ void cam_core_set_desired_all(desired_recording_t intent)
         if (!sl->driver || !sl->ready) continue;
 
         if (sl->driver->broadcasts_to_all) {
+            /*
+             * No SD-card gate here, on purpose.  A broadcast driver sends ONE
+             * command that every camera it owns obeys — there is no per-camera
+             * frame to withhold.  Suppressing the wave because one card is
+             * missing would stop the other cameras recording, which is far
+             * worse than a cardless camera ignoring a shutter it was always
+             * going to ignore.  The per-slot paths (above, and the mismatch
+             * poll) do gate, so the broadcast is the only command such a
+             * camera ever sees.
+             */
             bool already_seen = false;
             for (int k = 0; k < seen_count; k++) {
                 if (seen_broadcast[k] == sl->driver) { already_seen = true; break; }
@@ -344,6 +413,12 @@ void cam_core_set_desired_all(desired_recording_t intent)
                 sl->driver->stop_recording_all();
             }
         } else {
+            if (slot_sd_blocks_shutter_locked(sl)) {
+                ESP_LOGW(TAG, "slot %d: no SD card — %s not sent", i,
+                         intent == DESIRED_RECORDING_START ? "start_recording"
+                                                           : "stop_recording");
+                continue;
+            }
             sl->grace_until_us = grace_deadline();
             if (intent == DESIRED_RECORDING_START) {
                 ESP_LOGI(TAG, "slot %d: immediate dispatch — start_recording", i);
