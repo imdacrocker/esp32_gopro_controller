@@ -57,6 +57,16 @@ uint8_t telemetry_pct_from_bars(uint8_t bars)
                      / CAMERA_BATT_BARS_MAX);
 }
 
+/* ---- Recording gate ------------------------------------------------------ */
+
+bool telemetry_sd_blocks_recording(camera_sd_state_t sd)
+{
+    /* Deliberately the single state that means "no card present".  The
+     * reasoning for every exclusion lives on the declaration in
+     * camera_types.h — change both together or not at all. */
+    return sd == CAMERA_SD_REMOVED;
+}
+
 /* ---- Packing -------------------------------------------------------------- */
 
 void telemetry_pack_camera(const camera_telemetry_t *tele,

@@ -1367,6 +1367,53 @@ Card display:
   — "SD card full" is the useful message, and "0m left" beside it is noise.
   Both that pill and the remaining-time pill carry the SD glyph, since both
   are statements about the card and only one of them is ever on screen.
+- **"0m left" is amber**, not the neutral grey of "2h 22m left". A card with
+  no minutes on it records nothing even though the camera still reports the
+  card itself as `ok`. It stays a *remaining-time* pill and only the colour
+  changes — the figure is still the useful one, and §4.2 means a preset change
+  can move it back off zero, so it is a warning and not a verdict. The badge
+  and the Record button are untouched in this case for the same reason: the
+  firmware still commands such a camera.
+
+#### No card: one state, said three times on the same card
+
+`sd_state == "removed"` is the one telemetry value the firmware acts on — it
+withholds the shutter command entirely
+([`camera-manager.md`](camera-manager.md) §13.3c) — so the card says so in the
+three places an operator's eye lands, all in the same orange (`#b26a00`):
+
+| Where | Normally | With no card |
+|---|---|---|
+| Status badge, top of the card | green **Idle** | orange **No SD**, with the warning triangle |
+| Record button, bottom of the card | green, live | greyed out and disabled, with the reason on hover |
+| Card pill | "2h 22m left" | amber **No SD card** |
+
+- **The badge substitution replaces `idle` and nothing else.** On any other
+  status the camera's own state is the more important message — "Not
+  Connected" and "Needs Re-pair" are already actionable — and a `recording`
+  camera must never have the fact that it is rolling hidden behind a card
+  warning. "Idle" is the one label that is strictly true and operationally
+  useless here: it is the same word, in the same green, as a camera that will
+  record the moment it is asked. `no_sd` is therefore a **card-level
+  substitute, not an API status**; `/api/paired-cameras` is unchanged and
+  still reports `idle`, because that is what the camera reports.
+- **The button is greyed out, not hidden.** A button that vanishes reads as a
+  bug in the page; a disabled one with a reason on hover reads as a problem
+  with the camera, which is what it is. It is disabled for Stop as well as
+  Record, because the firmware gate does not distinguish either — a camera
+  reporting `recording` with no card is self-contradictory and should not
+  happen, and if it ever does, a disabled Stop tells the truth about what the
+  controller will send.
+- **The pill keeps the ordinary amber** rather than escalating to red. The
+  badge and the button now carry the signal, and a third, louder colour for
+  the same condition would make one problem look like two.
+- `SD_STATE_BLOCKS_SHUTTER` and `camShutterBlocked()` in `app.js` mirror
+  `telemetry_sd_blocks_recording()`, and like it they **fail open**: a camera
+  that has reported nothing about its card (no telemetry object at all on the
+  wired variant, a Hero 3, a slot whose first poll has not landed) renders
+  exactly as before. The UI must never grey out a button the controller would
+  have honoured. A state added to one side and not the other leaves the page
+  telling the operator the opposite of the truth.
 - The glyphs are inline SVG using `currentColor`, matching the existing
   status icons, so the low-battery and SD-warning colours tint them with no
   extra rule.

@@ -11,6 +11,12 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 ## [Unreleased]
 
 ### Fixed
+- **The SD-card warnings on a camera card were drawn in plain grey** — "SD
+  card full", "SD card busy", "SD card changed" and "SD needs formatting" were
+  all meant to stand out in amber, and a conflict between two style rules left
+  them looking exactly like the ordinary "2h 22m left" beside them. They now
+  read amber as intended. The low-battery and overheating badges were never
+  affected.
 - **Hero 4 telemetry read "unknown" on every poll** — the camera was answering
   correctly all along. The controller could not find where the camera's reply
   ended its headers and began its data, so it discarded the whole payload and
@@ -97,6 +103,36 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
 ### Changed
+- **A camera with no SD card is no longer sent start or stop commands.** It
+  cannot record, so the command only ever did two things: nothing at the
+  camera, and a retry every two seconds for as long as the operator's intent
+  stood — on a WiFi RC camera, a burst of traffic spent on a camera that was
+  always going to ignore it. The controller now checks what the camera says
+  about its card first and holds the command back, saying so in the log the
+  first time. **The intent is still remembered**: push a card in and the
+  camera starts on the next check, with nothing to press again. Only a camera
+  that positively reports *no card* is held back — a camera that has not
+  reported its card at all (a Hero 3, or one that has only just connected) is
+  commanded exactly as before, so nothing that worked yesterday stops working.
+  A card that is full, busy or unformatted is still commanded too: the camera
+  is the authority on those, and the operator can see them on the card in the
+  web UI. One exception by nature: "fire all" to a group of WiFi RC cameras is
+  a single broadcast every one of them hears, so it cannot be withheld from
+  one of them without stopping the others recording.
+- **A camera with no card now says so at the top of its card in the web UI,
+  and its Record button is greyed out.** It used to read a green "Idle" — the
+  same word, in the same green, as a camera that was ready to go — with a
+  working Record button beside it that sent a command nothing came of. The
+  badge now reads an orange **"No SD"** with a warning triangle, and the
+  button is greyed out with the reason on hover. The pill lower down still
+  reads "No SD card". Only "Idle" is replaced: a camera that is connecting,
+  disconnected or needs re-pairing still says so, and one that is recording
+  still plainly reads "Recording".
+- **"0m left" now reads amber** instead of sitting in the same grey as "2h 22m
+  left" — a card with no minutes on it records nothing even though the camera
+  still calls the card healthy. That camera's badge and Record button are left
+  alone on purpose: the controller does still command it, and changing the
+  camera's resolution can put minutes back on the same card.
 - **The diagnostic log now holds about a day of history instead of under two
   hours.** The log buffer has grown from 64 KB to 1 MB. It was small because it
   used to sit in the controller's own working memory, where it competed with

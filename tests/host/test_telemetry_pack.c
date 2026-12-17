@@ -570,6 +570,44 @@ void test_unreachable_camera_is_not_charging(void)
     TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
 }
 
+/* ---- Shutter gate (camera-manager.md §13.3c) ----------------------------- */
+
+void test_sd_gate_blocks_only_a_removed_card(void)
+{
+    TEST_ASSERT_TRUE(telemetry_sd_blocks_recording(CAMERA_SD_REMOVED));
+}
+
+void test_sd_gate_never_blocks_on_unknown(void)
+{
+    /* The load-bearing case.  UNKNOWN is what a Hero 4 over RC emulation, the
+     * USB driver, and any slot whose first poll has not landed all report —
+     * gating on it would silently break the shutter for them. */
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_UNKNOWN));
+}
+
+void test_sd_gate_passes_every_card_present_state(void)
+{
+    /* A card is in the slot in all of these.  Whether it can be written to is
+     * the camera's call, not ours. */
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_OK));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_FULL));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_FORMAT_ERROR));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_BUSY));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_SWAPPED));
+}
+
+void test_sd_gate_follows_the_gopro_remap(void)
+{
+    /* End to end from the wire: GoPro's raw 2 is the one value that must stop
+     * a shutter command, and its -1 (0xFF) must not. */
+    TEST_ASSERT_TRUE(telemetry_sd_blocks_recording(
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_REMOVED)));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_UNKNOWN)));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_OK)));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -604,5 +642,9 @@ int main(void)
     RUN_TEST(test_charging_does_not_override_a_real_percentage);
     RUN_TEST(test_charging_does_not_override_a_derived_level);
     RUN_TEST(test_unreachable_camera_is_not_charging);
+    RUN_TEST(test_sd_gate_blocks_only_a_removed_card);
+    RUN_TEST(test_sd_gate_never_blocks_on_unknown);
+    RUN_TEST(test_sd_gate_passes_every_card_present_state);
+    RUN_TEST(test_sd_gate_follows_the_gopro_remap);
     return UNITY_END();
 }

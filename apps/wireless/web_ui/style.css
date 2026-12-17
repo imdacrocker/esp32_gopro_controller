@@ -431,7 +431,23 @@ button {
 .cam-icon-batt { width: 16px; height: 8px; }
 .cam-icon-sd   { width: 8px;  height: 10.7px; }
 
-.cam-sd-warn {
+/* Scoped through .cam-telemetry on purpose, and NOT a bare `.cam-sd-warn`.
+   The `.cam-telemetry > span` base rule above is (0,1,1) — one class plus an
+   element — so a bare single-class rule here loses to it and the amber never
+   lands: every card warning rendered in the same neutral grey as "2h 22m
+   left". The two-class states (.cam-batt.is-low, .cam-rec-left.is-empty,
+   .cam-thermal.is-hot) always won on their own, which is why only the plain
+   warnings were affected. */
+.cam-telemetry > .cam-sd-warn {
+  background: rgba(230, 126, 34, 0.14);
+  color: #8a4b00;
+  font-weight: 600;
+}
+
+/* "0m left" is a card that is effectively out of room while the camera still
+   reports it healthy, so it takes the SD warning's amber instead of the
+   neutral grey the remaining-time pill normally wears. */
+.cam-rec-left.is-empty {
   background: rgba(230, 126, 34, 0.14);
   color: #8a4b00;
   font-weight: 600;
@@ -493,6 +509,10 @@ button {
 .status-badge.idle         { color: #248a3d; }
 .status-badge.recording    { color: #c0271f; }
 .status-badge.needs_repair { color: #b26a00; }
+/* Same orange as needs_repair, and deliberately not the green of `idle` it
+   replaces: a camera with no card is one an operator has to walk over to, not
+   one that is ready (camera-manager.md §13.3c). */
+.status-badge.no_sd        { color: #b26a00; }
 
 /* Re-pair notice on a camera card whose reconnect could not be encrypted. */
 .cam-repair-notice {
