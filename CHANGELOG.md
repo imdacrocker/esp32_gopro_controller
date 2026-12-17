@@ -10,6 +10,8 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-17
+
 ### Fixed
 - **The SD-card warnings on a camera card were drawn in plain grey** — "SD
   card full", "SD card busy", "SD card changed" and "SD needs formatting" were
@@ -45,6 +47,41 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   telemetry every ten seconds rather than every two. Cameras on the BLE path
   were never affected, and nor was any camera on a build without Hero 4
   telemetry.
+- **RaceCapture showed stale camera state after a shutdown — a camera that was
+  off could still read as connected, or even recording.** On reaching
+  shutdown-complete the controller simply stopped transmitting, and a
+  RaceCapture CAN channel holds its last received value, so every channel froze
+  on whatever the final frame happened to carry. That frame was not reliably
+  "all off", for two reasons: per-slot teardown is not synchronised to the 5 Hz
+  transmit tick, so the last frame could fire up to 200 ms before the final
+  slots finished; and a slot whose shutdown step failed or timed out can still
+  read *idle* or *recording* when transmission ceases. Which slots were caught
+  varied from one shutdown to the next, which is why it looked intermittent.
+  The per-camera telemetry frames froze the same way, leaving a battery reading
+  two bars on a camera that was switched off.
+  The controller now announces the shutdown instead of just going quiet: on
+  reaching shutdown-complete it transmits five deliberate all-off ticks —
+  every slot *disconnected*, every telemetry field at its unknown sentinel —
+  and only then goes silent. Repeated rather than sent once, because a
+  transmit is dropped rather than queued when the bus is busy and a single
+  final frame can be lost. The silence that follows is unchanged, so a logger
+  configured with a per-channel stale timeout still sees the dropout it treats
+  as the shutdown indicator; both kinds of consumer now end up correct.
+- **Web UI could fail to load as its files grew, reporting a JavaScript syntax
+  error.** Static assets were read into a buffer from `malloc()`, which on this
+  build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset
+  competed with BLE, WiFi and per-camera state for internal RAM. Once
+  `app.js.gz` passed ~19 KB a single contiguous internal allocation began
+  failing intermittently under load, and the failure path answered the
+  *script* request with the "Web UI not flashed" HTML placeholder as `200 OK`.
+  The browser parsed HTML as JavaScript and reported
+  `Uncaught SyntaxError: Unexpected token '<'`, so the page loaded with its
+  camera list stuck on the spinner and nothing pointing at memory. Assets are
+  now allocated from PSRAM (falling back to internal RAM where there is none),
+  a failed read answers anything that is not a document with `500` instead of
+  a plausible-looking page, and the error log reports the internal and PSRAM
+  heaps separately — the old line printed totals that include PSRAM, so it
+  claimed megabytes free at the moment a 20 KB internal allocation failed.
 
 ### Added
 - **Telemetry for Hero 4 cameras, over their HTTP API** — a Hero 4 Black or
@@ -181,43 +218,6 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   already reads those needs to change. Cameras that report their own
   percentage are unaffected: charging does not disturb that reading, so they
   keep sending it.
-
-### Fixed
-- **RaceCapture showed stale camera state after a shutdown — a camera that was
-  off could still read as connected, or even recording.** On reaching
-  shutdown-complete the controller simply stopped transmitting, and a
-  RaceCapture CAN channel holds its last received value, so every channel froze
-  on whatever the final frame happened to carry. That frame was not reliably
-  "all off", for two reasons: per-slot teardown is not synchronised to the 5 Hz
-  transmit tick, so the last frame could fire up to 200 ms before the final
-  slots finished; and a slot whose shutdown step failed or timed out can still
-  read *idle* or *recording* when transmission ceases. Which slots were caught
-  varied from one shutdown to the next, which is why it looked intermittent.
-  The per-camera telemetry frames froze the same way, leaving a battery reading
-  two bars on a camera that was switched off.
-  The controller now announces the shutdown instead of just going quiet: on
-  reaching shutdown-complete it transmits five deliberate all-off ticks —
-  every slot *disconnected*, every telemetry field at its unknown sentinel —
-  and only then goes silent. Repeated rather than sent once, because a
-  transmit is dropped rather than queued when the bus is busy and a single
-  final frame can be lost. The silence that follows is unchanged, so a logger
-  configured with a per-channel stale timeout still sees the dropout it treats
-  as the shutdown indicator; both kinds of consumer now end up correct.
-- **Web UI could fail to load as its files grew, reporting a JavaScript syntax
-  error.** Static assets were read into a buffer from `malloc()`, which on this
-  build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset
-  competed with BLE, WiFi and per-camera state for internal RAM. Once
-  `app.js.gz` passed ~19 KB a single contiguous internal allocation began
-  failing intermittently under load, and the failure path answered the
-  *script* request with the "Web UI not flashed" HTML placeholder as `200 OK`.
-  The browser parsed HTML as JavaScript and reported
-  `Uncaught SyntaxError: Unexpected token '<'`, so the page loaded with its
-  camera list stuck on the spinner and nothing pointing at memory. Assets are
-  now allocated from PSRAM (falling back to internal RAM where there is none),
-  a failed read answers anything that is not a document with `500` instead of
-  a plausible-looking page, and the error log reports the internal and PSRAM
-  heaps separately — the old line printed totals that include PSRAM, so it
-  claimed megabytes free at the moment a 20 KB internal allocation failed.
 
 ## [1.3.0] - 2026-12-11
 
