@@ -315,26 +315,36 @@ static int on_write_done(uint16_t conn_handle, const struct ble_gatt_error *erro
 
     /*
      * Nothing in flight, but the bearer is held: this is the answer to a write
-     * the watchdog already gave up on.  Three ways to get here, and the status
-     * is what tells them apart — the log must not guess:
+     * the watchdog already gave up on.  The status is what tells the cases
+     * apart, and the log must not guess between them:
      *
-     *   status 0        — the camera answered, late.  The link was healthy all
-     *                     along and terminating it would have been wrong.  This
-     *                     is the whole reason the orphan window exists.
-     *   BLE_HS_ETIMEOUT — NimBLE reached its own 30 s proc expiry and failed
-     *                     the write for us; it terminates the connection
-     *                     immediately after this returns.  This is the only
-     *                     case in which NimBLE is the one hanging up.
-     *   anything else   — typically BLE_HS_ENOTCONN: the link is already going
-     *                     away and NimBLE is failing the outstanding proc on
-     *                     the way out.  Usually that is OUR terminate, from the
-     *                     command collision below; on the bench every one of
-     *                     these landed 50-170 ms after it.  A remote hang-up or
-     *                     a supervision timeout reaches here the same way.
+     *   status 0         — the camera answered, late.  The link was healthy all
+     *                      along and terminating it would have been wrong.
+     *                      This is the whole reason the orphan window exists.
+     *   ATT error        — the camera answered, late, with a rejection.  An
+     *                      error RESPONSE is still a response: the request was
+     *                      received and the proc completed normally, so this is
+     *                      a late answer too, not a failure of the link.  (A
+     *                      Hero7 refusing setting 178 is a real example.)
+     *   BLE_HS_ETIMEOUT  — NimBLE reached its own 30 s proc expiry and failed
+     *                      the write for us; it terminates the connection
+     *                      immediately after this returns.  This is the only
+     *                      case in which NimBLE is the one hanging up.
+     *   BLE_HS_ENOTCONN  — the link is already going away and NimBLE is failing
+     *                      the outstanding proc on the way out.  Usually that
+     *                      is OUR terminate, from the command collision below;
+     *                      on the bench every one of these landed 50-170 ms
+     *                      after it.  A remote hang-up or a supervision timeout
+     *                      arrives the same way.
      *
-     * All three leave the proc finished, so the bearer is free.  Only a real
-     * answer earns a pump: in the other two the link is already going away, and
-     * putting another write on it would just be flushed again.
+     * Every case leaves the proc finished, so the bearer is free.  The two
+     * answers earn a pump — the camera responded, so queued work can go out
+     * immediately rather than waiting for the next push to move it.  The other
+     * two do not: the link is already going away and another write would just
+     * be flushed again.
+     *
+     * An unrecognised status is reported without attributing a cause.  Guessing
+     * is what this split exists to stop.
      */
     if (!lk->in_flight) {
         if (lk->orphan) {
@@ -344,21 +354,34 @@ static int on_write_done(uint16_t conn_handle, const struct ble_gatt_error *erro
             ble_npl_callout_stop(&lk->wdog);
             lk->orphan = false;
 
-            if (error->status == 0) {
+            uint16_t st = error->status;
+
+            if (st == 0) {
                 ESP_LOGW(TAG, "gatt write answered late after %u ms: conn=%u "
                               "attr=%u — camera was alive, the link was worth keeping",
                          (unsigned)waited, conn_handle, late_attr);
                 pump_locked(lk);
-            } else if (error->status == BLE_HS_ETIMEOUT) {
+            } else if (st >= BLE_HS_ERR_ATT_BASE && st < BLE_HS_ERR_HCI_BASE) {
+                ESP_LOGW(TAG, "gatt write rejected late after %u ms: conn=%u "
+                              "attr=%u status=0x%04x — camera answered with an ATT "
+                              "error, so the link was worth keeping",
+                         (unsigned)waited, conn_handle, late_attr, st);
+                pump_locked(lk);
+            } else if (st == BLE_HS_ETIMEOUT) {
                 ESP_LOGW(TAG, "gatt write orphan expired after %u ms: conn=%u "
                               "attr=%u — nimble hit its own 30 s proc timeout and "
                               "is terminating the link",
                          (unsigned)waited, conn_handle, late_attr);
-            } else {
+            } else if (st == BLE_HS_ENOTCONN) {
                 ESP_LOGW(TAG, "gatt write orphan released after %u ms: conn=%u "
-                              "attr=%u status=0x%04x — the link is going away, so "
-                              "nimble failed the proc on the way out",
-                         (unsigned)waited, conn_handle, late_attr, error->status);
+                              "attr=%u — the link is going away, so nimble failed "
+                              "the proc on the way out",
+                         (unsigned)waited, conn_handle, late_attr);
+            } else {
+                ESP_LOGW(TAG, "gatt write orphan ended after %u ms: conn=%u "
+                              "attr=%u status=0x%04x — unrecognised status, cause "
+                              "not attributed",
+                         (unsigned)waited, conn_handle, late_attr, st);
             }
         }
         return 0;
