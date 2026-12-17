@@ -35,16 +35,29 @@ static const char *TAG = "ble_core";
  * Latency contract — the device's primary job is to start recording as fast as
  * possible after RaceCapture's isLogging frame, so the command path must not
  * get slower:
- *   - Idle bearer (the normal case: a 3 s/5 s periodic cadence against ~40 ms
- *     round trips leaves the bearer idle >95% of the time) transmits
- *     immediately, on the same event-queue hop as before this queue existed.
+ *   - Idle bearer (the normal case) transmits immediately, on the same
+ *     event-queue hop as before this queue existed.  Measured on a Hero9 and a
+ *     Hero7: the 3 s keepalive and 5 s status poll together occupy the busier
+ *     link 5.8% of the time, so it is idle ~94%.
  *   - A COMMAND write jumps ahead of any queued PERIODIC write, and discards
  *     queued PERIODIC writes for that connection outright — a keepalive or
  *     status poll is worthless next to a shutter command.
- *   - Worst case a command waits for one in-flight response: one connection
- *     interval, ~30-50 ms.  It is never queued behind more than one request.
+ *   - Worst case a command waits for one in-flight response.  That wait is one
+ *     ATT round trip, NOT one connection interval: measured at 75 ms best,
+ *     85 ms median, 185 ms worst over 133 samples, i.e. several intervals.
+ *     Still an order of magnitude inside GATT_WRITE_TIMEOUT_CMD_MS, and fine
+ *     for a shutter.  It is never queued behind more than one request.
+ *
  * Against today's behaviour that is a large improvement, because a command
  * that collided used to be dropped silently and not retried for >= 10 s.
+ *
+ * Those figures are measurements, not estimates.  They were taken by dropping
+ * GATT_WRITE_TIMEOUT_PERIODIC_MS below the real round trip on a bench build, so
+ * that every periodic write logged its own completion latency, over a 180 s
+ * window against two live cameras.  Earlier revisions of this comment claimed
+ * "~40 ms round trips", ">95% idle" and "one connection interval, ~30-50 ms";
+ * all three were guesses, and the round trip was understated 2-4x.  If you
+ * change the cadence or the deadlines, re-measure rather than reusing these.
  *
  * Threading: every queue mutation runs on the NimBLE host task — public entry
  * points post an npl event, and both the completion callback and the watchdog
@@ -55,10 +68,11 @@ static const char *TAG = "ble_core";
  * How long one request may stay in flight before the link is declared stuck.
  * Must stay well under NimBLE's 30 s proc expiry so we react first.
  *
- * On expiry we terminate the link rather than sending the next queued write:
- * NimBLE offers no way to cancel the orphaned proc, so transmitting again
- * would recreate exactly the pipelining this file exists to prevent.  That
- * part is forced on us; what the deadline should be is not.
+ * On expiry the bearer stays blocked: NimBLE offers no way to cancel the
+ * orphaned proc, so transmitting again would recreate exactly the pipelining
+ * this file exists to prevent.  That part is forced on us.  What we do about
+ * it is not — see GATT_WRITE_ORPHAN_WINDOW_MS, which is why a periodic
+ * deadline no longer ends the link.
  *
  * A single 5 s deadline was wrong, and hardware showed why.  A status-poll
  * write went unanswered, this watchdog terminated, and the camera
@@ -86,9 +100,41 @@ static const char *TAG = "ble_core";
  * A COMMAND arriving behind an in-flight PERIODIC therefore pulls the
  * deadline in to the command bound (see wdog_arm_locked), so the generous
  * periodic timeout can never delay a shutter.
+ *
+ * The priority also decides what happens AT the deadline: a command ends the
+ * link, a periodic does not.  See GATT_WRITE_ORPHAN_WINDOW_MS.
  */
 #define GATT_WRITE_TIMEOUT_CMD_MS       5000
 #define GATT_WRITE_TIMEOUT_PERIODIC_MS 12000
+
+/*
+ * How long the bearer stays blocked after a PERIODIC write passed its deadline
+ * unanswered — the "orphan" window.
+ *
+ * Raising the periodic deadline to 12 s was not enough.  Over a 4.5 h soak the
+ * Hero9 went unanswered past 12 s three times, roughly once every 90 minutes,
+ * and every one of those was a link the controller still considered up: we hung
+ * up on a healthy camera (reason 0x16) and paid ~70 s of outage for it, which
+ * is precisely the periodic drop this was supposed to stop.  Nothing in the log
+ * says the camera would not have answered, because we never let it.
+ *
+ * So at a periodic deadline the write is failed back to its caller — cam_core
+ * must not believe it landed — but the link is left alone and the bearer is
+ * held against a late answer.  The entry is gone; the proc is not.  Holding the
+ * bearer is the whole point: freeing it would let the next keepalive transmit
+ * into a bearer the orphaned proc still owns, wedging the link harder than a
+ * terminate does.
+ *
+ * NimBLE resolves the proc itself at BLE_GATTC_UNRESPONSIVE_TIMEOUT_MS = 30 s
+ * (ble_gattc.c): ble_gattc_timer() calls the write callback with
+ * BLE_HS_ETIMEOUT and then terminates the connection.  So the normal end of an
+ * orphan that never clears is NimBLE's, arriving through on_write_done like any
+ * other completion.  This callout is only the backstop for an orphan that
+ * NimBLE somehow does not resolve, which would otherwise block the bearer for
+ * good — deliberately armed a second past NimBLE's deadline so the two do not
+ * race, and so the log attributes the outcome to whoever really caused it.
+ */
+#define GATT_WRITE_ORPHAN_WINDOW_MS    31000
 
 /* Shortest deadline worth arming: one tick at the lowest plausible FreeRTOS
  * rate (100 Hz).  Below this the callout can round down to zero ticks. */
@@ -121,6 +167,16 @@ typedef struct {
      * after N ms" in the log and so a COMMAND can shorten an already-running
      * periodic deadline without extending it. */
     uint32_t                 in_flight_since;
+    /*
+     * Set when a PERIODIC request passed its deadline unanswered: its entry has
+     * been failed back to the caller, but NimBLE's proc still owns the bearer,
+     * so nothing may be transmitted until that proc resolves.  Mutually
+     * exclusive with in_flight — while this is set, in_flight is NULL and
+     * pump_locked() declines to send.
+     */
+    bool                     orphan;
+    uint16_t                 orphan_attr;    /* what went unanswered */
+    uint32_t                 orphan_since;   /* when it went on the wire */
 } gatt_write_link_t;
 
 /*
@@ -147,6 +203,13 @@ static gatt_write_link_t s_links[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
 static bool              s_links_inited;
 
 static void pump_locked(gatt_write_link_t *lk);
+
+/* gatt_wq_push puts a COMMAND at the head, so the head's priority is the whole
+ * answer to "is a command waiting on this bearer". */
+static bool command_waiting(const gatt_wq_t *q)
+{
+    return q->head && q->head->prio == GATT_WQ_PRIO_COMMAND;
+}
 
 /* ---- entry helpers ------------------------------------------------------- */
 
@@ -222,6 +285,7 @@ static gatt_write_link_t *link_get(uint16_t conn_handle)
     }
     lk->conn_handle = conn_handle;
     lk->in_flight   = NULL;
+    lk->orphan      = false;
     lk->generation++;
     gatt_wq_init(&lk->q);
     if (!lk->wdog_inited) {
@@ -243,10 +307,83 @@ static int on_write_done(uint16_t conn_handle, const struct ble_gatt_error *erro
     }
     gatt_write_link_t *lk = &s_links[idx];
 
-    /* Stale: the slot was torn down, rebound, or has nothing outstanding. */
+    /* Stale: the slot was torn down or rebound under us. */
     if (lk->generation != WDONE_GEN(arg) ||
-        lk->conn_handle != conn_handle ||
-        !lk->in_flight) {
+        lk->conn_handle != conn_handle) {
+        return 0;
+    }
+
+    /*
+     * Nothing in flight, but the bearer is held: this is the answer to a write
+     * the watchdog already gave up on.  The status is what tells the cases
+     * apart, and the log must not guess between them:
+     *
+     *   status 0         — the camera answered, late.  The link was healthy all
+     *                      along and terminating it would have been wrong.
+     *                      This is the whole reason the orphan window exists.
+     *   ATT error        — the camera answered, late, with a rejection.  An
+     *                      error RESPONSE is still a response: the request was
+     *                      received and the proc completed normally, so this is
+     *                      a late answer too, not a failure of the link.  (A
+     *                      Hero7 refusing setting 178 is a real example.)
+     *   BLE_HS_ETIMEOUT  — NimBLE reached its own 30 s proc expiry and failed
+     *                      the write for us; it terminates the connection
+     *                      immediately after this returns.  This is the only
+     *                      case in which NimBLE is the one hanging up.
+     *   BLE_HS_ENOTCONN  — the link is already going away and NimBLE is failing
+     *                      the outstanding proc on the way out.  Usually that
+     *                      is OUR terminate, from the command collision below;
+     *                      on the bench every one of these landed 50-170 ms
+     *                      after it.  A remote hang-up or a supervision timeout
+     *                      arrives the same way.
+     *
+     * Every case leaves the proc finished, so the bearer is free.  The two
+     * answers earn a pump — the camera responded, so queued work can go out
+     * immediately rather than waiting for the next push to move it.  The other
+     * two do not: the link is already going away and another write would just
+     * be flushed again.
+     *
+     * An unrecognised status is reported without attributing a cause.  Guessing
+     * is what this split exists to stop.
+     */
+    if (!lk->in_flight) {
+        if (lk->orphan) {
+            uint32_t waited    = npl_now_ms() - lk->orphan_since;
+            uint16_t late_attr = lk->orphan_attr;
+
+            ble_npl_callout_stop(&lk->wdog);
+            lk->orphan = false;
+
+            uint16_t st = error->status;
+
+            if (st == 0) {
+                ESP_LOGW(TAG, "gatt write answered late after %u ms: conn=%u "
+                              "attr=%u — camera was alive, the link was worth keeping",
+                         (unsigned)waited, conn_handle, late_attr);
+                pump_locked(lk);
+            } else if (st >= BLE_HS_ERR_ATT_BASE && st < BLE_HS_ERR_HCI_BASE) {
+                ESP_LOGW(TAG, "gatt write rejected late after %u ms: conn=%u "
+                              "attr=%u status=0x%04x — camera answered with an ATT "
+                              "error, so the link was worth keeping",
+                         (unsigned)waited, conn_handle, late_attr, st);
+                pump_locked(lk);
+            } else if (st == BLE_HS_ETIMEOUT) {
+                ESP_LOGW(TAG, "gatt write orphan expired after %u ms: conn=%u "
+                              "attr=%u — nimble hit its own 30 s proc timeout and "
+                              "is terminating the link",
+                         (unsigned)waited, conn_handle, late_attr);
+            } else if (st == BLE_HS_ENOTCONN) {
+                ESP_LOGW(TAG, "gatt write orphan released after %u ms: conn=%u "
+                              "attr=%u — the link is going away, so nimble failed "
+                              "the proc on the way out",
+                         (unsigned)waited, conn_handle, late_attr);
+            } else {
+                ESP_LOGW(TAG, "gatt write orphan ended after %u ms: conn=%u "
+                              "attr=%u status=0x%04x — unrecognised status, cause "
+                              "not attributed",
+                         (unsigned)waited, conn_handle, late_attr, st);
+            }
+        }
         return 0;
     }
 
@@ -263,6 +400,24 @@ static int on_write_done(uint16_t conn_handle, const struct ble_gatt_error *erro
 
     pump_locked(lk);
     return 0;
+}
+
+/*
+ * Arm the callout to fire `budget` ms after `since`.
+ *
+ * Clamped to a whole tick: ble_npl_time_ms_to_ticks32() truncates, so a
+ * sub-tick value becomes a 0-tick callout, which is not reliably armed.
+ */
+static void wdog_arm_at(gatt_write_link_t *lk, uint32_t since, uint32_t budget)
+{
+    uint32_t elapsed = npl_now_ms() - since;
+    uint32_t remain  = (elapsed >= budget) ? 0u : (budget - elapsed);
+    if (remain < WDOG_MIN_ARM_MS) {
+        remain = WDOG_MIN_ARM_MS;
+    }
+
+    ble_npl_callout_stop(&lk->wdog);
+    ble_npl_callout_reset(&lk->wdog, ble_npl_time_ms_to_ticks32(remain));
 }
 
 /*
@@ -284,25 +439,41 @@ static void wdog_arm_locked(gatt_write_link_t *lk, bool to_command_bound)
                           ? GATT_WRITE_TIMEOUT_CMD_MS
                           : GATT_WRITE_TIMEOUT_PERIODIC_MS;
 
-    /* Clamp to a whole tick: ble_npl_time_ms_to_ticks32() truncates, so a
-     * sub-tick value becomes a 0-tick callout, which is not reliably armed. */
-    uint32_t elapsed = npl_now_ms() - lk->in_flight_since;
-    uint32_t remain  = (elapsed >= budget) ? 0u : (budget - elapsed);
-    if (remain < WDOG_MIN_ARM_MS) {
-        remain = WDOG_MIN_ARM_MS;
-    }
-
-    ble_npl_callout_stop(&lk->wdog);
-    ble_npl_callout_reset(&lk->wdog, ble_npl_time_ms_to_ticks32(remain));
+    wdog_arm_at(lk, lk->in_flight_since, budget);
 }
 
 static void wdog_fire(struct ble_npl_event *ev)
 {
     gatt_write_link_t *lk = ble_npl_event_get_arg(ev);
-    if (!lk || !lk->in_flight) return;
+    if (!lk) return;
 
-    uint16_t conn    = lk->conn_handle;
-    uint32_t elapsed = npl_now_ms() - lk->in_flight_since;
+    uint16_t                 conn = lk->conn_handle;
+    struct ble_gap_conn_desc desc;
+
+    /*
+     * Backstop: an orphan outlived even NimBLE's own proc expiry, which should
+     * have come back through on_write_done.  Nothing is going to free this
+     * bearer, so the link really is finished — end it rather than leave the
+     * camera permanently mute.
+     */
+    if (!lk->in_flight) {
+        if (lk->orphan) {
+            uint32_t waited = npl_now_ms() - lk->orphan_since;
+            ESP_LOGW(TAG, "gatt write orphan never resolved after %u ms: conn=%u "
+                          "attr=%u — nimble did not expire it; terminating link",
+                     (unsigned)waited, conn, lk->orphan_attr);
+            lk->orphan = false;
+            if (ble_gap_conn_find(conn, &desc) == 0) {
+                ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+            }
+        }
+        return;
+    }
+
+    uint32_t elapsed     = npl_now_ms() - lk->in_flight_since;
+    uint16_t attr        = lk->in_flight->attr_handle;
+    bool     is_command  = (lk->in_flight->prio == GATT_WQ_PRIO_COMMAND);
+    bool     cmd_waiting = command_waiting(&lk->q);
 
     /*
      * A deaf link is dropped by the controller after the supervision timeout
@@ -311,15 +482,50 @@ static void wdog_fire(struct ble_npl_event *ev)
      * not answering this request.  Record which it was — the two have
      * different causes and the ring is all a field reader gets.
      */
-    struct ble_gap_conn_desc desc;
     bool link_up = (ble_gap_conn_find(conn, &desc) == 0);
+
+    /*
+     * Nothing is waiting on a periodic write and the camera is demonstrably
+     * still there, so there is nothing to be gained by hanging up on it.  Fail
+     * the write back to its caller and hold the bearer instead: if the answer
+     * turns up late, on_write_done says so and the link was never in trouble.
+     */
+    if (!is_command && !cmd_waiting && link_up) {
+        gatt_wq_entry_t *e = lk->in_flight;
+
+        ESP_LOGW(TAG,
+                 "gatt write unanswered after %u ms: conn=%u attr=%u prio=periodic "
+                 "(link still up — camera alive but unresponsive at ATT) — failing the "
+                 "write, holding the bearer for a late answer",
+                 (unsigned)elapsed, conn, attr);
+
+        /* Set the blocked state before running the caller's callback: it may
+         * queue another write, and that must not find a free bearer. */
+        lk->in_flight    = NULL;
+        lk->orphan       = true;
+        lk->orphan_attr  = attr;
+        lk->orphan_since = lk->in_flight_since;
+
+        entry_finish(e, BLE_HS_ETIMEOUT);
+
+        /* Queued periodics stay queued, and they do accumulate: only a
+         * COMMAND push discards them.  Across a blocked window the keepalive
+         * (3 s, and it self-skips when other traffic went out) and the status
+         * poll (5 s) fill the queue to GATT_WQ_DEPTH, after which the excess
+         * sheds as overflow with a warning apiece.  Harmless: both payloads
+         * are fixed and repeat, so a dropped copy costs nothing.  Whatever is
+         * still queued drains when the bearer frees. */
+        wdog_arm_at(lk, lk->orphan_since, GATT_WRITE_ORPHAN_WINDOW_MS);
+        return;
+    }
 
     ESP_LOGW(TAG,
              "gatt write unanswered after %u ms: conn=%u attr=%u prio=%s (%s) — terminating link",
-             (unsigned)elapsed, conn, lk->in_flight->attr_handle,
-             lk->in_flight->prio == GATT_WQ_PRIO_COMMAND ? "command" : "periodic",
-             link_up ? "link still up — camera alive but unresponsive at ATT"
-                     : "link already gone");
+             (unsigned)elapsed, conn, attr,
+             is_command ? "command" : "periodic",
+             !link_up    ? "link already gone"
+             : is_command ? "link still up — a late shutter is worthless"
+                          : "link still up — but a command is waiting and the bearer is stuck");
 
     gatt_wq_entry_t *e = lk->in_flight;
     lk->in_flight = NULL;
@@ -329,17 +535,22 @@ static void wdog_fire(struct ble_npl_event *ev)
      * believing the writes landed. */
     ble_core_gatt_write_flush(conn);
 
-    /* The orphaned NimBLE proc cannot be cancelled, so do not transmit again
-     * on this bearer: with the bearer wedged the link is unusable either way,
-     * and NimBLE would terminate it itself at 30 s.  Dropping it now hands the
-     * slot back to the background scan sooner.  What changed is the deadline
-     * that gets us here, not this: see GATT_WRITE_TIMEOUT_PERIODIC_MS. */
+    /* The orphaned NimBLE proc cannot be cancelled and the link is going away
+     * anyway, so dropping it now hands the slot back to the background scan
+     * sooner than NimBLE's own 30 s would. */
     ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
 }
 
 /* Send the head of the queue if the bearer is free. */
 static void pump_locked(gatt_write_link_t *lk)
 {
+    /* Held by an orphaned proc that NimBLE will not let us cancel.  The bearer
+     * is not ours to use until that proc resolves; transmitting now would put
+     * two requests on one bearer, which is what this file exists to prevent. */
+    if (lk->orphan) {
+        return;
+    }
+
     while (!lk->in_flight) {
         gatt_wq_entry_t *e = gatt_wq_pop(&lk->q);
         if (!e) {
@@ -409,6 +620,37 @@ static void do_gatt_write(struct ble_npl_event *ev)
         lk->in_flight->prio == GATT_WQ_PRIO_PERIODIC) {
         wdog_arm_locked(lk, true);
     }
+
+    /*
+     * Bearer is held by an orphaned write and a command now needs it.  There is
+     * one bearer and the orphan cannot be cancelled, so the command cannot be
+     * served on this link at all; waiting out the orphan window would blow the
+     * latency contract for a shutter that is worthless late.  End the link —
+     * the caller gets ENOTCONN from the flush and retries on the reconnect.
+     *
+     * The orphan state is deliberately left set here, rather than cleared with
+     * the terminate.  The invariant it protects is "never transmit while a proc
+     * is outstanding" — NOT "never transmit before the flush".  Nothing on this
+     * path can know the proc has finished, so the bearer must stay blocked
+     * until something does: either the DISCONNECT flush, or a late answer.
+     *
+     * A late answer landing between this terminate and the DISCONNECT event is
+     * therefore allowed to clear the orphan and pump, and on the bench it does.
+     * That is correct, not a leak: the proc completing is precisely what frees
+     * the bearer, so the queued command goes onto a free bearer and nothing is
+     * pipelined.  It is also the better outcome for the shutter — the write is
+     * attempted instead of being failed on principle.  If the link is already
+     * gone the stack answers ENOTCONN and the caller is told, exactly as it
+     * would be from the flush; if the terminate has not landed yet the write
+     * can still succeed.  Enforcing the stricter reading would buy nothing and
+     * would suppress a shutter that can actually work.
+     */
+    if (pushed_prio == GATT_WQ_PRIO_COMMAND && lk->orphan) {
+        ESP_LOGW(TAG, "command queued while the bearer is held by an unanswered "
+                      "write (attr=%u, %u ms): conn=%u — terminating link",
+                 lk->orphan_attr, (unsigned)(npl_now_ms() - lk->orphan_since), conn);
+        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+    }
 }
 
 esp_err_t ble_core_gatt_write_ex(uint16_t conn_handle, uint16_t attr_handle,
@@ -467,6 +709,9 @@ void ble_core_gatt_write_flush(uint16_t conn_handle)
         lk->in_flight = NULL;
         entry_finish(inf, BLE_HS_ENOTCONN);
     }
+
+    /* The link is gone, so the proc behind any orphan is gone with it. */
+    lk->orphan = false;
 
     lk->conn_handle = BLE_HS_CONN_HANDLE_NONE;
     lk->generation++;   /* invalidate any completion still in flight */

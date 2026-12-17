@@ -36,7 +36,12 @@ typedef enum {
     GATT_WQ_DROP_NONE = 0,
     /* A command arrived, making this queued periodic write pointless. */
     GATT_WQ_DROP_SUPERSEDED,
-    /* The queue is full; this was the lowest-priority, oldest work in it. */
+    /* The queue is full, and shedding takes the tail.  That is the lowest
+     * priority work in the queue, but not the oldest: periodics append at the
+     * tail, so the entry shed is the NEWEST periodic.  Only once nothing but
+     * commands remains is the tail the oldest, commands being pushed at the
+     * head.  Dropping the newest periodic is harmless — a keepalive and a
+     * status poll are byte-identical every time they are issued. */
     GATT_WQ_DROP_OVERFLOW,
     /* The link went away. */
     GATT_WQ_DROP_FLUSHED,
