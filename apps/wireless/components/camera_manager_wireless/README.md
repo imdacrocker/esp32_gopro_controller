@@ -228,7 +228,7 @@ camera_can_state_t camera_manager_get_slot_can_state(int slot);
 
 `get_slot_info` copies all display-relevant state into `camera_slot_info_t` (used by HTTP handlers). `is_recording` is derived inline: `wifi_status == READY && driver->get_recording_status() == ACTIVE`.
 
-`get_slot_can_state` translates slot state to the four `CAMERA_CAN_STATE_*` values used in the CAN `0x601` broadcast. Called by `can_manager` when building the payload.
+`get_slot_can_state` translates slot state to the four `CAMERA_CAN_STATE_*` values carried in byte 3 of each per-camera CAN telemetry frame (`0x610`-`0x613` by default). Called by `can_manager` when building the payload. It fed the `0x601` camera-status broadcast until that frame was removed — [`camera-telemetry.md`](../../../../docs/design/camera-telemetry.md) §6.6.
 
 ---
 
@@ -255,7 +255,7 @@ esp_err_t camera_manager_remove_slot(int slot);
 
 Stop the mismatch timer, call `driver->teardown()`, erase NVS for the slot, compact the array (slots above shift down by one), update NVS for compacted slots, and notify each driver of its new index via `driver->update_slot_index()`.
 
-**CAN output changes immediately** after compaction — byte positions in the `0x601` frame shift.
+**CAN output changes immediately** after compaction — a camera's telemetry moves to a different id in the `0x610`-`0x613` block.
 
 ---
 

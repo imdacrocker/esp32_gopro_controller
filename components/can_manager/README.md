@@ -1,8 +1,8 @@
 # can_manager
 
-Manages the TWAI (CAN) bus interface. Receives logging commands, GPS timestamps, and shutdown requests from a RaceCapture data logger; broadcasts camera status back at 5 Hz.
+Manages the TWAI (CAN) bus interface. Receives logging commands, GPS timestamps, and shutdown requests from a RaceCapture data logger; broadcasts per-camera telemetry back at 1 Hz.
 
-The five CAN channels are user-configurable from the web UI (per channel `(ide, id)`). The defaults shipped from the factory — `0x600` / `0x601` / `0x602` / `0x603`, plus the `0x610` telemetry base, all standard 11-bit — are referenced throughout this README; substitute whatever the operator configured if those have been changed. See [`docs/design/can-id-configuration.md`](../../docs/design/can-id-configuration.md).
+The four CAN channels are user-configurable from the web UI (per channel `(ide, id)`). The defaults shipped from the factory — `0x600` / `0x602` / `0x603`, plus the `0x610` telemetry base, all standard 11-bit — are referenced throughout this README; substitute whatever the operator configured if those have been changed. See [`docs/design/can-id-configuration.md`](../../docs/design/can-id-configuration.md).
 
 ---
 
@@ -12,9 +12,8 @@ The five CAN channels are user-configurable from the web UI (per channel `(ide, 
 - **5 s watchdog**: If no logging-command frame arrives within 5 seconds, revert `s_logging_state` to `LOGGING_STATE_UNKNOWN`. When auto-control is on, also call `cam_core_set_desired_all(DESIRED_RECORDING_UNKNOWN)` to suppress mismatch correction until the bus recovers; when auto-control is off the slot intents are left alone so manual recording state (and its mismatch-correction safety net) survives the dropout. The `on_logging_state` callback is **not** fired for the `UNKNOWN` transition.
 - **GPS UTC timestamp (default `0x602`)**: Parse the 64-bit little-endian Unix epoch (ms). Fire `on_utc_acquired` exactly once per boot session, on the first valid live source — either a GPS frame (year > 2020) or a successful `can_manager_set_manual_utc_ms()` call. Subsequent frames update the stored epoch used for clock extrapolation. Each live update also calls `settimeofday()` so libc time APIs in other components return useful values.
 - **Shutdown request (default `0x603`)**: On every received frame where byte 0 is non-zero, fire the `on_shutdown_request` callback. Idempotent — repeated frames during `SHUTTING_DOWN`/`SHUTDOWN_COMPLETE` are de-duped by the shutdown_manager. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md).
-- **Camera telemetry TX (default base `0x610`)**: Transmit one 8-byte telemetry frame per camera slot at 5 Hz, at `base + (N−1)`. Values read from `cam_core_get_telemetry()` and packed by `telemetry_pack_camera()`. See [`docs/design/camera-telemetry.md`](../../docs/design/camera-telemetry.md).
-- **Camera status TX (default `0x601`)**: Transmit camera states for all 4 slots at 5 Hz via a periodic `esp_timer`. Slot values read from `cam_core_get_can_state()`. The TX header's `ide` flag follows the configured channel — extended-ID configurations transmit 29-bit frames.
-- **All-off burst at shutdown**: On reaching `SHUTDOWN_STATE_COMPLETE`, the TX timer transmits `CAN_SHUTDOWN_ALL_OFF_TICKS` (5) ticks of **fixed all-off frames** — every `0x601` byte `CAMERA_CAN_STATE_DISCONNECTED`, every telemetry frame `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)` — and only then goes silent. Going straight to silence froze a last-value consumer such as RaceCapture on whatever the final live frame carried, which was not reliably "all off". The decision logic is the pure `shutdown_tx_burst.c`; it sits below the bus-off gate so suppressed ticks cannot consume the burst, and it is edge-triggered so repeated shutdown requests do not re-arm it. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md) §6.3.
+- **Camera telemetry TX (default base `0x610`)**: Transmit one 8-byte telemetry frame per camera slot at 1 Hz via a periodic `esp_timer`, at `base + (N−1)`. Values read from `cam_core_get_telemetry()`; byte 3's recording state from `cam_core_get_can_state()`; packed by `telemetry_pack_camera()`. The TX header's `ide` flag follows the configured channel — extended-ID configurations transmit 29-bit frames. **This is the only channel the controller transmits.** See [`docs/design/camera-telemetry.md`](../../docs/design/camera-telemetry.md).
+- **All-off burst at shutdown**: On reaching `SHUTDOWN_STATE_COMPLETE`, the TX timer transmits `CAN_SHUTDOWN_ALL_OFF_TICKS` (3) ticks of **fixed all-off frames** — every telemetry frame `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)` — and only then goes silent. At the 1 Hz cadence that is a ~3 s tail; it was 5 ticks when the timer ran at 5 Hz. Going straight to silence froze a last-value consumer such as RaceCapture on whatever the final live frame carried, which was not reliably "all off". The decision logic is the pure `shutdown_tx_burst.c`; it sits below the bus-off gate so suppressed ticks cannot consume the burst, and it is edge-triggered so repeated shutdown requests do not re-arm it. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md) §6.3.
 - **Per-channel ID configuration**: Boot-time-frozen `s_channels[CAN_CH_COUNT]` array loaded from NVS, with defaults substituted for missing keys. `can_manager_set_channel()` only writes NVS; the running dispatch table and TX header are not mutated mid-session, so changes apply only after reboot.
 - **Bitrate**: Persist a CAN bitrate in NVS, loaded at init, applied to the TWAI driver. Allowed values: 50k / 100k / 125k / 250k / 500k / 1M bps. Applies on next boot.
 - **Timezone offset**: Persist a UTC-to-local hour offset in NVS, loaded at init, applied when setting camera date/time.
@@ -115,31 +114,32 @@ All callbacks are invoked from the RX task context. Implementations must not blo
 
 ## CAN Protocol
 
-All five CAN channels are independently configurable as Standard 11-bit or Extended 29-bit. The defaults below are what ships from the factory; user values are loaded from NVS at boot.
+All four CAN channels are independently configurable as Standard 11-bit or Extended 29-bit. The defaults below are what ships from the factory; user values are loaded from NVS at boot.
+
+**`0x601` is free.** It carried a 4-byte camera-status frame (one `CAMERA_CAN_STATE_*` per slot) until byte 3 of every telemetry frame made it redundant; see [`docs/design/camera-telemetry.md`](../../docs/design/camera-telemetry.md) §6.6. The id was left unassigned rather than reused, so a bus whose other channels were already mapped keeps them.
 
 | Default ID | Direction | Description | Channel enum |
 |----|-----------|-------------|---|
 | `0x600` std | RaceCapture → ESP32 | Byte 0: `isLogging` flag (non-zero = logging) | `CAN_CH_LOGGING_CMD` |
-| `0x601` std | ESP32 → RaceCapture | Bytes 0–3: `CAMERA_CAN_STATE_*` for Cam 1, Cam 2, Cam 3, Cam 4 respectively, transmitted at 5 Hz | `CAN_CH_CAM_STATUS` |
 | `0x602` std | RaceCapture → ESP32 | 64-bit little-endian Unix epoch in milliseconds (GPS UTC, 25 Hz once locked) | `CAN_CH_GPS_UTC` |
 | `0x603` std | RaceCapture → ESP32 | Byte 0 non-zero = request shutdown. Idempotent. | `CAN_CH_SHUTDOWN_REQ` |
-| `0x610`–`0x613` std | ESP32 → RaceCapture | Per-camera telemetry, one 8-byte frame per slot at `base + (N−1)`, transmitted at 5 Hz. See below. | `CAN_CH_CAM_TELEMETRY_BASE` |
+| `0x610`–`0x613` std | ESP32 → RaceCapture | Per-camera telemetry, one 8-byte frame per slot at `base + (N−1)`, transmitted at 1 Hz. See below. | `CAN_CH_CAM_TELEMETRY_BASE` |
 
 Ready-made channel definitions for the telemetry block — byte offsets, widths, endianness, enum values and the flag bits — are in [`docs/racecapture-can-mapping.md`](../../docs/racecapture-can-mapping.md).
 
-**Both TX channels stop after shutdown, but not abruptly.** On reaching
-`SHUTDOWN_STATE_COMPLETE` the timer sends 5 ticks (≈ 1 s) of fixed all-off
-frames — `0x601` all `DISCONNECTED`, telemetry all-unknown — and then the bus
-goes quiet for good. A consumer that holds each channel at its last received
-value therefore settles on "everything off"; a consumer with a per-channel
-stale timeout still sees the silence that follows. During `SHUTTING_DOWN` both
-channels carry live state, so slots are seen falling to `DISCONNECTED` as their
-drivers tear down. Bus-off suppresses all frames and resumes them together,
-without spending the burst. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md) §6.3.
+**TX stops after shutdown, but not abruptly.** On reaching
+`SHUTDOWN_STATE_COMPLETE` the timer sends 3 ticks (≈ 3 s) of fixed all-off
+frames — every telemetry frame all-unknown, recording state `DISCONNECTED` —
+and then the bus goes quiet for good. A consumer that holds each channel at
+its last received value therefore settles on "everything off"; a consumer with
+a per-channel stale timeout still sees the silence that follows. During
+`SHUTTING_DOWN` the frames carry live state, so slots are seen falling to
+`DISCONNECTED` as their drivers tear down. Bus-off suppresses all frames and
+resumes them together, without spending the burst. See [`docs/design/shutdown.md`](../../docs/design/shutdown.md) §6.3.
 
 RX dispatch matches the full `(id, ide)` tuple — a Standard `0x600` and an Extended `0x600` are distinct frames and reach distinct (or no) handlers. The bitrate is configurable independently; both bitrate and channel IDs apply on next boot.
 
-### Camera Status (default `0x601`) State Values
+### Recording State Values (telemetry byte 3)
 
 ```
 CAMERA_CAN_STATE_UNDEFINED    = 0   Slot not configured
@@ -159,7 +159,7 @@ A frame is transmitted for **every** slot, including slots with no camera. An ab
 | 0 | Battery | 0–100 percent, `101` = charging (camera reports no percentage of its own), `0xFF` = unknown |
 | 1 | Flags | bit 0 charging · bit 1 overheating · bit 2 cold · bit 3 overheat latched · bits 4–7 reserved |
 | 2 | SD state | 0 unknown · 1 OK · 2 full · 3 removed · 4 format error · 5 busy · 6 swapped |
-| 3 | Recording state | `CAMERA_CAN_STATE_*`, same values as the `0x601` frame |
+| 3 | Recording state | `CAMERA_CAN_STATE_*`, 0–3 — see the table below |
 | 4–5 | Minutes remaining | uint16 **little-endian**, `0xFFFF` = unknown |
 | 6 | Battery bars | 0-3, `0xFF` = unknown (including while charging) |
 | 7 | Reserved | zero |
@@ -190,7 +190,6 @@ Namespace `can_mgr`:
 | `last_utc` | `u64` | Most recent best-estimate UTC (ms) for cross-boot continuity |
 | `bitrate` | `u32` | CAN bitrate in bps (50k / 100k / 125k / 250k / 500k / 1M) |
 | `ch_logging` | `u32` | Packed channel: bit 31 = IDE flag (0=std, 1=ext), bits 0–28 = id |
-| `ch_status` | `u32` | Same packing — camera status TX channel |
 | `ch_utc` | `u32` | Same packing — GPS UTC RX channel |
 | `ch_shut` | `u32` | Same packing — shutdown request RX channel |
 | `ch_telbase` | `u32` | Same packing — camera telemetry TX **base**. A stored base that no longer leaves room for its block (e.g. after `CAMERA_MAX_SLOTS` grows) is rejected at boot with a warning and the default substituted |
@@ -217,7 +216,7 @@ All channel and bitrate keys apply on next boot; the running state is frozen for
 |---------|------|
 | TWAI ISR (`on_rx_done`) | Reads frame via `twai_node_receive_from_isr()`, enqueues to `s_rx_queue` |
 | `can_rx` task — priority 5, core 1 | Dequeues frames, dispatches handlers, fires callbacks |
-| `esp_timer` (`can_tx`) | Builds and transmits the camera status channel at 5 Hz |
+| `esp_timer` (`can_tx`) | Builds and transmits the per-camera telemetry block at 1 Hz |
 | `esp_timer` (`can_watchdog`) | One-shot 5 s; resets to `UNKNOWN` if no logging-command frame arrives |
 | `esp_timer` (`can_utc_save`) | Periodic 5 min UTC save to NVS once the anchor is valid |
 | `can_recov` task — priority 4, core 1 | Drains bus-state queue, calls `twai_node_recover()` on BUS_OFF entries |

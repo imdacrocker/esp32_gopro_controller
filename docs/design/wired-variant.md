@@ -49,7 +49,7 @@ component unchanged and adds two small wired-specific components.
 | Component | Role in wired |
 |-----------|---------------|
 | `cam_core` | Recording-intent engine + `camera_driver_t` vtable + CAN-state translation. The USB driver registers a single slot here. |
-| `can_manager` | 0x600 logging / 0x602 UTC / 0x603 shutdown RX, 0x601 status TX. Identical. |
+| `can_manager` | 0x600 logging / 0x602 UTC / 0x603 shutdown RX, 0x610-0x613 telemetry TX. Identical. (0x601 status TX existed when this was written; removed per camera-telemetry.md §6.6.) |
 | `wifi_manager` | SoftAP bring-up + DHCP server for the UI. Station callbacks are **not** wired (no cameras join the AP). |
 | `http_server_core` | LittleFS mount, httpd, shared `/api/*` (version, ota, settings, logs, shutdown, system). |
 | `log_ring` | 64 KB diagnostic ring. Identical. |
@@ -171,7 +171,7 @@ Each phase is independently buildable + flashable.
   `on_usb_link(false)` → `set_ready(false)`.
 - **CAN + UI drive the camera for free:** the shared `can_manager` already maps
   the 0x600 logging frame to `cam_core_set_desired_all(START/STOP)` (gated by
-  auto-control), and `cam_core_get_can_state(0)` feeds the 0x601 status TX. No
+  auto-control), and `cam_core_get_can_state(0)` feeds byte 3 of the telemetry TX. No
   wired-specific CAN wiring beyond `can_manager_init()`.
 - DateTime sync: `gopro_usb_sync_time_all()` (from `on_gps_utc_acquired`)
   reads the CAN UTC anchor + tz offset and issues `/gopro/camera/set_date_time`.

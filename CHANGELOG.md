@@ -97,6 +97,43 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
 ### Changed
+- **The separate camera-status CAN frame is gone; its one value now rides in
+  the per-camera telemetry frames.** The controller used to send a small frame
+  on `0x601` carrying nothing but whether each camera was recording, alongside
+  one frame per camera that already carried the same value in byte 3 — the
+  second copy came from the same reading at the same moment, so the extra
+  frame told nobody anything the others did not. It has been removed. Every
+  camera's recording state is now read from byte 3 of its own frame, where it
+  sits next to that camera's battery, card and temperature readings instead of
+  in a separate message you have to line up against them.
+  **If you have `0x601` mapped in RaceCapture those channels will go quiet**
+  and need re-pointing: a camera's recording state moves from `0x601` byte *N*
+  to byte 3 of that camera's own id — camera 1 to `0x610`, camera 2 to `0x611`,
+  and so on, with the same four values meaning the same four things.
+  `docs/racecapture-can-mapping.md` §1 spells the move out row by row. Nothing
+  else moved, and `0x601` is now left unused rather than handed to another
+  channel, so a bus that was already set up keeps every other id it had. The
+  CAN settings screen loses the "Camera Status (TX)" row along with the frame.
+- **Camera data now goes out once a second instead of five times a second.**
+  The controller was transmitting camera readings at 5 Hz even though the
+  cameras themselves are only asked for those readings every five seconds, so
+  four out of every five frames repeated what was already on the wire. It now
+  sends once a second. Nothing on this channel is time-critical — it is there
+  so you can see at a glance that a camera is connected, charging and has card
+  space — and the result is a fifth of the bus traffic and a fifth of the log
+  rows for the same information.
+  **This does not slow down recording.** Starting and stopping cameras is
+  driven the other way, by the logging command the controller *receives*, and
+  that is acted on the moment the frame arrives, with no waiting on any timer.
+  Two things to know if you tuned RaceCapture around the old rate: recording
+  state is now reported once a second rather than five times a second, so if
+  you were using it to find the exact moment a camera started, use the camera's
+  own footage timestamps instead; and a per-channel stale timeout, if you set
+  one, now wants 3–5 seconds rather than a couple — anything under about two
+  will trip on ordinary traffic.
+  The all-off announcement sent at shutdown has been shortened from five
+  repeats to three to suit the slower cadence, so it still finishes in about
+  three seconds rather than stretching to five.
 - **The diagnostic log now holds about a day of history instead of under two
   hours.** The log buffer has grown from 64 KB to 1 MB. It was small because it
   used to sit in the controller's own working memory, where it competed with

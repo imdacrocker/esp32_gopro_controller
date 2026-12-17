@@ -125,7 +125,6 @@ static esp_err_t handler_post_datetime(httpd_req_t *req)
 /* Channel keys on the JSON wire — order matches can_channel_id_t. */
 static const char *CHANNEL_JSON_KEYS[CAN_CH_COUNT] = {
     [CAN_CH_LOGGING_CMD]        = "logging_cmd",
-    [CAN_CH_CAM_STATUS]         = "cam_status",
     [CAN_CH_GPS_UTC]            = "gps_utc",
     [CAN_CH_SHUTDOWN_REQ]       = "shutdown_req",
     [CAN_CH_CAM_TELEMETRY_BASE] = "cam_telemetry_base",
@@ -343,9 +342,9 @@ static esp_err_t handler_post_can(httpd_req_t *req)
      * is intentional (see design §8.6); compare (extended, id) as a tuple.
      *
      * Compares RANGES, not single ids: the telemetry channel occupies a whole
-     * block, so a cam_status of 0x612 against a telemetry base of 0x610 is a
-     * genuine collision that an id-equality test would wave through, and the
-     * frames would then fight over the identifier on the bus.
+     * block, so a shutdown_req of 0x612 against a telemetry base of 0x610 is
+     * a genuine collision that an id-equality test would wave through, and
+     * the frames would then fight over the identifier on the bus.
      */
     for (int i = 0; i < CAN_CH_COUNT; i++) {
         for (int j = i + 1; j < CAN_CH_COUNT; j++) {

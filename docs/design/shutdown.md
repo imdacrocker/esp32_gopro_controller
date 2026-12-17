@@ -72,7 +72,7 @@ Otherwise the implementation tracks the design verbatim.
 | Per-camera timeout | **5 s** from sequence start to slot marked done-or-failed |
 | State machine (global) | `IDLE → SHUTTING_DOWN → SHUTDOWN_COMPLETE`. Not persisted in NVS. Resets to `IDLE` only via reboot. |
 | CAN 0x600 (logging-state) gating | Dropped at can_manager before the recording-intent callback fires, whenever state ≠ `IDLE` |
-| CAN 0x601 (camera status) TX | Stops once `SHUTDOWN_COMPLETE` is reached. Continues during `SHUTTING_DOWN` so the bus sees state transitions in real time. |
+| CAN 0x610-0x613 (camera telemetry) TX | Bursts all-off and then stops once `SHUTDOWN_COMPLETE` is reached (§6.3). Continues during `SHUTTING_DOWN` so the bus sees state transitions. |
 | BLE reconnect suppression | ble_core consults a new `is_shutdown_in_progress` gate before initiating a connect. Existing connections are torn down explicitly. |
 | Web UI screen | Modeled on the existing "DISCONNECTED" screen. Two states: spinner + "Shutting down cameras..." (during `SHUTTING_DOWN`), then a green check + "Shutdown complete — safe to power off or reboot" + a prominent REBOOT button (during `SHUTDOWN_COMPLETE`). |
 | Web UI gating | Other action endpoints (shutter, pair, add, etc.) return `503 Service Unavailable` while state ≠ `IDLE`. `POST /api/reboot` always works. |
@@ -102,7 +102,7 @@ Otherwise the implementation tracks the design verbatim.
               ▼                                 ▼                          ▼
   ┌────────────────────┐         ┌──────────────────────┐    ┌─────────────────────┐
   │ per-slot shutdown  │         │ can_manager gates    │    │ ble_core suppresses │
-  │  task (×N)         │         │  0x600 RX & 0x601 TX │    │  reconnect attempts │
+  │  task (×N)         │         │  0x600 RX & tele TX  │    │  reconnect attempts │
   │                    │         │  on state            │    │  on state           │
   │ stop_recording →   │         └──────────────────────┘    └─────────────────────┘
   │ driver.sleep   →   │
@@ -144,7 +144,7 @@ exposes:
 | State | Means |
 |---|---|
 | `IDLE` | Normal operation. CAN frames honoured, BLE reconnects active. |
-| `SHUTTING_DOWN` | Per-slot tasks are running. CAN 0x600 dropped. BLE reconnects suppressed. 0x601 still transmitting. Web UI shows spinner. |
+| `SHUTTING_DOWN` | Per-slot tasks are running. CAN 0x600 dropped. BLE reconnects suppressed. Telemetry still transmitting. Web UI shows spinner. |
 | `SHUTDOWN_COMPLETE` | All slots done. CAN 0x600 still dropped. TX sends an all-off burst (§6.3) and then stops. Web UI shows REBOOT button. |
 
 The transition `SHUTTING_DOWN → SHUTDOWN_COMPLETE` is driven by a
@@ -283,11 +283,19 @@ and means the existing `auto_control` flag retains its current meaning
 
 ### 6.3 TX behaviour at shutdown: the all-off burst
 
-During `SHUTTING_DOWN` the 5 Hz TX timer keeps transmitting live state, so the
-bus sees slots transition to `DISCONNECTED` as their drivers tear down. On
+During `SHUTTING_DOWN` the TX timer keeps transmitting live state, so the bus
+sees slots transition to `DISCONNECTED` as their drivers tear down. On
 reaching `SHUTDOWN_COMPLETE` it transmits a short burst of deliberate all-off
-frames — `CAN_SHUTDOWN_ALL_OFF_TICKS` (5) ticks, ≈ 1 s — and only then goes
+frames — `CAN_SHUTDOWN_ALL_OFF_TICKS` (3) ticks, ≈ 3 s — and only then goes
 quiet for good.
+
+**The tick count tracks the TX cadence.** It was 5 ticks ≈ 1 s when the timer
+ran at 5 Hz; the cadence is now 1 Hz
+([`camera-telemetry.md`](camera-telemetry.md) §6.8), so 5 would have meant a
+5 s tail, and the shutdown screen's REBOOT button can truncate the burst at
+any point. 3 keeps three chances against a dropped frame while bounding the
+tail. The drop risk it defends against is also lower now: a tick queues 4
+frames rather than 5, into a queue of 16.
 
 ```c
 static void tx_timer_cb(void *arg) {
@@ -302,11 +310,12 @@ static void tx_timer_cb(void *arg) {
 }
 ```
 
-The all-off payloads are **fixed, not read from `cam_core`**: every byte of the
-cam-status frame is `CAMERA_CAN_STATE_DISCONNECTED`, and each telemetry frame
-is `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)` — passing
-`NULL` is the supported way to ask for the canonical absent-slot encoding, so
-the burst needs no wire format of its own.
+The all-off payloads are **fixed, not read from `cam_core`**: each telemetry
+frame is `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)` —
+passing `NULL` is the supported way to ask for the canonical absent-slot
+encoding, so the burst needs no wire format of its own. (The 4-byte cam-status
+frame this section also used to fill was removed; see
+[`camera-telemetry.md`](camera-telemetry.md) §6.6.)
 
 **This revises what this section originally said, which was wrong.** The
 original text waived the final frame outright:
@@ -330,10 +339,11 @@ flakey from one shutdown to the next:
    per-slot states" were never the same thing as "all off".
 3. **Telemetry frames were outside this section's scope entirely.** It was
    written before the per-camera telemetry block existed (added later, commit
-   `f1f5732`) and reasons only about `0x601`. Those frames freeze too — a
+   `f1f5732`) and reasons only about `0x601`, which has itself since been
+   removed. Those frames freeze too — a
    battery stuck at 2 bars forever on a camera that is switched off.
 
-The remaining premise — that the observer treats CAN silence on the cam-status
+The remaining premise — that the observer treats CAN silence on the telemetry
 channel as the shutdown indicator — needs a per-channel stale timeout
 configured in RaceCapture, which cannot be assumed; a channel without one holds
 its last received value indefinitely. Burst-then-quiet serves both kinds of

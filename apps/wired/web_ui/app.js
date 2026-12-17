@@ -189,7 +189,7 @@ function buildTimezoneDropdown() {
  * than single ids — see camera-telemetry.md §6.4.
  */
 
-const CAN_CHANNEL_KEYS = ['logging_cmd', 'cam_status', 'gps_utc', 'shutdown_req',
+const CAN_CHANNEL_KEYS = ['logging_cmd', 'gps_utc', 'shutdown_req',
                           'cam_telemetry_base'];
 
 /* How many consecutive ids each channel claims, keyed as above.  Filled from
@@ -291,7 +291,7 @@ function validateCanSet(set) {
      * even though the bus permits it (design §8.6).
      *
      * Compares RANGES rather than ids (camera-telemetry.md §6.4 rule 3): a
-     * cam_status of 0x612 against a telemetry base of 0x610 is a real
+     * shutdown_req of 0x612 against a telemetry base of 0x610 is a real
      * collision that an id-equality test waves straight through, after which
      * two frames fight over one identifier on the bus. */
     for (let i = 0; i < CAN_CHANNEL_KEYS.length; i++) {
@@ -469,7 +469,8 @@ document.getElementById('can-reset-btn').addEventListener('click', () => {
     const body = {
         channels: {
             logging_cmd:  { ide: 'std', id: 0x600 },
-            cam_status:   { ide: 'std', id: 0x601 },
+            /* 0x601 is absent on purpose — the camera-status frame that
+             * used it was removed (camera-telemetry.md §6.6). */
             gps_utc:      { ide: 'std', id: 0x602 },
             shutdown_req: { ide: 'std', id: 0x603 },
             /* 0x610, not 0x604 — leaves 0x604-0x60F free for future scalar

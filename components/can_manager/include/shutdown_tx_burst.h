@@ -17,17 +17,27 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Number of all-off ticks emitted on reaching shutdown-complete.  At the
- * 5 Hz TX cadence, 5 ticks is ~1 s of repetition — enough that a frame lost
- * to a full TX queue (twai_node_transmit() is non-blocking and drops rather
- * than waits) does not cost the observer its final reading. */
-#define CAN_SHUTDOWN_ALL_OFF_TICKS  5u
+/*
+ * Number of all-off ticks emitted on reaching shutdown-complete.  The burst
+ * exists because twai_node_transmit() is non-blocking and DROPS rather than
+ * waits when the driver's TX queue is full, so a single final frame can
+ * simply be lost; repeating it buys margin.
+ *
+ * 3, not the 5 this was when the TX timer ran at 5 Hz.  The count is in
+ * ticks, so at the 1 Hz cadence 5 would stretch the burst to a 5 s tail
+ * after shutdown-complete — and the shutdown screen's REBOOT button can cut
+ * it short at any point, so a long tail is a tail that may not be sent.  3 s
+ * keeps three chances against a dropped frame while bounding the wait, and
+ * the drop risk is itself lower now: a tick queues 4 frames rather than 5
+ * into a queue of 16.
+ */
+#define CAN_SHUTDOWN_ALL_OFF_TICKS  3u
 
 typedef enum {
     /* Transmit the live per-slot state, as read from cam_core. */
     CAN_TX_TICK_LIVE = 0,
-    /* Transmit the fixed all-off frames: every slot DISCONNECTED, telemetry
-     * packed from no reading at all. */
+    /* Transmit the fixed all-off frames: one per slot, recording state
+     * DISCONNECTED and every telemetry field at its unknown sentinel. */
     CAN_TX_TICK_ALL_OFF,
     /* Transmit nothing.  The burst is spent; the bus stays quiet. */
     CAN_TX_TICK_SILENT,

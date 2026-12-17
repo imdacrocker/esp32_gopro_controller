@@ -1166,7 +1166,16 @@ Payload byte 0 is the `isLogging` flag. The manager fires the `can_logging_state
 
 State defaults to `LOGGING_STATE_UNKNOWN` on boot. The first received `0x600` frame transitions out of `UNKNOWN`. If no `0x600` frame is received within 5 seconds at any point during operation, the state reverts to `LOGGING_STATE_UNKNOWN` and the callback is **not** fired with `UNKNOWN` — `UNKNOWN` is only used internally and reflected in `can_manager_get_logging_state()` for the web UI. The 5 s timeout covers RaceCapture power-off, cable fault, and bus-off conditions.
 
-**`0x601` — ESP32 → RaceCapture: camera status broadcast**
+**~~`0x601`~~ — ESP32 → RaceCapture: camera status broadcast — REMOVED**
+
+> This frame no longer exists. Its single field — one `CAMERA_CAN_STATE_*` per
+> slot — is carried in **byte 3 of each per-camera telemetry frame**
+> (`0x610`-`0x613` by default), from the same `get_slot_can_state()` call, so
+> `0x601` was pure duplication. See
+> [`camera-telemetry.md`](camera-telemetry.md) §6.6 for the removal and §6.8
+> for the cadence, now 1 Hz rather than the 5 Hz described below. The state
+> values and the translation function are unchanged; only the frame that
+> carried them is gone.
 
 Transmitted at 5 Hz (every 200 ms) by a periodic `esp_timer` callback regardless of bus activity. Bytes 0–3 carry `CAMERA_STATE_*` values for Cam 1, Cam 2, Cam 3, Cam 4 respectively (the externally-visible camera numbering is 1-based; the CAN frame's first byte corresponds to the first paired camera):
 
@@ -1185,7 +1194,7 @@ Values are unsigned integers mapped directly to RaceCapture direct-CAN channels.
 camera_can_state_t camera_manager_get_slot_can_state(int slot);
 ```
 
-This function is defined in `camera_manager` and translates the slot's `wifi_status` and `recording_status` into the appropriate `CAMERA_STATE_*` value, keeping the translation logic co-located with the data it reads. `can_manager` calls it directly when building the `0x601` payload — it does not go through `camera_slot_info_t`.
+This function is defined in `camera_manager` and translates the slot's `wifi_status` and `recording_status` into the appropriate `CAMERA_STATE_*` value, keeping the translation logic co-located with the data it reads. `can_manager` calls it directly when building byte 3 of each telemetry frame — it does not go through `camera_slot_info_t`.
 
 **`0x602` — RaceCapture → ESP32: GPS UTC timestamp**
 
@@ -2079,7 +2088,7 @@ See §8 for the canonical `camera_driver_t` vtable signature, including `update_
 
 `open_gopro_ble` implements `teardown` (stop keepalive, status poll, and readiness timers; reset cached_status) and `update_slot_index`. `gopro_wifi_rc` implements `teardown` (delete keepalive and WoL retry timers) and `update_slot_index`.
 
-**CAN `0x601` output changes immediately** after compaction. If the RaceCapture configuration maps CAN byte positions to camera identities, the operator must update RaceCapture to match after removing a camera.
+**CAN telemetry output changes immediately** after compaction: a camera moves to a different id within the `0x610`-`0x613` block. If the RaceCapture configuration maps CAN ids to camera identities, the operator must update RaceCapture to match after removing a camera.
 
 ### 20.6 Manual Slot Reordering
 
@@ -2302,7 +2311,7 @@ After `http_server_init()` returns, the system is fully operational:
 - NimBLE is scanning passively for configured BLE-control cameras (if any are configured but disconnected)
 - SoftAP is visible; RC-emulation cameras (Hero 4) can join. BLE-control cameras (Hero 9+) do not associate to the SoftAP.
 - CAN bus is listening for `0x600` logging commands and `0x602` UTC frames
-- `0x601` camera-state frames are being transmitted at 5 Hz regardless of camera connection state
+- `0x610`-`0x613` per-camera telemetry frames are being transmitted at 1 Hz regardless of camera connection state
 - Web UI is accessible at `http://10.71.79.1/`
 
 No component requires any further call from `main()`. All subsequent activity is event-driven.
@@ -2400,7 +2409,7 @@ ESP-IDF ships with **Unity** (`unity/`) — a small C testing framework. Pure-lo
 
   Then exhaustively unit-test the truth table: 2 x 3 x 2 = 12 input combinations, each with a known-correct output.
 - **Binary RC response parsers** — `rc_parse_st_response()` (20-byte status reply, b13/b14/b15 → `recording_status`) and `rc_parse_cv_response()` (length-prefixed firmware + model name).  Feed in canned byte arrays captured from real cameras (e.g. the documented Hero7 cv payload in §17.2.5), assert parsed `recording_status` / model_name / firmware values.
-- **CAN frame parsers** — `0x600`, `0x601`, `0x602` — separated from the TWAI driver so the parser is a pure `parse(uint8_t *bytes, size_t len) -> can_frame_t`. Cover bad payloads, short payloads, year-out-of-range UTC.
+- **CAN frame parsers** — `0x600`, `0x602` — separated from the TWAI driver so the parser is a pure `parse(uint8_t *bytes, size_t len) -> can_frame_t`. Cover bad payloads, short payloads, year-out-of-range UTC.
 
 ### 23.2 Build setup
 
