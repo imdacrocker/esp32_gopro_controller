@@ -48,6 +48,9 @@ static const char *TAG = "ble_core";
  *     Still an order of magnitude inside GATT_WRITE_TIMEOUT_CMD_MS, and fine
  *     for a shutter.  It is never queued behind more than one request.
  *
+ * Against today's behaviour that is a large improvement, because a command
+ * that collided used to be dropped silently and not retried for >= 10 s.
+ *
  * Those figures are measurements, not estimates.  They were taken by dropping
  * GATT_WRITE_TIMEOUT_PERIODIC_MS below the real round trip on a bench build, so
  * that every periodic write logged its own completion latency, over a 180 s
@@ -55,8 +58,6 @@ static const char *TAG = "ble_core";
  * "~40 ms round trips", ">95% idle" and "one connection interval, ~30-50 ms";
  * all three were guesses, and the round trip was understated 2-4x.  If you
  * change the cadence or the deadlines, re-measure rather than reusing these.
- * Against today's behaviour that is a large improvement, because a command
- * that collided used to be dropped silently and not retried for >= 10 s.
  *
  * Threading: every queue mutation runs on the NimBLE host task — public entry
  * points post an npl event, and both the completion callback and the watchdog
@@ -314,18 +315,26 @@ static int on_write_done(uint16_t conn_handle, const struct ble_gatt_error *erro
 
     /*
      * Nothing in flight, but the bearer is held: this is the answer to a write
-     * the watchdog already gave up on.  Two ways to get here, and the
-     * difference is the whole reason the orphan window exists:
+     * the watchdog already gave up on.  Three ways to get here, and the status
+     * is what tells them apart — the log must not guess:
      *
      *   status 0        — the camera answered, late.  The link was healthy all
-     *                     along and terminating it would have been wrong.
+     *                     along and terminating it would have been wrong.  This
+     *                     is the whole reason the orphan window exists.
      *   BLE_HS_ETIMEOUT — NimBLE reached its own 30 s proc expiry and failed
      *                     the write for us; it terminates the connection
-     *                     immediately after this returns.
+     *                     immediately after this returns.  This is the only
+     *                     case in which NimBLE is the one hanging up.
+     *   anything else   — typically BLE_HS_ENOTCONN: the link is already going
+     *                     away and NimBLE is failing the outstanding proc on
+     *                     the way out.  Usually that is OUR terminate, from the
+     *                     command collision below; on the bench every one of
+     *                     these landed 50-170 ms after it.  A remote hang-up or
+     *                     a supervision timeout reaches here the same way.
      *
-     * Either way the proc is finished, so the bearer is free.  Only a real
-     * answer earns a pump: after NimBLE's timeout the link is already going
-     * away, and putting another write on it would just be flushed again.
+     * All three leave the proc finished, so the bearer is free.  Only a real
+     * answer earns a pump: in the other two the link is already going away, and
+     * putting another write on it would just be flushed again.
      */
     if (!lk->in_flight) {
         if (lk->orphan) {
@@ -340,9 +349,15 @@ static int on_write_done(uint16_t conn_handle, const struct ble_gatt_error *erro
                               "attr=%u — camera was alive, the link was worth keeping",
                          (unsigned)waited, conn_handle, late_attr);
                 pump_locked(lk);
+            } else if (error->status == BLE_HS_ETIMEOUT) {
+                ESP_LOGW(TAG, "gatt write orphan expired after %u ms: conn=%u "
+                              "attr=%u — nimble hit its own 30 s proc timeout and "
+                              "is terminating the link",
+                         (unsigned)waited, conn_handle, late_attr);
             } else {
-                ESP_LOGW(TAG, "gatt write orphan gave up after %u ms: conn=%u "
-                              "attr=%u status=0x%04x — nimble is terminating the link",
+                ESP_LOGW(TAG, "gatt write orphan released after %u ms: conn=%u "
+                              "attr=%u status=0x%04x — the link is going away, so "
+                              "nimble failed the proc on the way out",
                          (unsigned)waited, conn_handle, late_attr, error->status);
             }
         }
@@ -590,9 +605,22 @@ static void do_gatt_write(struct ble_npl_event *ev)
      * latency contract for a shutter that is worthless late.  End the link —
      * the caller gets ENOTCONN from the flush and retries on the reconnect.
      *
-     * The orphan state is deliberately left set until that flush: clearing it
-     * here would unblock pump_locked() in the window before the DISCONNECT
-     * event lands, and a periodic write could still slip onto the stuck bearer.
+     * The orphan state is deliberately left set here, rather than cleared with
+     * the terminate.  The invariant it protects is "never transmit while a proc
+     * is outstanding" — NOT "never transmit before the flush".  Nothing on this
+     * path can know the proc has finished, so the bearer must stay blocked
+     * until something does: either the DISCONNECT flush, or a late answer.
+     *
+     * A late answer landing between this terminate and the DISCONNECT event is
+     * therefore allowed to clear the orphan and pump, and on the bench it does.
+     * That is correct, not a leak: the proc completing is precisely what frees
+     * the bearer, so the queued command goes onto a free bearer and nothing is
+     * pipelined.  It is also the better outcome for the shutter — the write is
+     * attempted instead of being failed on principle.  If the link is already
+     * gone the stack answers ENOTCONN and the caller is told, exactly as it
+     * would be from the flush; if the terminate has not landed yet the write
+     * can still succeed.  Enforcing the stricter reading would buy nothing and
+     * would suppress a shutter that can actually work.
      */
     if (pushed_prio == GATT_WQ_PRIO_COMMAND && lk->orphan) {
         ESP_LOGW(TAG, "command queued while the bearer is held by an unanswered "
