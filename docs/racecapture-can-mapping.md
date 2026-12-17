@@ -15,7 +15,7 @@ configurator — "Offset" is sometimes "CAN Offset", "Length" sometimes
 
 ## 1. Which IDs to listen on
 
-One 8-byte frame per camera, transmitted at **5 Hz**, at
+One 8-byte frame per camera, transmitted at **1 Hz**, at
 `base + (N − 1)` for camera N. The base is configurable in the controller's
 web UI (**Settings → CAN BUS → Camera Telemetry Base (TX)**); at the default
 base of `0x610`:
@@ -36,37 +36,82 @@ Frames are sent for **every** slot, including empty ones, which report
 all-unknown. That is deliberate: "camera 3 is not here" should be
 distinguishable from a wiring fault, and an absent frame cannot do that.
 
-The existing combined camera-status frame (`0x601` by default, 4 bytes, one
-byte per camera) is unchanged and still carries recording state for all
-cameras at once. Byte 3 of each telemetry frame duplicates it per camera —
-use whichever is more convenient; they are generated from the same read and
-cannot disagree.
+**These four frames are now the only thing the controller transmits.** There
+used to be a combined camera-status frame as well (`0x601` by default, 4
+bytes, one per camera, recording state only). It has been removed: byte 3 of
+each telemetry frame carried exactly the same value, so it was pure
+duplication.
+
+**If you have `0x601` mapped, those channels will go silent.** Re-map them
+onto byte 3 of the matching telemetry id — `Cam1Rec` moves from `0x601`
+offset 0 to `0x610` offset 3, `Cam2Rec` from `0x601` offset 1 to `0x611`
+offset 3, and so on. Same values, same meaning (§3). `0x601` itself is now
+unassigned and the controller never sends it; nothing else moved.
 
 ---
 
 ## 2. Channel mappings
 
-Repeat each row for each camera ID you care about, changing only the CAN ID
-and the channel name. Every field here is **unsigned**, and the only
-multi-byte field is little-endian.
+Every field here is **unsigned**, with a multiplier of 1, a divider of 1 and an
+adder of 0. The only multi-byte field is `CamNMins`, which is
+**little-endian** — byte 4 is the low byte. Every rate is 1 Hz, which is the
+rate the controller transmits at.
+
+The complete set, at the default base of `0x610`. **If you moved the base,
+shift every CAN ID below by the same amount** — the four IDs always travel
+together, one per camera slot.
 
 | Channel name | CAN ID | Offset | Length | Endian | Mult | Div | Add | Units | Rate |
 |---|---|---|---|---|---|---|---|---|---|
 | `Cam1Batt` | `0x610` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
 | `Cam1Flags` | `0x610` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
 | `Cam1SD` | `0x610` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam1Rec` | `0x610` | 3 | 1 | — | 1 | 1 | 0 | — | 5 Hz |
+| `Cam1Rec` | `0x610` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
 | `Cam1Mins` | `0x610` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
 | `Cam1Bars` | `0x610` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
+| `Cam2Batt` | `0x611` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
+| `Cam2Flags` | `0x611` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam2SD` | `0x611` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam2Rec` | `0x611` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam2Mins` | `0x611` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
+| `Cam2Bars` | `0x611` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
+| `Cam3Batt` | `0x612` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
+| `Cam3Flags` | `0x612` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam3SD` | `0x612` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam3Rec` | `0x612` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam3Mins` | `0x612` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
+| `Cam3Bars` | `0x612` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
+| `Cam4Batt` | `0x613` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
+| `Cam4Flags` | `0x613` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam4SD` | `0x613` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam4Rec` | `0x613` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
+| `Cam4Mins` | `0x613` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
+| `Cam4Bars` | `0x613` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
 
 Byte 7 is reserved and always zero — don't map it; it is where the next field
 will land without needing a new CAN ID.
 
-**Sample rates** are a suggestion, not a constraint. The controller sends all
-of it at 5 Hz. Battery, SD state and remaining minutes only change on the
-camera's own 5-second status poll, so logging them faster than 1 Hz just
-grows the log. Recording state is the one worth 5 Hz, because it is the
-channel you'll line up against video and lap boundaries.
+**You probably don't need all twenty-four.** Map only the slots you actually
+run — an empty slot transmits, but it only ever reports all-unknown. Per
+camera, the useful minimum is `Rec` (offset 3), `Batt` (offset 0), `SD`
+(offset 2) and `Flags` (offset 1); those four answer "is it connected, is it
+rolling, has it got card space, is it cooking". `Mins` is nice to have, and
+`Bars` is redundant on anything Hero 5 or newer — those cameras report a real
+percentage, so `Batt` already carries the better reading (§3).
+
+**Sample rates** are a suggestion, not a constraint — but there is no longer
+any point logging these faster than the controller sends them, which is
+**1 Hz for everything**. It used to be 5 Hz; the cadence was dropped because
+battery, SD state and remaining minutes only change on the camera's own
+5-second status poll, and nothing on this channel is time-critical. It is
+there so you can see at a glance that a camera is connected, charging and has
+card space.
+
+**If you were logging recording state at 5 Hz to line up against video and
+lap boundaries, that resolution is gone** — the controller now reports it
+once a second. The camera's own footage timestamps remain the precise
+reference for cutting video; this channel tells you *whether* a camera was
+rolling, not the exact frame it started.
 
 ### Suggested min/max, if your firmware asks for them
 
@@ -174,7 +219,8 @@ Values 0 and 1 are deliberately distinct: 0 is "the camera hasn't said", 1 is
 | 2 | Idle (connected, not recording) |
 | 3 | Recording |
 
-Same encoding as the bytes in the `0x601` camera-status frame.
+This is the same encoding the removed `0x601` camera-status frame used, so a
+channel re-pointed from there needs no other change.
 
 ### Minutes remaining (bytes 4–5)
 
@@ -222,11 +268,9 @@ Which cameras report telemetry:
 
 When the controller shuts down (the web UI's SHUTDOWN button, or a `0x603`
 frame), it does **not** simply stop transmitting. On reaching shutdown-complete
-it sends **five all-off ticks — about one second — and then goes quiet:**
-
-- `0x601`: all four bytes `1` (disconnected).
-- Every telemetry frame: the all-unknown encoding — battery `255`, bars `255`,
-  SD `0`, minutes `65535`, recording state `1`.
+it sends **three all-off ticks — about three seconds — and then goes quiet.**
+Every telemetry frame carries the all-unknown encoding: battery `255`, bars
+`255`, SD `0`, minutes `65535`, recording state `1`.
 
 Those values are fixed, not a final reading of the cameras.
 
@@ -235,19 +279,21 @@ value.** Without the burst, every channel would freeze on whatever the last
 live frame happened to carry — and that frame was not reliably "all off", so a
 camera that had been switched off could keep reading as connected or even
 recording, differently from one shutdown to the next. Nothing synchronises a
-camera's teardown with the 5 Hz transmit tick, and a camera whose shutdown step
+camera's teardown with the transmit tick, and a camera whose shutdown step
 times out can be left reading *recording*.
 
 The burst repeats because a frame can be dropped if the bus is busy at that
-moment; five gives it margin.
+moment; three gives it margin.
 
 **If you want the shutdown itself to show up as a dropout** rather than as
 "all cameras off", set a per-channel stale timeout (RaceCapture's "Stale
-Value"/timeout setting) on these channels — a couple of seconds is plenty
-against a 5 Hz cadence. The silence after the burst is permanent until the
-controller is rebooted, so the channels will go stale and stay stale. Both
-behaviours are correct; the burst just means you get a sensible reading
-whether or not you configured one.
+Value"/timeout setting) on these channels — **3 to 5 seconds** against the
+1 Hz cadence. A timeout under ~2 s will now trip on ordinary traffic; if you
+configured one against the old 5 Hz cadence, raise it.
+
+The silence after the burst is permanent until the controller is rebooted, so
+the channels will go stale and stay stale. Both behaviours are correct; the
+burst just means you get a sensible reading whether or not you configured one.
 
 ---
 

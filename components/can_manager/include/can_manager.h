@@ -2,7 +2,7 @@
  * can_manager.h — CAN bus manager public API (§14).
  *
  * Receives 0x600 logging commands and 0x602 UTC timestamps from RaceCapture.
- * Transmits 0x601 camera status at 5 Hz.
+ * Transmits the per-camera telemetry block 0x610..0x613 at 1 Hz.
  */
 #pragma once
 
@@ -105,12 +105,15 @@ esp_err_t can_manager_set_bitrate(uint32_t bitrate_bps);
 
 /* ---- Per-channel CAN identifier configuration ----------------------------- *
  *
- * Each of the four CAN channels (logging command RX, camera status TX, GPS
- * UTC RX, shutdown request RX) is independently configurable as either a
+ * Each of the CAN channels (logging command RX, GPS UTC RX, shutdown request
+ * RX, camera telemetry base TX) is independently configurable as either a
  * standard 11-bit ID or an extended 29-bit ID.  Persisted in NVS; takes
  * effect on next boot — see docs/design/can-id-configuration.md.
  *
- * Defaults:  logging=0x600 std, status=0x601 std, utc=0x602 std, shut=0x603 std.
+ * Defaults:  logging=0x600 std, utc=0x602 std, shut=0x603 std, telbase=0x610 std.
+ *            0x601 is deliberately left free — it was the camera-status frame,
+ *            removed once byte 3 of every telemetry frame carried the same
+ *            value (camera-telemetry.md §6.6).
  *
  * Ranges:    std  -> [0x008 .. 0x7FF]
  *            ext  -> [0x008 .. 0x1FFFFFFF]
@@ -121,7 +124,6 @@ esp_err_t can_manager_set_bitrate(uint32_t bitrate_bps);
 
 typedef enum {
     CAN_CH_LOGGING_CMD = 0,
-    CAN_CH_CAM_STATUS,
     CAN_CH_GPS_UTC,
     CAN_CH_SHUTDOWN_REQ,
     /*
