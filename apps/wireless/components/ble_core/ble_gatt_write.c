@@ -35,14 +35,26 @@ static const char *TAG = "ble_core";
  * Latency contract — the device's primary job is to start recording as fast as
  * possible after RaceCapture's isLogging frame, so the command path must not
  * get slower:
- *   - Idle bearer (the normal case: a 3 s/5 s periodic cadence against ~40 ms
- *     round trips leaves the bearer idle >95% of the time) transmits
- *     immediately, on the same event-queue hop as before this queue existed.
+ *   - Idle bearer (the normal case) transmits immediately, on the same
+ *     event-queue hop as before this queue existed.  Measured on a Hero9 and a
+ *     Hero7: the 3 s keepalive and 5 s status poll together occupy the busier
+ *     link 5.8% of the time, so it is idle ~94%.
  *   - A COMMAND write jumps ahead of any queued PERIODIC write, and discards
  *     queued PERIODIC writes for that connection outright — a keepalive or
  *     status poll is worthless next to a shutter command.
- *   - Worst case a command waits for one in-flight response: one connection
- *     interval, ~30-50 ms.  It is never queued behind more than one request.
+ *   - Worst case a command waits for one in-flight response.  That wait is one
+ *     ATT round trip, NOT one connection interval: measured at 75 ms best,
+ *     85 ms median, 185 ms worst over 133 samples, i.e. several intervals.
+ *     Still an order of magnitude inside GATT_WRITE_TIMEOUT_CMD_MS, and fine
+ *     for a shutter.  It is never queued behind more than one request.
+ *
+ * Those figures are measurements, not estimates.  They were taken by dropping
+ * GATT_WRITE_TIMEOUT_PERIODIC_MS below the real round trip on a bench build, so
+ * that every periodic write logged its own completion latency, over a 180 s
+ * window against two live cameras.  Earlier revisions of this comment claimed
+ * "~40 ms round trips", ">95% idle" and "one connection interval, ~30-50 ms";
+ * all three were guesses, and the round trip was understated 2-4x.  If you
+ * change the cadence or the deadlines, re-measure rather than reusing these.
  * Against today's behaviour that is a large improvement, because a command
  * that collided used to be dropped silently and not retried for >= 10 s.
  *
