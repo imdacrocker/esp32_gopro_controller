@@ -10,6 +10,19 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+### Fixed
+- **Removing a camera could break control of the ones listed after it.** The
+  controller keeps a private record for each camera — its connection, its
+  recording state — and looked that record up by the camera's position in the
+  list. Taking a camera out moves every later camera up one place, so the next
+  time one of those reconnected, the controller filed its connection under the
+  wrong record. The camera showed as connected but ignored Record, and nothing
+  retried, until the controller was restarted. Adding a camera after removing
+  one, or changing the camera order through the API, could go further and send
+  Record to a different camera from the one you pressed. Each camera now keeps
+  its own record for as long as it is paired, wherever it sits in the list.
+  Both Bluetooth cameras and the older ones controlled over WiFi were affected.
+
 ### Changed
 - **The separate camera-status CAN frame is gone; its one value now rides in
   the per-camera telemetry frames.** The controller used to send a small frame

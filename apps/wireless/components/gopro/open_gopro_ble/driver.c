@@ -1,5 +1,5 @@
 /*
- * driver.c — Component init, per-slot context table, discovery list, and
+ * driver.c — Component init, per-camera context table, discovery list, and
  * the camera_driver_t vtable for BLE-control GoPro models.
  *
  * Threading:
@@ -19,22 +19,36 @@
 #include "host/ble_gap.h"
 #include "open_gopro_ble_internal.h"
 #include "camera_manager_ble.h"   /* camera_manager_is_known_ble_addr */
+#include "driver_ctx_pick.h"
 #include "ble_core.h"
 #include "gopro_model.h"
 #include "shutdown_manager.h"
 
 static const char *TAG = "gopro_ble";
 
-/* ---- Per-slot context table ---------------------------------------------- */
+/* ---- Per-camera context table -------------------------------------------- */
 
 static gopro_ble_ctx_t s_ctx[CAMERA_MAX_SLOTS];
 
-gopro_ble_ctx_t *gopro_ctx_by_slot(int slot)
+/*
+ * A context is in use while its camera is registered, and also while its link
+ * is up: a camera removed while connected stays connected until the bond purge
+ * hangs up, and its callbacks still land here.
+ */
+gopro_ble_ctx_t *gopro_ctx_for_mac(const uint8_t mac[6])
 {
-    if (slot < 0 || slot >= CAMERA_MAX_SLOTS) {
+    driver_ctx_owner_t owners[CAMERA_MAX_SLOTS];
+    for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
+        memcpy(owners[i].mac, s_ctx[i].mac, sizeof(owners[i].mac));
+        owners[i].in_use = s_ctx[i].conn_handle != GOPRO_CONN_NONE ||
+                           camera_manager_find_by_mac(s_ctx[i].mac) >= 0;
+    }
+    int idx = driver_ctx_pick(owners, CAMERA_MAX_SLOTS, mac);
+    if (idx < 0) {
         return NULL;
     }
-    return &s_ctx[slot];
+    memcpy(s_ctx[idx].mac, mac, sizeof(s_ctx[idx].mac));
+    return &s_ctx[idx];
 }
 
 /*
@@ -200,10 +214,11 @@ void open_gopro_ble_sync_time_all(void)
     int skipped_disconnected = 0;
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
         gopro_ble_ctx_t *ctx = &s_ctx[i];
-        if (!gopro_model_uses_ble_control(camera_manager_get_model(i))) continue;
+        int slot = camera_manager_find_by_mac(ctx->mac);
+        if (!gopro_model_uses_ble_control(camera_manager_get_model(slot))) continue;
         considered++;
         if (ctx->conn_handle == GOPRO_CONN_NONE) {
-            ESP_LOGI(TAG, "slot %d: datetime (BLE) skipped — not connected", i);
+            ESP_LOGI(TAG, "slot %d: datetime (BLE) skipped — not connected", slot);
             skipped_disconnected++;
             continue;
         }
@@ -340,9 +355,13 @@ static bool model_matches(camera_model_t model)
 
 static void *ctx_create(int slot)
 {
-    /* The context already exists in s_ctx[]; just hand back the pointer.
-     * conn_handle / cached_status are zero-initialised in open_gopro_ble_init. */
-    gopro_ble_ctx_t *ctx = &s_ctx[slot];
+    /* A camera being paired already has a context from gopro_on_encrypted, with
+     * a live link in it, so only the fields below are reset.  There are as many
+     * contexts as slots, so one loaded at boot always gets one too. */
+    camera_slot_info_t info = { 0 };
+    camera_manager_get_slot_info(slot, &info);
+    gopro_ble_ctx_t *ctx = gopro_ctx_for_mac(info.mac);
+    configASSERT(ctx);
     ctx->slot          = slot;
     ctx->cached_status = CAMERA_RECORDING_UNKNOWN;
     gopro_telemetry_reset(ctx);

@@ -1351,12 +1351,15 @@ CCCD subscriptions are required on every connection — GoPro cameras do not per
 
 ### 15.4 Per-Camera Driver Context (`gopro_ble_ctx_t`)
 
-A single static array `s_ctx[CAMERA_MAX_SLOTS]` is initialised in `open_gopro_ble_init()`; `ctx_create(slot)` simply hands back `&s_ctx[slot]`. The context is passed to all vtable calls.
+A single static array `s_ctx[CAMERA_MAX_SLOTS]` is initialised in `open_gopro_ble_init()`. The context is passed to all vtable calls.
+
+**A context belongs to a camera, not to a slot number.** Removing or reordering cameras renumbers slots (§20.5, §20.6), but the context, its live link and every callback that points at it stay where they are. So contexts are found by MAC: `gopro_ctx_for_mac()` returns the camera's own context, or an unused one if it has none yet. A context is unused once its camera is no longer registered and its link is down, so there is no separate release step. `s_ctx[]` must never be indexed by slot number; the `gopro_wifi_rc` table (§17.3) follows the same rule. The choice itself is the pure function `driver_ctx_pick()` in `camera_manager_wireless`, covered by `tests/host/test_driver_ctx_pick.c`.
 
 ```c
 typedef struct {
     uint16_t             conn_handle;
-    int                  slot;
+    uint8_t              mac[6];           /* the camera this context belongs to */
+    int                  slot;             /* its current slot number */
     gopro_gatt_handles_t gatt;             /* zeroed on disconnect */
     uint16_t             negotiated_mtu;
 
@@ -1685,8 +1688,8 @@ Times are local; `can_manager`'s tz offset must be applied before encoding (exis
 
 ```c
 typedef struct {
-    int                       slot;
-    uint8_t                   mac[6];        /* WoL target */
+    int                       slot;          /* current slot number */
+    uint8_t                   mac[6];        /* the camera this belongs to; WoL target */
     uint32_t                  last_ip;       /* network byte order */
 
     camera_recording_status_t recording_status;
@@ -1703,6 +1706,8 @@ typedef struct {
     esp_timer_handle_t        wol_retry_timer;       /* 2 s periodic; armed on > 5 s silence */
 } gopro_wifi_rc_ctx_t;
 ```
+
+Contexts are found by MAC with `rc_ctx_for_mac()`, never by slot number — see §15.4. Timers and queued work commands carry the context pointer for the same reason.
 
 `last_keepalive_ack` was renamed to `last_response_tick` — liveness is refreshed by any UDP datagram from the camera (keepalive ACK, `st` response, `SH` echo, or `cv` response). `identify_attempted` is set when `apply_cv` successfully resolves the model — at that point the keepalive tick stops sending further `cv` probes. The `parsed_*` strings are written only by the RX task and read only by the work task (single-writer / single-reader, no mutex).
 
@@ -1805,7 +1810,7 @@ handle_station_associated(mac)
 **Promotion** (driven by the first received UDP datagram):
 
 ```
-handle_promote(slot)
+handle_promote(ctx)
   -> ctx->wifi_ready = true
   -> camera_manager_on_camera_ready(slot)
   -> active_pair = pair_attempt_addr_matches(ctx->mac)
@@ -1818,13 +1823,13 @@ handle_promote(slot)
         else:
             rc_send_cv(ip)     /* nudge — keepalive_tick will keep retrying */
   -> if active_pair: pair_attempt_advance(SUCCESS)
-  -> rc_send_datetime(slot)    /* gated on gopro_model_supports_http_datetime() */
+  -> rc_send_datetime(ctx)     /* gated on gopro_model_supports_http_datetime() */
 ```
 
 **Apply cv** (when cv arrives, whether before or after promote):
 
 ```
-handle_apply_cv(slot)
+handle_apply_cv(ctx)
   -> if parsed_model_name is empty: return
   -> log INFO "slot N: applying cv data — model='HERO7 Black' fw='HD7.01.01.90.00'"
   -> mapped = gopro_model_from_name(parsed_model_name)
@@ -1848,7 +1853,7 @@ The status-poll handler iterates **all slots with `last_ip != 0`**, not only `wi
 ### 17.6 WoL and Reconnect Logic
 
 ```
-handle_keepalive_tick(slot)
+handle_keepalive_tick(ctx)
   -> rc_send_keepalive(ctx->last_ip)        /* _GPHD_ ASCII */
   -> if !ctx->identify_attempted:
         rc_send_cv(ctx->last_ip)            /* retry until cv lands */
@@ -1858,7 +1863,7 @@ handle_keepalive_tick(slot)
      else if wol_retry_timer armed:
         disarm it
 
-handle_wol_retry(slot)
+handle_wol_retry(ctx)
   -> rc_send_wol(ctx->last_ip, ctx->mac)
   -> rc_send_keepalive(ctx->last_ip)
 

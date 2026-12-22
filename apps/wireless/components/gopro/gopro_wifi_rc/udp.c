@@ -177,21 +177,23 @@ void rc_send_wol(uint32_t ip, const uint8_t mac[6])
 /* ---- UDP RX task --------------------------------------------------------- */
 
 /*
- * Find the slot whose ctx->last_ip matches src_ip (and last_ip != 0).
- * Returns -1 if no slot is currently associated with that source IP.
+ * Find the camera whose ctx->last_ip matches src_ip (and last_ip != 0).
+ * Returns NULL if no registered camera has that source IP; a removed camera's
+ * context keeps its last_ip until it is reused, so it has to be skipped.
  */
-static int find_slot_by_ip(uint32_t src_ip)
+static gopro_wifi_rc_ctx_t *find_ctx_by_ip(uint32_t src_ip)
 {
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
-        if (s_ctx[i].last_ip == src_ip && s_ctx[i].last_ip != 0) {
-            return i;
+        if (s_ctx[i].last_ip == src_ip && s_ctx[i].last_ip != 0 &&
+            camera_manager_find_by_mac(s_ctx[i].mac) >= 0) {
+            return &s_ctx[i];
         }
     }
-    return -1;
+    return NULL;
 }
 
 /*
- * Common bookkeeping for any datagram we receive from a known slot's IP:
+ * Common bookkeeping for any datagram we receive from a known camera's IP:
  *   - Refresh last_response_tick (drives the WoL silence watchdog)
  *   - If the slot is not yet wifi_ready, post CMD_PROMOTE so the work task
  *     flips the flag, applies cv data if it has already arrived (or nudges
@@ -201,13 +203,12 @@ static int find_slot_by_ip(uint32_t src_ip)
  * stores are atomic, so the single-writer (this task) / single-reader
  * (work task in keepalive_tick) pattern needs no mutex.
  */
-static void on_response_from_slot(int slot)
+static void on_response(gopro_wifi_rc_ctx_t *ctx)
 {
-    s_ctx[slot].last_response_tick = xTaskGetTickCount();
+    ctx->last_response_tick = xTaskGetTickCount();
 
-    if (!s_ctx[slot].wifi_ready) {
-        rc_work_cmd_t cmd = { .type = RC_CMD_PROMOTE,
-                              .slot_cmd = { .slot = slot } };
+    if (!ctx->wifi_ready) {
+        rc_work_cmd_t cmd = { .type = RC_CMD_PROMOTE, .ctx = ctx };
         xQueueSend(s_work_queue, &cmd, 0);
     }
 }
@@ -282,16 +283,17 @@ void rc_udp_rx_task(void *arg)
          * ran at DEBUG: one to two lines of ~80 bytes for every datagram. */
         ESP_LOG_BUFFER_HEXDUMP(TAG, buf, n, ESP_LOG_VERBOSE);
 
-        int slot = find_slot_by_ip(src_ip);
-        if (slot < 0) {
+        gopro_wifi_rc_ctx_t *ctx = find_ctx_by_ip(src_ip);
+        if (!ctx) {
             ESP_LOGI(TAG, "  └ unknown source — ignored");
             continue;
         }
+        int slot = ctx->slot;
 
         /* Keepalive ACK — first byte is `_` (0x5F). */
         if (buf[0] == RC_UDP_KEEPALIVE_ACK_BYTE) {
             ESP_LOGV(TAG, "  └ slot %d: keepalive ACK", slot);
-            on_response_from_slot(slot);
+            on_response(ctx);
             continue;
         }
 
@@ -304,8 +306,8 @@ void rc_udp_rx_task(void *arg)
                      (unsigned)buf[RC_RESP_PWR_OFFSET],
                      (unsigned)buf[RC_RESP_MODE_OFFSET],
                      (unsigned)buf[RC_RESP_STATE_OFFSET]);
-            rc_parse_st_response(slot, buf, n);
-            on_response_from_slot(slot);
+            rc_parse_st_response(ctx, buf, n);
+            on_response(ctx);
             continue;
         }
 
@@ -320,7 +322,7 @@ void rc_udp_rx_task(void *arg)
                      slot,
                      n > RC_RESP_OPCODE_OFFSET + 2 ?
                          (unsigned)buf[RC_RESP_OPCODE_OFFSET + 2] : 0);
-            on_response_from_slot(slot);
+            on_response(ctx);
             continue;
         }
 
@@ -333,8 +335,8 @@ void rc_udp_rx_task(void *arg)
             buf[RC_RESP_OPCODE_OFFSET]     == 'c' &&
             buf[RC_RESP_OPCODE_OFFSET + 1] == 'v') {
             ESP_LOGI(TAG, "  └ slot %d: cv response (%d bytes)", slot, n);
-            rc_parse_cv_response(slot, buf, n);
-            on_response_from_slot(slot);
+            rc_parse_cv_response(ctx, buf, n);
+            on_response(ctx);
             continue;
         }
 

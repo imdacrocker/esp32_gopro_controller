@@ -42,7 +42,7 @@ REQUIRES: bt, nvs_flash, esp_timer, freertos, camera_manager, can_manager, ble_c
 | `include/open_gopro_ble.h` | Public API (lifecycle, discovery, time sync) |
 | `include/open_gopro_ble_spec.h` | All raw protocol constants: GoPro GATT UUIDs, command IDs, GPBS header format, protobuf field tags, response field offsets, poll intervals, retry caps |
 | `open_gopro_ble_internal.h` | Private shared types (`gopro_gatt_handles_t`, `gopro_ble_ctx_t`, `gopro_channel_t`) and internal function declarations |
-| `driver.c` | Per-slot context table, discovery list with UUID filter, `camera_driver_t` vtable, driver registration, `open_gopro_ble_init()` |
+| `driver.c` | Per-camera context table (looked up by MAC, never by slot number), discovery list with UUID filter, `camera_driver_t` vtable, driver registration, `open_gopro_ble_init()` |
 | `pairing.c` | `on_connected` / `on_encrypted` / `on_disconnected` callbacks; explicit MTU exchange (Hero 13 does not initiate one) |
 | `gatt.c` | Full-handle-range service/characteristic discovery, sequential CCCD subscription state machine |
 | `readiness.c` | `GetHardwareInfo` retry loop, hardware-info LV parser, `SetCameraControlStatus(EXTERNAL)` handshake with timeout, drives the post-readiness sequence |

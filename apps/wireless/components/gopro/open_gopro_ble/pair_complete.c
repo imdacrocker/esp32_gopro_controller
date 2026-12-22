@@ -31,7 +31,7 @@
  * callbacks fire on the NimBLE host task; we bridge via a single
  * binary-semaphore + scratch buffer.  Only one pair-complete may run at a
  * time (guarded by s_busy under s_gate_lock).  Callers arriving while a
- * task is running are queued via s_pending[slot]; the dying task drains
+ * task is running are queued via s_pending[]; the dying task drains
  * the queue before exiting, so deferred slots eventually run rather than
  * being dropped.
  */
@@ -211,7 +211,7 @@ static void urlencode(const char *in, char *out, size_t out_sz)
  * bridge) are not slot-keyed for the same reason.
  *
  * Cross-slot serialisation is enforced by s_gate_lock + s_busy.  If a second
- * caller arrives while a task is running, we mark s_pending[slot] = true and
+ * caller arrives while a task is running, we mark it in s_pending[] and
  * return; when the running task ends, release_busy_and_drain() spawns the
  * deferred slot's task before the dying task exits.  This replaces an
  * earlier "drop on the floor with a warning" path that left the second
@@ -225,11 +225,11 @@ static void urlencode(const char *in, char *out, size_t out_sz)
  */
 static bool             s_busy;
 static SemaphoreHandle_t s_gate_lock;
-static bool             s_pending[CAMERA_MAX_SLOTS];
+static bool             s_pending[CAMERA_MAX_SLOTS];   /* by gopro_ctx_index */
 
 typedef struct {
-    int      slot;
-    uint16_t conn_handle;
+    gopro_ble_ctx_t *ctx;
+    uint16_t         conn_handle;
 } pc_args_t;
 
 /*
@@ -240,28 +240,28 @@ typedef struct {
  */
 static void release_busy_and_drain(void)
 {
-    int drain_slot = -1;
+    int drain_idx = -1;
 
     xSemaphoreTake(s_gate_lock, portMAX_DELAY);
     s_busy = false;
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
         if (s_pending[i]) {
             s_pending[i] = false;
-            drain_slot = i;
+            drain_idx = i;
             break;
         }
     }
     xSemaphoreGive(s_gate_lock);
 
-    if (drain_slot < 0) return;
+    gopro_ble_ctx_t *ctx = gopro_ctx_by_index(drain_idx);
+    if (!ctx) return;
 
-    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(drain_slot);
-    if (!ctx || ctx->conn_handle == GOPRO_CONN_NONE) {
+    if (ctx->conn_handle == GOPRO_CONN_NONE) {
         ESP_LOGW(TAG, "slot %d: deferred pair-complete dropped (link gone "
-                      "before its turn)", drain_slot);
+                      "before its turn)", ctx->slot);
         return;
     }
-    ESP_LOGI(TAG, "slot %d: draining deferred pair-complete", drain_slot);
+    ESP_LOGI(TAG, "slot %d: draining deferred pair-complete", ctx->slot);
     gopro_pair_complete_run(ctx);
 }
 
@@ -293,9 +293,16 @@ static void fail_and_cleanup(int slot, uint16_t conn_handle, const char *reason)
 static void pair_complete_task(void *arg)
 {
     pc_args_t *args = (pc_args_t *)arg;
-    int      slot        = args->slot;
-    uint16_t conn_handle = args->conn_handle;
+    gopro_ble_ctx_t *ctx         = args->ctx;
+    uint16_t         conn_handle = args->conn_handle;
     free(args);
+
+    /* `slot` is for the log.  This task runs for up to a minute, and removing
+     * another camera meanwhile renumbers this one, so anything that acts on a
+     * slot looks it up again by MAC. */
+    int     slot = ctx->slot;
+    uint8_t mac[6];
+    memcpy(mac, ctx->mac, sizeof(mac));
 
     ESP_LOGI(TAG, "slot %d: pair-complete orchestration starting", slot);
 
@@ -306,8 +313,7 @@ static void pair_complete_task(void *arg)
      * still catches genuine hangs without tripping on normal operation. */
     pair_attempt_reset_watchdog(60000);
 
-    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
-    if (!ctx || ctx->conn_handle != conn_handle) {
+    if (ctx->conn_handle != conn_handle) {
         ESP_LOGW(TAG, "slot %d: BLE link gone before pair-complete started", slot);
         release_busy_and_drain();
         vTaskDelete(NULL);
@@ -377,7 +383,7 @@ static void pair_complete_task(void *arg)
      * Either way the band-status check above is the authoritative pre-flight;
      * this is just a best-effort nudge for cameras that haven't been manually
      * configured to 2.4 GHz. */
-    camera_model_t model = camera_manager_get_model(slot);
+    camera_model_t model = camera_manager_get_model(camera_manager_find_by_mac(mac));
     if (!gopro_model_uses_legacy_ble(model)) {
         if (gopro_control_send_set_wifi_band(ctx, GOPRO_WIFI_BAND_2_4GHZ) == 0) {
             vTaskDelay(pdMS_TO_TICKS(PC_BAND_SETTLE_MS));
@@ -489,7 +495,7 @@ static void pair_complete_task(void *arg)
      * was already up), so we leave it in whatever state we found it. */
 
     /* 8. Persist + advance.  Mirrors the tail of complete_connection_sequence. */
-    camera_manager_mark_first_pair_complete(slot);
+    camera_manager_mark_first_pair_complete(camera_manager_find_by_mac(mac));
     pair_attempt_advance(PAIR_ATTEMPT_SUCCESS);
 
     ESP_LOGI(TAG, "slot %d: pair-complete orchestration done", slot);
@@ -528,7 +534,7 @@ void gopro_pair_complete_run(gopro_ble_ctx_t *ctx)
      * will drain s_pending[] on exit and spawn the next one. */
     xSemaphoreTake(s_gate_lock, portMAX_DELAY);
     if (s_busy) {
-        s_pending[ctx->slot] = true;
+        s_pending[gopro_ctx_index(ctx)] = true;
         xSemaphoreGive(s_gate_lock);
         ESP_LOGI(TAG, "slot %d: pair-complete deferred (another in flight)",
                  ctx->slot);
@@ -544,7 +550,7 @@ void gopro_pair_complete_run(gopro_ble_ctx_t *ctx)
         fail_and_cleanup(ctx->slot, ctx->conn_handle, "OOM");
         return;
     }
-    args->slot        = ctx->slot;
+    args->ctx         = ctx;
     args->conn_handle = ctx->conn_handle;
 
     BaseType_t ok = xTaskCreate(pair_complete_task, "gopro_pc", 5120,

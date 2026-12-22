@@ -44,7 +44,8 @@ FetchContent_MakeAvailable(cjson)
 set(REPO_ROOT     "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(CAM_CORE_DIR  "${REPO_ROOT}/components/cam_core")
 set(CAM_CORE_INC  "${CAM_CORE_DIR}/include")
-set(CAM_MGR_INC   "${REPO_ROOT}/apps/wireless/components/camera_manager_wireless/include")
+set(CAM_MGR_DIR   "${REPO_ROOT}/apps/wireless/components/camera_manager_wireless")
+set(CAM_MGR_INC   "${CAM_MGR_DIR}/include")
 set(CAN_MGR_DIR   "${REPO_ROOT}/components/can_manager")
 set(CAN_MGR_INC   "${CAN_MGR_DIR}/include")
 set(GOPRO_DIR     "${REPO_ROOT}/components/gopro_model")
@@ -79,6 +80,10 @@ add_host_test(test_mismatch
 add_host_test(test_reorder_validate
     "${CMAKE_CURRENT_SOURCE_DIR}/test_reorder_validate.c"
     "${CAM_CORE_DIR}/reorder_validate.c")
+
+add_host_test(test_driver_ctx_pick
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_driver_ctx_pick.c"
+    "${CAM_MGR_DIR}/driver_ctx_pick.c")
 
 add_host_test(test_telemetry_pack
     "${CMAKE_CURRENT_SOURCE_DIR}/test_telemetry_pack.c"

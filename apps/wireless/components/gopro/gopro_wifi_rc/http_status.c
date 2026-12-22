@@ -109,22 +109,20 @@ static void note_seen(gopro_wifi_rc_ctx_t *ctx, uint8_t seen)
 
 /* ---- One camera's poll --------------------------------------------------- */
 
-static bool slot_is_eligible(int slot)
+static bool ctx_is_eligible(const gopro_wifi_rc_ctx_t *ctx)
 {
-    const gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
-
     if (ctx->last_ip == 0 || !ctx->wifi_ready) {
         return false;
     }
     /* Hero4 Black/Silver today.  Hero3-class has no gpControl endpoint at all
      * and must never be polled — a GET there exhausts the TCP SYN-retry window
      * for nothing.  See gopro_model_supports_http_status. */
-    return gopro_model_supports_http_status(camera_manager_get_model(slot));
+    return gopro_model_supports_http_status(camera_manager_get_model(ctx->slot));
 }
 
-static void poll_slot(int slot)
+static void poll_camera(gopro_wifi_rc_ctx_t *ctx)
 {
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    int slot = ctx->slot;   /* for the log */
 
     /*
      * Sample the address once and carry it through, so the reply can be
@@ -292,17 +290,17 @@ void rc_http_status_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(RC_HTTP_STATUS_POLL_INTERVAL_MS));
 
         /*
-         * Advance to the next eligible slot and poll exactly one.  The scan is
-         * bounded by the slot count, so a wake with nothing eligible costs one
+         * Advance to the next eligible camera and poll exactly one.  The scan is
+         * bounded by the table size, so a wake with nothing eligible costs one
          * pass and no network traffic at all — which is the common case, since
          * most installs run cameras this predicate does not cover.
          */
         for (int tried = 0; tried < CAMERA_MAX_SLOTS; tried++) {
-            int slot = next;
+            gopro_wifi_rc_ctx_t *ctx = &s_ctx[next];
             next = (next + 1) % CAMERA_MAX_SLOTS;
 
-            if (slot_is_eligible(slot)) {
-                poll_slot(slot);
+            if (ctx_is_eligible(ctx)) {
+                poll_camera(ctx);
                 break;
             }
         }
