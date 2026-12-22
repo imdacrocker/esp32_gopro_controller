@@ -266,36 +266,37 @@ int gopro_control_send_set_wifi(gopro_ble_ctx_t *ctx, bool on)
  * cam_core's grace window so the next 2 s poll retries immediately instead of
  * waiting the full 10 s.
  *
- * arg packs the slot and the commanded state — the ctx pointer is deliberately
- * not captured, because the link may be gone by the time this fires.
+ * arg packs the context index and the commanded state.  Not the slot number:
+ * removing a camera while the write is in flight renumbers the slots.
  */
-#define SHUTTER_ARG(slot, on)   ((void *)(intptr_t)(((slot) << 1) | ((on) ? 1 : 0)))
-#define SHUTTER_ARG_SLOT(a)     ((int)((intptr_t)(a) >> 1))
+#define SHUTTER_ARG(ctx, on)    ((void *)(intptr_t)((gopro_ctx_index(ctx) << 1) | ((on) ? 1 : 0)))
+#define SHUTTER_ARG_CTX(a)      gopro_ctx_by_index((int)((intptr_t)(a) >> 1))
 #define SHUTTER_ARG_ON(a)       (((intptr_t)(a) & 1) != 0)
 
 static void on_shutter_write_done(void *arg, int att_status)
 {
-    int  slot = SHUTTER_ARG_SLOT(arg);
-    bool on   = SHUTTER_ARG_ON(arg);
+    gopro_ble_ctx_t *ctx = SHUTTER_ARG_CTX(arg);
+    bool on = SHUTTER_ARG_ON(arg);
+    if (!ctx) {
+        return;
+    }
 
     if (att_status == 0) {
-        ESP_LOGI(TAG, "slot %d: SetShutter(%s) acked", slot, on ? "ON" : "OFF");
-        gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
-        if (ctx) {
-            ctx->cached_status = on ? CAMERA_RECORDING_ACTIVE
-                                    : CAMERA_RECORDING_IDLE;
-            gopro_keepalive_note_write(ctx);
-        }
+        ESP_LOGI(TAG, "slot %d: SetShutter(%s) acked", ctx->slot, on ? "ON" : "OFF");
+        ctx->cached_status = on ? CAMERA_RECORDING_ACTIVE
+                                : CAMERA_RECORDING_IDLE;
+        gopro_keepalive_note_write(ctx);
         return;
     }
 
     ESP_LOGW(TAG, "slot %d: SetShutter(%s) FAILED status=0x%04x — "
                   "camera did not receive it",
-             slot, on ? "ON" : "OFF", att_status);
+             ctx->slot, on ? "ON" : "OFF", att_status);
     /* Leave cached_status alone: the camera's real state is whatever it was,
      * and the next status poll will report it.  Clearing the grace makes the
-     * reconciler act on that in ~2 s. */
-    cam_core_clear_grace(slot);
+     * reconciler act on that in ~2 s.  Looked up by MAC so that a camera
+     * removed in the meantime (-1, ignored) does not clear another's. */
+    cam_core_clear_grace(camera_manager_find_by_mac(ctx->mac));
 }
 
 int gopro_control_send_shutter(gopro_ble_ctx_t *ctx, bool on)
@@ -320,7 +321,7 @@ int gopro_control_send_shutter(gopro_ble_ctx_t *ctx, bool on)
                                    pkt, sizeof(pkt),
                                    BLE_CORE_GATT_PRIO_COMMAND,
                                    on_shutter_write_done,
-                                   SHUTTER_ARG(ctx->slot, on));
+                                   SHUTTER_ARG(ctx, on));
 }
 
 /* ---- Sleep (camera power off) ------------------------------------------- */

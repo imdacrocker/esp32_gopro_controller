@@ -32,11 +32,13 @@ typedef struct {
     uint16_t wifi_ap_password;        /* GP-0003, encryption-required Read */
 } gopro_gatt_handles_t;
 
-/* ---- Per-slot driver context (§15.4) ------------------------------------- */
+/* ---- Per-camera driver context (§15.4) ----------------------------------- */
 
 typedef struct {
     uint16_t             conn_handle;
-    int                  slot;
+    uint8_t              mac[6];   /* the camera this context belongs to */
+    int                  slot;     /* its current slot number; changes when
+                                      cameras are removed or reordered */
     gopro_gatt_handles_t gatt;
     uint16_t             negotiated_mtu;
 
@@ -219,8 +221,13 @@ static inline bool gopro_gatt_link_is_gone(int status)
 
 /* ---- Context management (driver.c) --------------------------------------- */
 
-/* Returns ctx for slot, or NULL if slot is out of range / uninitialized. */
-gopro_ble_ctx_t *gopro_ctx_by_slot(int slot);
+/*
+ * Returns the context of the camera with this MAC, giving it an unused one if
+ * it has none yet.  A camera keeps the same context until it is removed.
+ * Returns NULL if other cameras are using them all.  There is deliberately no
+ * lookup by slot number: slots are renumbered, contexts are not.
+ */
+gopro_ble_ctx_t *gopro_ctx_for_mac(const uint8_t mac[6]);
 
 /* Returns ctx whose conn_handle matches, or NULL. */
 gopro_ble_ctx_t *gopro_ctx_by_conn(uint16_t conn_handle);

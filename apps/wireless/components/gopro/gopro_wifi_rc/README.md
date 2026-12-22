@@ -217,7 +217,7 @@ wol_retry_timer fires every 2 s
 | `include/gopro_wifi_rc_spec.h` | Constants: ports, `_GPHD_` payload, opcode byte templates (`RC_PKT_ST`, `RC_PKT_SH_START`, `RC_PKT_SH_STOP`, `RC_PKT_CV`), response field offsets, timing, HTTP paths (date/time, sleep, status) |
 | `include/gpcontrol_status.h` | gpControl status-ID constants, seen-mask bits, parse-result enum |
 | `gopro_wifi_rc_internal.h` | Private types (`gopro_wifi_rc_ctx_t`, `rc_work_cmd_t`, `rc_shutter_cmd_t`), globals, function declarations |
-| `driver.c` | Per-slot context table, work queue dispatch (`CMD_PROMOTE`, `CMD_APPLY_CV`, …), global status-poll timer, vtable, public API; `add_camera` primes the camera with keepalive + st + cv |
+| `driver.c` | Per-camera context table (looked up by MAC, never by slot number), work queue dispatch (`CMD_PROMOTE`, `CMD_APPLY_CV`, …), global status-poll timer, vtable, public API; `add_camera` primes the camera with keepalive + st + cv |
 | `connection.c` | Station lifecycle, `rc_handle_promote` (cv-aware), `rc_handle_apply_cv`, keepalive tick (with cv-retry), WoL retry, timer arm/disarm |
 | `command.c` | Shutter task; `rc_http_get` (minimal, shared by every HTTP caller here; `quiet` keeps the periodic one out of the log ring); `rc_send_datetime`, `rc_send_sleep` |
 | `status.c` | UDP status-poll handler; `rc_parse_st_response()` (binary b13/b14/b15); `rc_parse_cv_response()` (length-prefixed firmware + model name → ctx, posts CMD_APPLY_CV) |

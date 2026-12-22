@@ -29,13 +29,11 @@ static int find_managed_slot(const uint8_t mac[6])
     return slot;
 }
 
-/* ---- Per-slot keepalive timer -------------------------------------------- */
+/* ---- Per-camera keepalive timer ------------------------------------------ */
 
 static void keepalive_timer_cb(void *arg)
 {
-    int slot = (int)(intptr_t)arg;
-    rc_work_cmd_t cmd = { .type = RC_CMD_KEEPALIVE_TICK,
-                          .slot_cmd = { .slot = slot } };
+    rc_work_cmd_t cmd = { .type = RC_CMD_KEEPALIVE_TICK, .ctx = arg };
     xQueueSend(s_work_queue, &cmd, 0);
 }
 
@@ -44,7 +42,7 @@ void rc_arm_keepalive_timer(gopro_wifi_rc_ctx_t *ctx)
     if (ctx->keepalive_timer == NULL) {
         esp_timer_create_args_t args = {
             .callback = keepalive_timer_cb,
-            .arg      = (void *)(intptr_t)ctx->slot,
+            .arg      = ctx,
             .name     = "rc_keepalive",
         };
         ESP_ERROR_CHECK(esp_timer_create(&args, &ctx->keepalive_timer));
@@ -73,9 +71,7 @@ void rc_disarm_keepalive_timer(gopro_wifi_rc_ctx_t *ctx)
 
 static void wol_retry_timer_cb(void *arg)
 {
-    int slot = (int)(intptr_t)arg;
-    rc_work_cmd_t cmd = { .type = RC_CMD_WOL_RETRY,
-                          .slot_cmd = { .slot = slot } };
+    rc_work_cmd_t cmd = { .type = RC_CMD_WOL_RETRY, .ctx = arg };
     xQueueSend(s_work_queue, &cmd, 0);
 }
 
@@ -84,7 +80,7 @@ void rc_arm_wol_retry_timer(gopro_wifi_rc_ctx_t *ctx)
     if (ctx->wol_retry_timer == NULL) {
         esp_timer_create_args_t args = {
             .callback = wol_retry_timer_cb,
-            .arg      = (void *)(intptr_t)ctx->slot,
+            .arg      = ctx,
             .name     = "rc_wol_retry",
         };
         ESP_ERROR_CHECK(esp_timer_create(&args, &ctx->wol_retry_timer));
@@ -111,7 +107,7 @@ void rc_handle_station_associated(const uint8_t mac[6])
     int slot = find_managed_slot(mac);
     if (slot < 0) return; /* Unknown or non-RC MAC — ignore. */
 
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    gopro_wifi_rc_ctx_t *ctx = rc_ctx_for_mac(mac);
 
     uint32_t ip = camera_manager_get_last_ip(slot);
     if (ip == 0) {
@@ -142,9 +138,8 @@ void rc_handle_station_dhcp(const uint8_t mac[6], uint32_t ip)
     int slot = find_managed_slot(mac);
     if (slot < 0) return;
 
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    gopro_wifi_rc_ctx_t *ctx = rc_ctx_for_mac(mac);
     ctx->last_ip = ip;
-    memcpy(ctx->mac, mac, 6); /* Keep MAC in sync (also set by driver add flow). */
     camera_manager_save_slot(slot);
 
     /* Prime the camera with keepalive + status + camera-version so it responds
@@ -167,7 +162,7 @@ void rc_handle_station_disconnected(const uint8_t mac[6])
     int slot = find_managed_slot(mac);
     if (slot < 0) return;
 
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    gopro_wifi_rc_ctx_t *ctx = rc_ctx_for_mac(mac);
     rc_disarm_keepalive_timer(ctx);
     rc_disarm_wol_retry_timer(ctx);
     ctx->wifi_ready       = false;
@@ -180,7 +175,7 @@ void rc_handle_station_disconnected(const uint8_t mac[6])
     rc_telemetry_reset(ctx);
     /* Clear last_ip so a subsequent UDP datagram for that IP (e.g. the
      * SoftAP reassigned it to a different client) doesn't get attributed
-     * to this slot by find_slot_by_ip in udp.c.  Re-populated on the next
+     * to this slot by find_ctx_by_ip in udp.c.  Re-populated on the next
      * station-associated / DHCP event. */
     ctx->last_ip          = 0;
     /* identify_attempted is intentionally NOT cleared — once a probe has run
@@ -207,9 +202,10 @@ void rc_handle_station_disconnected(const uint8_t mac[6])
  *     cv every 3 s until a response arrives (some cameras drop the very
  *     first cv on a fresh pair before the keepalive cycle is established).
  */
-void rc_handle_promote(int slot)
+void rc_handle_promote(gopro_wifi_rc_ctx_t *ctx)
 {
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    int slot = find_managed_slot(ctx->mac);
+    if (slot < 0) return;   /* removed while this command was queued */
     if (ctx->wifi_ready) return;
 
     ctx->wifi_ready = true;
@@ -251,7 +247,7 @@ void rc_handle_promote(int slot)
 
     /* Date/time is internally gated on gopro_model_supports_http_datetime() —
      * a no-op on every model except Hero4 Black/Silver. */
-    rc_send_datetime(slot);
+    rc_send_datetime(ctx);
 }
 
 /* ---- Apply parsed cv data (work task) ------------------------------------ *
@@ -273,10 +269,10 @@ void rc_handle_promote(int slot)
  * In that case the cv-derived model is logged but NOT applied; the slot
  * stays at its current LEGACY_RC model and RC control keeps working.
  */
-void rc_handle_apply_cv(int slot)
+void rc_handle_apply_cv(gopro_wifi_rc_ctx_t *ctx)
 {
-    if (slot < 0 || slot >= CAMERA_MAX_SLOTS) return;
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    int slot = find_managed_slot(ctx->mac);
+    if (slot < 0) return;   /* removed while this command was queued */
     if (ctx->parsed_model_name[0] == '\0') return;  /* nothing to apply */
 
     camera_model_t mapped = gopro_model_from_name(ctx->parsed_model_name);
@@ -324,9 +320,10 @@ void rc_handle_apply_cv(int slot)
  * keepalive cycle.  apply_cv flips identify_attempted when a cv response
  * lands, terminating the retries.
  */
-void rc_handle_keepalive_tick(int slot)
+void rc_handle_keepalive_tick(gopro_wifi_rc_ctx_t *ctx)
 {
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    int slot = find_managed_slot(ctx->mac);
+    if (slot < 0) return;   /* removed while this command was queued */
 
     rc_send_keepalive(ctx->last_ip);
 
@@ -363,10 +360,9 @@ void rc_handle_keepalive_tick(int slot)
 
 /* ---- WoL retry handler --------------------------------------------------- */
 
-void rc_handle_wol_retry(int slot)
+void rc_handle_wol_retry(gopro_wifi_rc_ctx_t *ctx)
 {
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
-    ESP_LOGD(TAG, "slot %d: WoL retry", slot);
+    ESP_LOGD(TAG, "slot %d: WoL retry", ctx->slot);
     rc_send_wol(ctx->last_ip, ctx->mac);
     rc_send_keepalive(ctx->last_ip);
 }

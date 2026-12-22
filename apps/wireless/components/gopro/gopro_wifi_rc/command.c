@@ -348,9 +348,9 @@ void rc_shutter_task(void *arg)
  * offset (`can_manager_get_tz_offset()`, whole hours) before breaking it down
  * with gmtime_r — same pattern as api_system.c's /api/utc handler.
  */
-void rc_send_datetime(int slot)
+void rc_send_datetime(gopro_wifi_rc_ctx_t *ctx)
 {
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    int slot = ctx->slot;
     if (!ctx->last_ip) {
         ESP_LOGI(TAG, "slot %d: datetime (HTTP) skipped — no IP (not promoted)",
                  slot);
@@ -407,9 +407,9 @@ void rc_send_datetime(int slot)
  * Models that silently 404 will simply auto-sleep once their keepalive
  * times out — we don't care about the response code beyond logging it.
  */
-esp_err_t rc_send_sleep(int slot)
+esp_err_t rc_send_sleep(gopro_wifi_rc_ctx_t *ctx)
 {
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    int slot = ctx->slot;
     if (!ctx->last_ip) {
         ESP_LOGI(TAG, "slot %d: sleep (HTTP) skipped — no IP", slot);
         return ESP_ERR_INVALID_STATE;
@@ -447,13 +447,15 @@ static void datetime_sync_task(void *arg)
     int considered = 0;
     int skipped_not_ready = 0;
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
-        if (!gopro_model_uses_rc_emulation(camera_manager_get_model(i))) continue;
+        gopro_wifi_rc_ctx_t *ctx = &s_ctx[i];
+        int slot = camera_manager_find_by_mac(ctx->mac);
+        if (!gopro_model_uses_rc_emulation(camera_manager_get_model(slot))) continue;
         considered++;
-        if (s_ctx[i].wifi_ready) {
-            rc_send_datetime(i);
+        if (ctx->wifi_ready) {
+            rc_send_datetime(ctx);
         } else {
             ESP_LOGI(TAG, "slot %d: datetime (HTTP) skipped — slot not wifi_ready",
-                     i);
+                     slot);
             skipped_not_ready++;
         }
     }

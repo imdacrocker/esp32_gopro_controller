@@ -329,7 +329,12 @@ static void send_set_cam_ctrl(gopro_ble_ctx_t *ctx)
 
 static void gopro_on_hw_info_ok(gopro_ble_ctx_t *ctx, uint32_t model_num)
 {
-    int slot = ctx->slot;
+    /* Not ctx->slot: a new camera has no driver attached until set_model below,
+     * so it is not told if removing another camera has renumbered it. */
+    int slot = camera_manager_find_by_mac(ctx->mac);
+    if (slot < 0) {
+        return;   /* this camera was itself removed */
+    }
     camera_model_t model = (camera_model_t)model_num;
     ESP_LOGI(TAG, "slot %d: hardware ready, model=%u", slot, (unsigned)model_num);
 

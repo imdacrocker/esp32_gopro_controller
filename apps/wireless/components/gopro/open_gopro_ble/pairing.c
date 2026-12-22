@@ -10,6 +10,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "open_gopro_ble_internal.h"
+#include "cam_core.h"
 #include "camera_manager_ble.h"   /* camera_manager_on_ble_bond_ok */
 #include "shutdown_manager.h"
 
@@ -82,7 +83,7 @@ void gopro_on_connected(uint16_t conn_handle, ble_addr_t addr)
         return;
     }
 
-    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
+    gopro_ble_ctx_t *ctx = gopro_ctx_for_mac(addr.val);
     if (!ctx) {
         return;
     }
@@ -133,9 +134,18 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
      * flag on this slot. */
     camera_manager_on_ble_bond_ok(addr.val);
 
-    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
+    gopro_ble_ctx_t *ctx = gopro_ctx_for_mac(addr.val);
     if (!ctx) {
+        ESP_LOGW(TAG, "slot %d: a removed camera is still disconnecting — "
+                      "dropping conn=%d, try again", slot, conn_handle);
+        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         return;
+    }
+
+    /* cam_core keeps ctx->slot current, but only once a driver is attached,
+     * which for a new camera is after it reports its model. */
+    if (!cam_core_slot_has_driver(slot)) {
+        ctx->slot = slot;
     }
 
     ctx->conn_handle    = conn_handle;
