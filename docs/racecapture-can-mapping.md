@@ -127,39 +127,66 @@ footage will carry position data.
 
 ## 3. Map the camera channels
 
-Add these as CAN channels in the RaceCapture setup, on the bus the controller is
-connected to.
+### With the presets
 
-Every field has a multiplier of 1, a divider of 1, an adder of 0 and a rate of
-1 Hz. Choose **Signed** as the source type for all of them.
+There is one preset for each camera: **ESP32-CAN-X2 Cam1**, **ESP32-CAN-X2 Cam2**,
+**ESP32-CAN-X2 Cam3** and **ESP32-CAN-X2 Cam4**.
+
+1. In the RaceCapture app, open **Setup → CAN Mapping**.
+2. Press **Presets**, open **Shared**, and find **ESP32-CAN-X2 Cam1**.
+3. Import it. Do the same for each other camera you have.
+4. Write the configuration to your RaceCapture.
+
+Check that the channels are on the CAN bus the controller is wired to. The names
+should match the table below. If you see `Batt`, `Flags`, `SD`, `Rec` or `Mins`
+instead, that is the old layout: see §5.
+
+### By hand
+
+Add the channels below in **Setup → CAN Mapping**, on the bus the controller is
+connected to. These settings are the same for all of them:
+
+| Setting | Value |
+|---|---|
+| Source type | **Signed** |
+| Rate | 1 Hz |
+| Multiplier, divider, adder | 1, 1, 0 |
+| Precision | 0 |
+| Sub ID | None |
+| Mask | 0 |
+
+**RaceCapture's CAN ID field expects decimal**, so both forms are in the table.
+Entering `610` instead of `1552` gives you a channel that never updates.
 
 If you moved the base ID, shift every CAN ID below by the same amount.
 
 | Channel name | CAN ID | Offset | Length | Type | Endian | Min | Max | Units |
 |---|---|---|---|---|---|---|---|---|
-| `Cam1Status` | `0x610` | 0 | 1 | Signed | – | -2 | 2 | – |
-| `Cam1Battery` | `0x610` | 1 | 1 | Signed | – | -2 | 5 | – |
-| `Cam1BattPct` | `0x610` | 2 | 1 | Signed | – | -2 | 100 | `%` |
-| `Cam1Time` | `0x610` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
-| `Cam1GPS` | `0x610` | 5 | 1 | Signed | – | -2 | 1 | – |
-| `Cam2Status` | `0x611` | 0 | 1 | Signed | – | -2 | 2 | – |
-| `Cam2Battery` | `0x611` | 1 | 1 | Signed | – | -2 | 5 | – |
-| `Cam2BattPct` | `0x611` | 2 | 1 | Signed | – | -2 | 100 | `%` |
-| `Cam2Time` | `0x611` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
-| `Cam2GPS` | `0x611` | 5 | 1 | Signed | – | -2 | 1 | – |
-| `Cam3Status` | `0x612` | 0 | 1 | Signed | – | -2 | 2 | – |
-| `Cam3Battery` | `0x612` | 1 | 1 | Signed | – | -2 | 5 | – |
-| `Cam3BattPct` | `0x612` | 2 | 1 | Signed | – | -2 | 100 | `%` |
-| `Cam3Time` | `0x612` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
-| `Cam3GPS` | `0x612` | 5 | 1 | Signed | – | -2 | 1 | – |
-| `Cam4Status` | `0x613` | 0 | 1 | Signed | – | -2 | 2 | – |
-| `Cam4Battery` | `0x613` | 1 | 1 | Signed | – | -2 | 5 | – |
-| `Cam4BattPct` | `0x613` | 2 | 1 | Signed | – | -2 | 100 | `%` |
-| `Cam4Time` | `0x613` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
-| `Cam4GPS` | `0x613` | 5 | 1 | Signed | – | -2 | 1 | – |
+| `Cam1Status` | `0x610` (1552) | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam1Battery` | `0x610` (1552) | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam1BattPct` | `0x610` (1552) | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam1Time` | `0x610` (1552) | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam1GPS` | `0x610` (1552) | 5 | 1 | Signed | – | -2 | 1 | – |
+| `Cam2Status` | `0x611` (1553) | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam2Battery` | `0x611` (1553) | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam2BattPct` | `0x611` (1553) | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam2Time` | `0x611` (1553) | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam2GPS` | `0x611` (1553) | 5 | 1 | Signed | – | -2 | 1 | – |
+| `Cam3Status` | `0x612` (1554) | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam3Battery` | `0x612` (1554) | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam3BattPct` | `0x612` (1554) | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam3Time` | `0x612` (1554) | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam3GPS` | `0x612` (1554) | 5 | 1 | Signed | – | -2 | 1 | – |
+| `Cam4Status` | `0x613` (1555) | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam4Battery` | `0x613` (1555) | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam4BattPct` | `0x613` (1555) | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam4Time` | `0x613` (1555) | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam4GPS` | `0x613` (1555) | 5 | 1 | Signed | – | -2 | 1 | – |
 
 Field names vary a little between RaceCapture versions, for example "Offset" or
 "CAN Offset". The values don't change.
+
+### Tips
 
 - **Map only the cameras you use.** An empty slot only ever sends `-1`.
 - **Give "low battery" and "low time" alerts a floor of 0.** Otherwise they also
@@ -181,9 +208,8 @@ RaceCapture keeps the last value it received on a CAN channel, and its published
 firmware has **no timeout setting** for them. If the controller loses power, a
 camera can go on showing "Recording" indefinitely.
 
-[`SendUTCAndLogging.lua`](../SendUTCAndLogging.lua) covers that. It sends the
-time and the logging state to the controller, as before, and now also creates
-one channel:
+The [RaceCapture Lua script](racecapture-lua.md) covers that. It creates one
+channel:
 
 | `CtrlStatus` | Suggested dash text | When |
 |---|---|---|
@@ -196,23 +222,11 @@ one channel:
 the camera channels: they are showing old values. The script can't clear them,
 because RaceCapture only lets a script change channels that it made itself.
 
-Things to know:
+RaceCapture updates the mapped channels from every frame first, then passes Lua a
+copy, so the mappings and the script don't get in each other's way.
 
-- **Mapping and Lua don't get in each other's way.** RaceCapture updates the
-  mapped channels from every frame first, then passes Lua a copy.
-- **The clock comes from RaceCapture's `Utc` channel.** Don't change it to
-  `getDateTime()`. That returns the time of the last GPS fix, so the clock sent to
-  the cameras would stop whenever the GPS lock drops.
-- **Don't add `setCANfilter` to the script.** It filters the whole bus, so it can
-  block the mapped channels too.
-- **Changed the IDs or the bus?** Edit `STATUS_ID` for the controller status ID,
-  or `BUS` at the top of the script. `BUS` is `0` for CAN 1 and `1` for CAN 2.
-- **Busy car bus.** Lua's receive queue holds only five frames, shared by
-  everything on that bus. In simulation this was fine up to about 200 other
-  frames a second. From about 300, `CtrlStatus` dropped to `-2` by mistake dozens
-  of times an hour. On a bus like that, put the controller on RaceCapture's
-  second CAN bus. The mapped camera channels aren't affected.
-- **The original RaceCapture/Track has no Lua,** so it can't have `CtrlStatus`.
+How to load the script, which version your firmware needs, and what to do on a
+busy bus are in [`racecapture-lua.md`](racecapture-lua.md).
 
 **Tested on a RaceCapture/Pro MK2** (firmware 2.25.1): the script loads, and
 `CtrlStatus` and all 20 camera channels read correctly with four cameras. The
@@ -227,7 +241,7 @@ change to `-2` after a power loss has only been simulated so far.
 2. **Delete anything mapped on `0x601`.** Version 1.4.0 and earlier sent the four
    camera states there. It now carries the controller's own status.
 3. Add the new channels (§3).
-4. Load the script (§4).
+4. Load the [script](racecapture-lua.md).
 
 What happened to each old channel:
 
@@ -293,13 +307,19 @@ and `CtrlStatus` changes to `-2` after about five seconds.
 
 If no camera data appears, check in this order:
 
-1. **Is the controller's firmware new enough?** Open
+1. **Do the bus speeds match?** RaceCapture and the controller must use the same
+   one. The controller's default is 1 Mbps, under **Settings → CAN-BUS Settings →
+   CAN Baud Rate**. Changes apply after a restart.
+2. **Is the bus wired and terminated?** CAN H goes to CAN H and CAN L to CAN L,
+   on the board's **CAN 1** port. A CAN bus needs a 120 Ω terminator at each end
+   and none in between.
+3. **Is the controller's firmware new enough?** Open
    `http://10.71.79.1/api/settings/can`. If `channels` has no
    `controller_status` entry, the firmware predates this layout. The web pages
    and the firmware are updated separately, so the settings screen alone doesn't
    prove it.
-2. **Are the IDs what you expect?** The same page lists every configured `id`.
+4. **Are the IDs what you expect?** The same page lists every configured `id`.
    Changes apply after a restart.
-3. **Is the camera reporting?** `http://10.71.79.1/api/paired-cameras` shows each
+5. **Is the camera reporting?** `http://10.71.79.1/api/paired-cameras` shows each
    camera's `telemetry`, with `null` for anything it hasn't reported. If it is
    `null` there, `-1` on the bus is correct.

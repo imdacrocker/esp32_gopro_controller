@@ -6,46 +6,69 @@ For deeper detail on individual subsystems, see the design docs under [`design/`
 
 ---
 
+## Overview
+
+The device runs a SoftAP at `10.71.79.1`. You join it from a phone or laptop and open the web UI. Cameras pair to the device (BLE bond or WiFi association), then it relays start/stop commands triggered by the CAN bus.
+
+```
+   ┌───────────────────────────┐
+   │  Vehicle CAN bus          │
+   │  (RaceCapture logging)    │
+   └─────────────┬─────────────┘
+                 │
+         ┌───────▼────────┐
+         │   ESP32-S3     │      ──► up to 4 GoPros
+         │  (this device) │            BLE  / WiFi RC
+         └───────┬────────┘
+                 │ SoftAP 10.71.79.1
+         ┌───────▼────────┐
+         │  Phone browser │
+         │  (setup + OTA) │
+         └────────────────┘
+```
+
+---
+
 ## Repository Layout
 
 ```
 esp32_gopro_controller/
-├── apps/
-│   ├── main/                       — primary firmware (Hero control, web UI, CAN, OTA)
+├── apps/                           — one ESP-IDF project each
+│   ├── wireless/                   — Hero control over WiFi/BLE, the default variant (web UI, CAN, OTA)
 │   │   ├── components/             — wireless-app-only components
 │   │   ├── web_ui/                 — index.html, app.js, style.css, updates.js, compress.py
 │   │   ├── main/                   — app_main + Kconfig.projbuild
 │   │   └── sdkconfig.defaults
+│   ├── wired/                      — USB-host GoPro control
 │   └── recovery/                   — recovery firmware (factory partition; manual + cloud OTA upload)
 │       ├── components/recovery_http
 │       ├── main/                   — app_main + embedded recovery.html
 │       └── sdkconfig.defaults
-├── components/                     — shared between both apps
-│   ├── wifi_manager                — SoftAP, DHCP, station tracking (used by both)
-│   └── ota_io                      — partition writer, SHA-skip, channel NVS (used by both)
+├── components/                     — shared across apps
+│   ├── cam_core                    — camera slots and telemetry packing
+│   ├── can_manager                 — CAN bus
+│   ├── gopro_model                 — GoPro model capability helpers
+│   ├── http_server_core            — web server and shared /api/* endpoints
+│   ├── log_ring                    — diagnostic log buffer
+│   ├── ota_io                      — partition writer, SHA-skip, channel NVS
+│   ├── shutdown_manager            — operator and CAN-triggered shutdown
+│   └── wifi_manager                — SoftAP, DHCP, station tracking
+├── tests/host/                     — native Unity tests (cmake + ctest, no hardware)
+├── SendUTCAndLogging.lua           — the RaceCapture script
 ├── tools/
 │   ├── firmware-proxy/             — Cloudflare Worker (deployed via wrangler)
 │   └── release/make_manifest.py    — hashes built binaries into a release manifest
 ├── .github/workflows/
 │   ├── release-beta.yml            — variant matrix; cuts v$VERSION-<variant>, moves latest-beta-<variant>
 │   └── release-promote.yml         — variant matrix; pointer-move promote: latest-stable-<variant> → existing tag
-├── partitions.csv                  — shared between both apps (`../../partitions.csv`)
+├── partitions.csv                  — 8 MB layout shared by all apps (`../../partitions.csv`)
 ├── VERSION                         — next planned release version line
 ├── dev.ps1                         — daily-dev wrapper: build + OTA-flash + monitor
 ├── tools/flash_factory.ps1         — full-board USB provisioning
-└── docs/
-    ├── architecture.md             — this file
-    ├── hardware.md
-    ├── development.md
-    ├── releases.md
-    ├── http-api.md
-    └── design/
-        ├── camera-manager.md       — camera lifecycle / driver vtable design
-        ├── ota.md                  — OTA system source of truth
-        └── web-ui.md               — HTTP API contract + UI specification
+└── docs/                           — see docs/README.md for the index
 ```
 
-The two apps are independent ESP-IDF projects with their own `CMakeLists.txt` and `sdkconfig.defaults`. Each uses `EXTRA_COMPONENT_DIRS=../../components` to pick up the top-level shared components.
+The apps are independent ESP-IDF projects with their own `CMakeLists.txt` and `sdkconfig.defaults`. Each uses `EXTRA_COMPONENT_DIRS=../../components` to pick up the top-level shared components.
 
 ---
 
@@ -118,7 +141,7 @@ BLE and WiFi are pinned to opposite cores to reduce cache thrashing and radio co
 | Component | Description |
 |-----------|-------------|
 | [`ble_core`](../apps/wireless/components/ble_core/README.md) | NimBLE scan/connect/encrypt/notify/bond management |
-| [`camera_manager`](../apps/wireless/components/camera_manager_wireless) | Slot lifecycle, NVS records, driver vtable, mismatch correction |
+| [`camera_manager`](../apps/wireless/components/camera_manager_wireless/README.md) | Slot lifecycle, NVS records, driver vtable, mismatch correction |
 | [`gopro_model`](../components/gopro_model/include/gopro_model.h) | GoPro model capability helpers (`uses_rc_emulation`, `uses_ble_control`) |
 | [`open_gopro_ble`](../apps/wireless/components/gopro/open_gopro_ble/README.md) | Discovery, pairing, BLE control driver for Hero 9+ |
 | [`gopro_wifi_rc`](../apps/wireless/components/gopro/gopro_wifi_rc/README.md) | RC-emulation driver over WiFi (Hero 4) |
