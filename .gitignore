@@ -63,6 +63,7 @@ build/
 /.claude
 /apps/recovery/.vscode
 /apps/wireless/.vscode
+/apps/wireless/.clangd
 
 /release/
 /apps/wired/.vscode/settings.json
