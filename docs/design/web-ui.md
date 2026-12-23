@@ -449,11 +449,11 @@ Separate top-sheet modal (`#can-bus-overlay`) with the same `.settings-modal` st
 
 **Contents:**
 - **CAN Baud Rate** — `<select>` with 50k / 100k / 125k / 250k / 500k / 1M options.
-- **Per-channel identifier rows** — one row each for Logging Command (RX), Camera Status (TX), GPS UTC (RX), Shutdown Request (RX). Each row pairs a Standard/Extended `<select>` with a hex `<input>` (e.g. `0x600`). Decimal entry is rejected; the input always renders as `0x…`.
-- **Reset to defaults** button at the modal footer restores the four factory channel IDs (`0x600`/`0x601`/`0x602`/`0x603`, all standard) in one POST.
+- **Per-channel identifier rows** — one row each for Logging Command (RX), Controller Status (TX), GPS UTC (RX), Shutdown Request (RX) and Camera Telemetry Base (TX). Each row pairs a Standard/Extended `<select>` with a hex `<input>` (e.g. `0x600`). Decimal entry is rejected; the input always renders as `0x…`.
+- **Reset to defaults** button at the modal footer restores the factory channel IDs (`0x600`/`0x601`/`0x602`/`0x603`/`0x610`, all standard) in one POST.
 
 **API:**
-- On sub-modal open: `GET /api/settings/can` → returns `{ bitrate_bps, channels: { logging_cmd, cam_status, gps_utc, shutdown_req } }`. Snapshot stored as `canSettingsInitial` so the reboot hint can compare against the modal-open-time state.
+- On sub-modal open: `GET /api/settings/can` → returns `{ bitrate_bps, channels: { logging_cmd, controller_status, gps_utc, shutdown_req, cam_telemetry_base } }`. Snapshot stored as `canSettingsInitial` so the reboot hint can compare against the modal-open-time state.
 - Bitrate `<select>` change and per-row blur each POST to `/api/settings/can` with only the touched field(s); server merges against current values, validates the full set (range + IDE + cross-channel collision), persists atomically.
 - An orange "Reboot to apply new CAN settings" hint (`#can-settings-hint`) shows whenever any visible field differs from `canSettingsInitial`. Hides once the user reverts every change.
 - A red error line (`#can-settings-error`) shows live client-side validation failures (bad hex, out-of-range, collision); offending rows get `.has-error` for the red border.

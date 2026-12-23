@@ -75,8 +75,10 @@ void gatt_wq_push(gatt_wq_t *q, gatt_wq_entry_t *e, gatt_wq_entry_t **dropped)
     }
     q->depth++;
 
-    /* Overflow: shed from the tail, which is the oldest periodic work (and,
-     * once only commands remain, the oldest command). */
+    /* Overflow: shed from the tail.  Periodics append there, so the tail is
+     * the NEWEST periodic, not the oldest; commands are pushed at the head, so
+     * once only commands remain the tail is the oldest command.  See
+     * GATT_WQ_DROP_OVERFLOW for why dropping the newest periodic is harmless. */
     while (q->depth > GATT_WQ_DEPTH) {
         gatt_wq_entry_t *prev = NULL;
         gatt_wq_entry_t *cur  = q->head;

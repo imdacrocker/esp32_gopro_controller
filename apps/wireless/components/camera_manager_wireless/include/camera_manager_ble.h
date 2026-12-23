@@ -37,3 +37,11 @@ void camera_manager_on_ble_bond_ok(const uint8_t mac[6]);
 
 /* ble_core should_reconnect callback: false for slots flagged needs_repair. */
 bool camera_manager_should_reconnect_ble_addr(ble_addr_t addr);
+
+/*
+ * ble_core is_peer_linked callback: true while the slot for this address holds
+ * a live BLE link (CONNECTED or READY).  Keeps the background reconnect scan
+ * from redialling a camera it is already talking to — see
+ * ble_core_is_peer_linked_cb_t for why that mattered.
+ */
+bool camera_manager_is_ble_addr_linked(ble_addr_t addr);

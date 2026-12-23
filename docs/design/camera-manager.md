@@ -60,7 +60,7 @@ can_manager  →  camera_manager
 
 **`open_gopro_ble`** — Implements `camera_driver_t` for Hero 9+ cameras. Owns BLE discovery, pairing, GATT setup, the V1-style readiness sequence (`GetHardwareInfo` → `SetCameraControlStatus(EXTERNAL)` → datetime + status poll), shutter commands (TLV `SetShutter`), the 5 s `GetStatusValue` poll, the 3 s BLE keepalive, and bond management. The BLE connection is the only control transport for these cameras.
 
-**`gopro_wifi_rc`** — Implements `camera_driver_t` for Hero 3 / 4 / 5 / 7 cameras. The user puts the camera into WiFi RC mode and it joins our SoftAP. Keepalive, status poll, shutter, and identify all run over UDP on the shared 8383⇄8484 socket; shutter dispatch is broadcast to `255.255.255.255:8484` for "fire all" and unicast to a single `last_ip` for per-slot or mismatch corrections (§13.3a, §17.7). Identify is via the UDP `cv` opcode (§17.2.5). HTTP/1.0 is reserved for the optional date/time set on Hero4-class cameras (§17.2.6). These cameras have no BLE radio.
+**`gopro_wifi_rc`** — Implements `camera_driver_t` for Hero 3 / 4 / 5 / 7 cameras. The user puts the camera into WiFi RC mode and it joins our SoftAP. Keepalive, status poll, shutter, and identify all run over UDP on the shared 8383⇄8484 socket; shutter dispatch is broadcast to `255.255.255.255:8484` for "fire all" and unicast to a single `last_ip` for per-slot or mismatch corrections (§13.3a, §17.7). Identify is via the UDP `cv` opcode (§17.2.5). HTTP/1.0 carries the optional date/time set (§17.2.6), camera sleep at shutdown, and the periodic telemetry status poll on Hero4-class cameras ([`gopro-http-status.md`](gopro-http-status.md)). These cameras have no BLE radio.
 
 ---
 
@@ -514,7 +514,7 @@ Two drivers are registered with `camera_manager`, each owning a disjoint subset 
 
 | Driver registration `matches()` | Component | Transport |
 |---|---|---|
-| `gopro_model_uses_rc_emulation` | `gopro_wifi_rc` | UDP for keepalive / status / shutter (broadcast for fire-all, unicast for per-slot) / identify (`cv`); HTTP/1.0 only for date/time on the (Hero4-class today) cameras for which `gopro_model_supports_http_datetime()` returns true |
+| `gopro_model_uses_rc_emulation` | `gopro_wifi_rc` | UDP for keepalive / status / shutter (broadcast for fire-all, unicast for per-slot) / identify (`cv`); HTTP/1.0 for date/time (`gopro_model_supports_http_datetime`), sleep, and the telemetry status poll (`gopro_model_supports_http_status`) — both Hero4-class today |
 | `gopro_model_uses_ble_control` | `open_gopro_ble` | BLE TLV + protobuf (everything) |
 
 `camera_manager_register_new()` allocates a slot keyed on MAC; the model is set in a separate call. For BLE-control cameras the model comes from `GetHardwareInfo` after BLE encryption. For RC-emulation cameras the model is established at pair time by the UDP `cv` opcode response (see §17.2.5); slots whose `cv` reply doesn't match a known string fall through to `CAMERA_MODEL_GOPRO_HERO_LEGACY_RC` and continue to operate via UDP.
@@ -1049,7 +1049,7 @@ Total recovery time for ready slots is bounded by the CAN logging-state heartbea
 | Immediate dispatch (§13.3a) | `set_desired_recording_*()` call where the new intent differs from the previous value | 0 ms (synchronous in the API call) | Fast shutter response on CAN/UI input |
 | Mismatch correction (§13.3b / §13.4) | Per-slot `esp_timer` firing every 2 s | up to one poll interval | Catches slots that weren't ready at API call time, recovers from missed/dropped commands, corrects state divergence |
 
-Both paths arm the same per-slot `grace_until_us` deadline after issuing a command, so they cannot fire duplicate corrections at each other inside the grace window. They route through different vtable entries depending on whether the driver advertises broadcast capability — see §13.3a.
+Both paths arm the same per-slot `grace_until_us` deadline after issuing a command, so they cannot fire duplicate corrections at each other inside the grace window. Both also consult the SD-card gate first and send nothing to a camera that reports no card (§13.3c). They route through different vtable entries depending on whether the driver advertises broadcast capability — see §13.3a.
 
 ### 13.3a Immediate dispatch
 
@@ -1062,6 +1062,8 @@ for each affected slot (in order):
     if new intent == DESIRED_RECORDING_UNKNOWN  → skip (no command to issue)
     if no driver assigned                       → skip (mismatch poll will catch when assigned)
     if wifi_status != WIFI_CAM_READY            → skip (mismatch poll will catch when ready)
+    if per-slot path && camera reports no SD card
+                                                → log, skip dispatch; leave grace UNARMED (§13.3c)
     if driver->broadcasts_to_all && already enrolled in this wave:
                                                 → arm grace_until_us; skip enrollment (broadcast already covers this slot)
     enroll (driver, ctx_or_NULL, slot, broadcast_flag); arm grace_until_us
@@ -1106,6 +1108,65 @@ Each driver is responsible for keeping its own cache fresh through whatever inte
 
 The per-slot timer is stopped when the slot leaves `WIFI_CAM_READY` and restarted when it re-enters it.
 
+### 13.3c SD-card gate — no card, no command
+
+**Both** dispatch paths consult the slot's telemetry before issuing a shutter
+command, and suppress it when the camera reports **no SD card**. A camera with
+no card cannot record, so the command is noise: it never changes the camera's
+state, it keeps the mismatch loop firing against it forever (the problem the
+note at the end of §13.4 used to describe), and on an RC camera every one of
+those unicast retries is a UDP burst spent on a camera that will ignore it.
+
+The decision is one pure predicate, `telemetry_sd_blocks_recording()` in
+[`camera_types.h`](../../components/cam_core/include/camera_types.h) /
+[`telemetry_pack.c`](../../components/cam_core/telemetry_pack.c), fed by the
+driver's own telemetry cache — the same non-blocking read the CAN frame and
+`/api/paired-cameras` serve from, so a card pulled or pushed in mid-session
+takes effect at the next dispatch with no extra plumbing. `cam_core` asks the
+driver rather than caching a flag of its own, which keeps one source of truth.
+
+**Only `CAMERA_SD_REMOVED` gates.** The exclusions carry the design:
+
+- **`UNKNOWN` never gates.** It is what every camera with no card status at
+  all reports — a Hero 4 over RC emulation whose model fails
+  `gopro_model_supports_http_status`, the USB driver (no `get_telemetry` at
+  all), and any slot whose first telemetry poll has not landed yet. Gating on
+  "we have not heard" would silently break the shutter for a whole camera
+  generation. The gate **fails open** in every can't-tell case.
+- **`FULL`, `FORMAT_ERROR`, `BUSY` and `SWAPPED` never gate.** A card is in
+  the slot in all four. The camera is the right authority on whether it can
+  write to it, a `BUSY` or `SWAPPED` card recovers on its own, and
+  second-guessing from here would withhold a start the operator could
+  otherwise have had.
+
+**Intent is still recorded, and grace is deliberately left unarmed.** A
+suppressed command updates `desired_recording` exactly as a dispatched one
+does, and does *not* arm `grace_until_us` — so the moment a card goes in, the
+very next mismatch poll dispatches. Nothing has to be re-pressed.
+
+**Logging is split by path, because the two differ by three orders of
+magnitude in frequency.** Immediate dispatch logs at **warn**: an operator or
+the CAN channel asked for a state change exactly once, and a silent no-op is
+the thing that wastes a session. The mismatch poll logs at **debug**: it would
+otherwise fire every 2 s for as long as the intent stands, and the durable
+record of why nothing happened is the SD state already on the telemetry frame
+(byte 2) and on the camera card.
+
+**Broadcast drivers are exempt, on purpose.** A `broadcasts_to_all` driver
+sends one UDP `SH` that every camera it owns obeys — there is no per-camera
+frame to withhold. Suppressing the wave because one card is missing would stop
+the *other* cameras recording, which is far worse than a cardless camera
+ignoring a shutter it was always going to ignore. The per-slot paths
+(`set_desired_recording_slot` and the mismatch poll) do gate, so a broadcast
+`set_desired_recording_all` is the only command such a camera ever sees.
+
+**Scope.** This gates the *controller's* commands only. It does not stop the
+camera's own physical shutter button, and it is not a recording-readiness
+check in general: an overheating camera, or one whose card is full, is still
+commanded, because the camera is the authority on those and the operator can
+see both on the card (§10.2 of
+[`camera-telemetry.md`](camera-telemetry.md)).
+
 ### 13.4 Mismatch correction
 
 §13.3a's immediate-dispatch path covers the happy case where the user/CAN changes intent and the camera is ready. The mismatch-correction loop is the **safety net** for everything else: slots that weren't ready when intent changed, dropped commands, cameras whose actual state diverges from what we commanded (e.g. user pressed the physical shutter button on the camera body), and intent established before a slot reaches `WIFI_CAM_READY`.
@@ -1133,7 +1194,7 @@ A shorter window risked re-issuing a Start to a camera that was already recordin
 
 **UNKNOWN suppresses correction (both sides).** If `desired_recording == DESIRED_RECORDING_UNKNOWN`, the system has no established intent and takes no action — this is the boot state before the first CAN frame or UI command. If `status == CAMERA_RECORDING_UNKNOWN`, the driver has not yet observed the camera and correction is suppressed to avoid re-issuing commands repeatedly during a transient transport failure when the camera might already be in the desired state.
 
-**Note:** if a camera cannot record for hardware reasons (no SD card, storage full, overheating), the mismatch will persist indefinitely and a correction command will be sent on every poll cycle. This is acceptable for the current use case — these are operator errors in a race context. A retry counter or error-state detection can be added later if log spam becomes a problem.
+**Hardware that cannot record.** The "no SD card" case is now handled before dispatch — see §13.3c; the mismatch still persists, but no command is sent and the poll logs at debug rather than re-issuing a shutter every 2 s. The remaining cases (storage full, overheating) are deliberately still commanded on every poll cycle: the camera is the authority on both, and withholding a start from a camera that has merely reported itself hot is worse than a retry that costs one UDP datagram. A retry counter or wider error-state detection can be added later if log spam becomes a problem.
 
 ### 13.5 Vtable
 
@@ -1156,7 +1217,7 @@ See §8 for the canonical signature. The vtable has six entries: `start_recordin
 
 ### 14.2 CAN Protocol
 
-The IDs and IDE (standard 11-bit vs. extended 29-bit) for all four channels are **user-configurable per channel** from the web UI; see [`can-id-configuration.md`](can-id-configuration.md) for the full data model. The values below are the **factory defaults** and the only IDs referenced in the rest of this document; substitute whatever the operator has configured if those have been changed.
+The IDs and IDE (standard 11-bit vs. extended 29-bit) for every channel are **user-configurable per channel** from the web UI; see [`can-id-configuration.md`](can-id-configuration.md) for the full data model. The values below are the **factory defaults** and the only IDs referenced in the rest of this document; substitute whatever the operator has configured if those have been changed.
 
 RX dispatch matches the full `(id, ide)` tuple — a Standard `0x600` and an Extended `0x600` are distinct frames and reach distinct (or no) handlers.
 
@@ -1166,26 +1227,36 @@ Payload byte 0 is the `isLogging` flag. The manager fires the `can_logging_state
 
 State defaults to `LOGGING_STATE_UNKNOWN` on boot. The first received `0x600` frame transitions out of `UNKNOWN`. If no `0x600` frame is received within 5 seconds at any point during operation, the state reverts to `LOGGING_STATE_UNKNOWN` and the callback is **not** fired with `UNKNOWN` — `UNKNOWN` is only used internally and reflected in `can_manager_get_logging_state()` for the web UI. The 5 s timeout covers RaceCapture power-off, cable fault, and bus-off conditions.
 
-**`0x601` — ESP32 → RaceCapture: camera status broadcast**
+**`0x601` (default) — ESP32 → RaceCapture: controller status**
 
-Transmitted at 5 Hz (every 200 ms) by a periodic `esp_timer` callback regardless of bus activity. Bytes 0–3 carry `CAMERA_STATE_*` values for Cam 1, Cam 2, Cam 3, Cam 4 respectively (the externally-visible camera numbering is 1-based; the CAN frame's first byte corresponds to the first paired camera):
+One byte, once a second: 1 running, 2 shutting down, 3 shut down. It is there so
+that a script on the logger can notice when the controller goes quiet. See
+[`can-channel-states.md`](can-channel-states.md) §6.
+
+> Up to v1.4.0 this ID carried the four camera states, five times a second. That
+> frame was removed because each camera's own frame already carried the same
+> value ([`camera-telemetry.md`](camera-telemetry.md) §6.6).
+
+**`0x610`–`0x613` (default) — ESP32 → RaceCapture: one frame per camera**
+
+Status, battery, battery percentage, recording time left and GPS lock, each once
+a second. The layout and every value are in
+[`can-channel-states.md`](can-channel-states.md) §1–§2.
+
+Internally, a slot's connection and recording state is one of:
 
 ```
-CAMERA_STATE_UNDEFINED    = 0   Slot not configured / no information yet
-CAMERA_STATE_DISCONNECTED = 1   Camera not found or connection lost
-CAMERA_STATE_IDLE         = 2   Connected, not recording
-CAMERA_STATE_RECORDING    = 3   Connected and actively recording
+CAMERA_CAN_STATE_UNDEFINED    = 0   No camera assigned to the slot
+CAMERA_CAN_STATE_DISCONNECTED = 1   Not found, connection lost, or linked but
+                                    recording state not known yet
+CAMERA_CAN_STATE_IDLE         = 2   Connected, not recording
+CAMERA_CAN_STATE_RECORDING    = 3   Connected and actively recording
 ```
 
-Values are unsigned integers mapped directly to RaceCapture direct-CAN channels. The mapping must not be reordered without updating the RaceCapture configuration.
-
-`can_manager` reads the current state for each slot using:
-
-```c
-camera_can_state_t camera_manager_get_slot_can_state(int slot);
-```
-
-This function is defined in `camera_manager` and translates the slot's `wifi_status` and `recording_status` into the appropriate `CAMERA_STATE_*` value, keeping the translation logic co-located with the data it reads. `can_manager` calls it directly when building the `0x601` payload — it does not go through `camera_slot_info_t`.
+**These are not the numbers sent on the bus.** `telemetry_pack.c` translates
+them to `-1`, `-2`, `1` and `2`. `can_manager` reads the state with
+`cam_core_get_can_state(slot)`, which keeps the translation from `ready` and the
+driver's recording status next to the data it reads.
 
 **`0x602` — RaceCapture → ESP32: GPS UTC timestamp**
 
@@ -1212,7 +1283,7 @@ When a live UTC source updates the anchor, `can_manager` also calls `settimeofda
 | `last_utc` | `u64` | Most recent best-estimate UTC (ms since epoch) for cross-boot continuity |
 | `bitrate` | `u32` | CAN bus bitrate in bps. Allowed: 50k / 100k / 125k / 250k / 500k / 1M. Applies on next boot. |
 | `ch_logging` | `u32` | Packed channel ID for logging-command RX. Bit 31 = IDE (0=std, 1=ext), bits 0–28 = id. Applies on next boot. |
-| `ch_status` | `u32` | Same packing — camera status TX channel. Applies on next boot. |
+| `ch_status` | `u32` | Same packing — controller status TX channel. Applies on next boot. |
 | `ch_utc` | `u32` | Same packing — GPS UTC RX channel. Applies on next boot. |
 | `ch_shut` | `u32` | Same packing — shutdown request RX channel. Applies on next boot. |
 
@@ -1281,12 +1352,15 @@ CCCD subscriptions are required on every connection — GoPro cameras do not per
 
 ### 15.4 Per-Camera Driver Context (`gopro_ble_ctx_t`)
 
-A single static array `s_ctx[CAMERA_MAX_SLOTS]` is initialised in `open_gopro_ble_init()`; `ctx_create(slot)` simply hands back `&s_ctx[slot]`. The context is passed to all vtable calls.
+A single static array `s_ctx[CAMERA_MAX_SLOTS]` is initialised in `open_gopro_ble_init()`. The context is passed to all vtable calls.
+
+**A context belongs to a camera, not to a slot number.** Removing or reordering cameras renumbers slots (§20.5, §20.6), but the context, its live link and every callback that points at it stay where they are. So contexts are found by MAC: `gopro_ctx_for_mac()` returns the camera's own context, or an unused one if it has none yet. A context is unused once its camera is no longer registered and its link is down, so there is no separate release step. `s_ctx[]` must never be indexed by slot number; the `gopro_wifi_rc` table (§17.3) follows the same rule. The choice itself is the pure function `driver_ctx_pick()` in `camera_manager_wireless`, covered by `tests/host/test_driver_ctx_pick.c`.
 
 ```c
 typedef struct {
     uint16_t             conn_handle;
-    int                  slot;
+    uint8_t              mac[6];           /* the camera this context belongs to */
+    int                  slot;             /* its current slot number */
     gopro_gatt_handles_t gatt;             /* zeroed on disconnect */
     uint16_t             negotiated_mtu;
 
@@ -1492,6 +1566,7 @@ WiFi Remote Control emulation driver for the GoPro "Smart Remote" UDP protocol, 
 | UDP shutter | Binary `SH` opcode (param 0x02 / 0x00). Broadcast to `255.255.255.255:8484` × 3 for "fire all" (CAN / Start All); unicast to `ctx->last_ip:8484` × 1 for the mismatch poll and per-slot web-UI commands |
 | UDP camera-version (`cv`) identify | Sent at pair time and re-sent on every keepalive tick until the camera answers; response is a length-prefixed firmware string + model name (`HD7.01.01.90.00` / `HERO7 Black` on a real Hero7).  Drives `gopro_model_from_name()` to set the slot's model (camera_model_t enum) with no HTTP involvement.  The slot's name field is left blank — the cv response carries the model identity, not a user-set device name, and there is no known WiFi RC protocol path to retrieve the latter. |
 | HTTP date/time (best-effort) | URL-encoded hex bytes; gated on `gopro_model_supports_http_datetime()` — currently Hero4 Black/Silver only.  Hero5+/Hero7 silently drop port-80 SYNs in Smart-Remote mode, so this stays narrow until verified per-model. |
+| HTTP telemetry poll | `GET /gp/gpControl/status`, gated on `gopro_model_supports_http_status()` — Hero4 Black/Silver today.  One camera per 2 s wake, round-robin, on `rc_http_status_task` rather than the work task: `rc_http_get` blocks, and the work task owns the keepalive tick.  See [`gopro-http-status.md`](gopro-http-status.md). |
 | Discovery exposure | Unmanaged SoftAP stations whose MAC OUI is on the GoPro allow-list (`GOPRO_RC_OUIS[]` in `api_rc.c` — IEEE MA-L registrations to Woodman Labs / GoPro) are exposed via `/api/rc/discovered` for the manual Add flow. Other vendors (phones, laptops) are filtered out by `http_server`. |
 
 ### 17.2 Protocol Overview
@@ -1614,8 +1689,8 @@ Times are local; `can_manager`'s tz offset must be applied before encoding (exis
 
 ```c
 typedef struct {
-    int                       slot;
-    uint8_t                   mac[6];        /* WoL target */
+    int                       slot;          /* current slot number */
+    uint8_t                   mac[6];        /* the camera this belongs to; WoL target */
     uint32_t                  last_ip;       /* network byte order */
 
     camera_recording_status_t recording_status;
@@ -1632,6 +1707,8 @@ typedef struct {
     esp_timer_handle_t        wol_retry_timer;       /* 2 s periodic; armed on > 5 s silence */
 } gopro_wifi_rc_ctx_t;
 ```
+
+Contexts are found by MAC with `rc_ctx_for_mac()`, never by slot number — see §15.4. Timers and queued work commands carry the context pointer for the same reason.
 
 `last_keepalive_ack` was renamed to `last_response_tick` — liveness is refreshed by any UDP datagram from the camera (keepalive ACK, `st` response, `SH` echo, or `cv` response). `identify_attempted` is set when `apply_cv` successfully resolves the model — at that point the keepalive tick stops sending further `cv` probes. The `parsed_*` strings are written only by the RX task and read only by the work task (single-writer / single-reader, no mutex).
 
@@ -1734,7 +1811,7 @@ handle_station_associated(mac)
 **Promotion** (driven by the first received UDP datagram):
 
 ```
-handle_promote(slot)
+handle_promote(ctx)
   -> ctx->wifi_ready = true
   -> camera_manager_on_camera_ready(slot)
   -> active_pair = pair_attempt_addr_matches(ctx->mac)
@@ -1747,13 +1824,13 @@ handle_promote(slot)
         else:
             rc_send_cv(ip)     /* nudge — keepalive_tick will keep retrying */
   -> if active_pair: pair_attempt_advance(SUCCESS)
-  -> rc_send_datetime(slot)    /* gated on gopro_model_supports_http_datetime() */
+  -> rc_send_datetime(ctx)     /* gated on gopro_model_supports_http_datetime() */
 ```
 
 **Apply cv** (when cv arrives, whether before or after promote):
 
 ```
-handle_apply_cv(slot)
+handle_apply_cv(ctx)
   -> if parsed_model_name is empty: return
   -> log INFO "slot N: applying cv data — model='HERO7 Black' fw='HD7.01.01.90.00'"
   -> mapped = gopro_model_from_name(parsed_model_name)
@@ -1777,7 +1854,7 @@ The status-poll handler iterates **all slots with `last_ip != 0`**, not only `wi
 ### 17.6 WoL and Reconnect Logic
 
 ```
-handle_keepalive_tick(slot)
+handle_keepalive_tick(ctx)
   -> rc_send_keepalive(ctx->last_ip)        /* _GPHD_ ASCII */
   -> if !ctx->identify_attempted:
         rc_send_cv(ctx->last_ip)            /* retry until cv lands */
@@ -1787,7 +1864,7 @@ handle_keepalive_tick(slot)
      else if wol_retry_timer armed:
         disarm it
 
-handle_wol_retry(slot)
+handle_wol_retry(ctx)
   -> rc_send_wol(ctx->last_ip, ctx->mac)
   -> rc_send_keepalive(ctx->last_ip)
 
@@ -1881,7 +1958,9 @@ void gopro_wifi_rc_sync_time_all(void);
 | `include/gopro_wifi_rc_spec.h` | Port numbers, `_GPHD_` payload string, opcode byte templates (`RC_PKT_ST`, `RC_PKT_SH_START`, `RC_PKT_SH_STOP`, `RC_PKT_CV`), `st`-response and `cv`-response field offsets, timing constants, HTTP path string (date/time only) |
 | `driver.c` | Init, vtable registration, work-queue dispatch (`CMD_PROMOTE`, `CMD_APPLY_CV`, `CMD_KEEPALIVE_TICK`, `CMD_WOL_RETRY`, `CMD_STATUS_POLL_ALL`, `CMD_SYNC_TIME_ALL`, station events), global status-poll timer; `gopro_wifi_rc_add_camera` primes the camera with keepalive + `st` + `cv` and calls `pair_attempt_fail(SLOTS_FULL, ...)` if no free slot is available for the in-flight Add attempt |
 | `connection.c` | Station lifecycle handlers; `rc_handle_promote` (cv-aware; calls `pair_attempt_advance(SUCCESS)` when the in-flight Add attempt's MAC matches); `rc_handle_apply_cv` (sets the resolved model on the pair_attempt info and advances to SUCCESS); `rc_handle_keepalive_tick` (which also re-sends `cv` until identify_attempted); `rc_handle_wol_retry`; per-slot timer arm/disarm |
-| `command.c` | Shutter task (UDP `SH`); `rc_send_datetime` (HTTP `setup/date_time`, gated on `gopro_model_supports_http_datetime`); `rc_http_get` retained as a minimal helper for date/time only |
+| `command.c` | Shutter task (UDP `SH`); `rc_send_datetime` (HTTP `setup/date_time`, gated on `gopro_model_supports_http_datetime`); `rc_send_sleep`; `rc_http_get` as the minimal HTTP helper shared by all three, with a `quiet` flag that keeps the periodic caller's per-request trace out of the log ring |
+| `http_status.c` | Periodic `GET /gp/gpControl/status` telemetry poll on its own task, gated on `gopro_model_supports_http_status`; per-slot atomic cache behind the `get_telemetry` vtable entry ([`gopro-http-status.md`](gopro-http-status.md)) |
+| `gpcontrol_status_parse.c` | Pure JSON → `camera_telemetry_t` mapping, no ESP-IDF, host-tested (§23.2) |
 | `status.c` | Status-poll handler (sends UDP `st`); `rc_parse_st_response()` (binary b13/b14/b15); `rc_parse_cv_response()` (length-prefixed firmware + model name → ctx fields, posts CMD_APPLY_CV) |
 | `udp.c` | Single bound socket on 8383; `rc_send_keepalive`, `rc_send_st`, `rc_send_sh`, `rc_send_cv`, `rc_send_wol`; RX task with 0x5F / `st` / `SH` / `cv` dispatch |
 | `diagnostic.c` | `gopro_wifi_rc_diagnose()` — temporary dev-only network probe (ICMP, TCP port scan, UDP opcode probes).  Compiled in but not currently dispatched; kept for future hardware investigations (see commit history: 2026-05 cv-discovery diagnostic). |
@@ -2076,7 +2155,7 @@ See §8 for the canonical `camera_driver_t` vtable signature, including `update_
 
 `open_gopro_ble` implements `teardown` (stop keepalive, status poll, and readiness timers; reset cached_status) and `update_slot_index`. `gopro_wifi_rc` implements `teardown` (delete keepalive and WoL retry timers) and `update_slot_index`.
 
-**CAN `0x601` output changes immediately** after compaction. If the RaceCapture configuration maps CAN byte positions to camera identities, the operator must update RaceCapture to match after removing a camera.
+**CAN telemetry output changes immediately** after compaction: a camera moves to a different id within the `0x610`-`0x613` block. If the RaceCapture configuration maps CAN ids to camera identities, the operator must update RaceCapture to match after removing a camera.
 
 ### 20.6 Manual Slot Reordering
 
@@ -2299,7 +2378,7 @@ After `http_server_init()` returns, the system is fully operational:
 - NimBLE is scanning passively for configured BLE-control cameras (if any are configured but disconnected)
 - SoftAP is visible; RC-emulation cameras (Hero 4) can join. BLE-control cameras (Hero 9+) do not associate to the SoftAP.
 - CAN bus is listening for `0x600` logging commands and `0x602` UTC frames
-- `0x601` camera-state frames are being transmitted at 5 Hz regardless of camera connection state
+- `0x610`-`0x613` per-camera telemetry frames are being transmitted at 1 Hz regardless of camera connection state
 - Web UI is accessible at `http://10.71.79.1/`
 
 No component requires any further call from `main()`. All subsequent activity is event-driven.
@@ -2397,7 +2476,7 @@ ESP-IDF ships with **Unity** (`unity/`) — a small C testing framework. Pure-lo
 
   Then exhaustively unit-test the truth table: 2 x 3 x 2 = 12 input combinations, each with a known-correct output.
 - **Binary RC response parsers** — `rc_parse_st_response()` (20-byte status reply, b13/b14/b15 → `recording_status`) and `rc_parse_cv_response()` (length-prefixed firmware + model name).  Feed in canned byte arrays captured from real cameras (e.g. the documented Hero7 cv payload in §17.2.5), assert parsed `recording_status` / model_name / firmware values.
-- **CAN frame parsers** — `0x600`, `0x601`, `0x602` — separated from the TWAI driver so the parser is a pure `parse(uint8_t *bytes, size_t len) -> can_frame_t`. Cover bad payloads, short payloads, year-out-of-range UTC.
+- **CAN frame parsers** — `0x600`, `0x602` — separated from the TWAI driver so the parser is a pure `parse(uint8_t *bytes, size_t len) -> can_frame_t`. Cover bad payloads, short payloads, year-out-of-range UTC.
 
 ### 23.2 Build setup
 

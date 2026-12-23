@@ -5,6 +5,7 @@ idf_component_register(
         "ble_connect.c"
         "ble_gatt_write.c"
         "gatt_write_queue.c"
+        "edone_policy.c"
     INCLUDE_DIRS
         "include"
     PRIV_INCLUDE_DIRS

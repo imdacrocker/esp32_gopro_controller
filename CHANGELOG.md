@@ -11,6 +11,177 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 ## [Unreleased]
 
 ### Added
+- **`SendUTCAndLogging.lua` now tells you whether the controller is still there.**
+  It creates one RaceCapture channel, `CtrlStatus`: running, shutting down, shut
+  down, or disconnected after five seconds of silence. RaceCapture keeps showing
+  the last camera values it received if the controller loses power, even
+  "Recording", so check this channel before trusting them. The camera channels
+  themselves are ordinary CAN mappings. Tested on a RaceCapture/Pro MK2.
+- **The controller now reads whether a camera has a battery fitted and whether
+  its GPS has a lock**, on Bluetooth cameras. Hero 7 and Hero 9 report a missing
+  battery correctly. A Hero 4 and a Hero 10 Black Bones always claim to have one.
+
+### Fixed
+- **`SendUTCAndLogging.lua` sent a stopped clock when RaceCapture lost its GPS
+  lock.** It used the time of the last GPS fix, so the controller's clock stood
+  still and a camera connecting later would have been set to the wrong time. It
+  now uses RaceCapture's own running clock.
+- **Removing a camera could break control of the ones listed after it.** The
+  controller keeps a private record for each camera — its connection, its
+  recording state — and looked that record up by the camera's position in the
+  list. Taking a camera out moves every later camera up one place, so the next
+  time one of those reconnected, the controller filed its connection under the
+  wrong record. The camera showed as connected but ignored Record, and nothing
+  retried, until the controller was restarted. Adding a camera after removing
+  one, or changing the camera order through the API, could go further and send
+  Record to a different camera from the one you pressed. Each camera now keeps
+  its own record for as long as it is paired, wherever it sits in the list.
+  Both Bluetooth cameras and the older ones controlled over WiFi were affected.
+
+### Changed
+- **BREAKING: the camera data on the CAN bus has a new, simpler layout. All
+  camera channels in RaceCapture have to be set up again.** Each camera still
+  sends one frame on the same ID, and it now carries five channels you can read
+  at a glance:
+  `Status` (disconnected, no camera, idle, recording), `Battery` (no battery, 0
+  to 3 bars, charging, overheating), `BattPct`, `Time` (minutes of recording
+  left, full, or card error) and `GPS` (whether the camera has a GPS lock).
+  Negative numbers mean the same thing everywhere: `-1` is "not available", and
+  `-2` is "missing or wrong". So a slot with no camera now looks different from
+  a camera that isn't connected.
+  **Delete the old channels first.** Some numbers were reused: "recording" was 3
+  and is now 2, which used to mean "idle". An old setup can show believable
+  wrong values. The exact card fault and the "too cold" warning are no longer on
+  the bus. The web page still shows them.
+  `docs/racecapture-can-mapping.md` has the new channels and a table of what each
+  old one became.
+- **`0x601` now carries the controller's own status** (running, shutting down,
+  shut down) instead of the four camera states, which moved into each camera's
+  own frame. It is there so that a RaceCapture script can notice when the
+  controller goes quiet. Delete any channels you had mapped on `0x601`. The CAN
+  settings screen shows it as "Controller Status (TX)", and if you had moved
+  that ID, your setting is kept.
+- **Camera data now goes out once a second instead of five times a second.**
+  The controller was transmitting camera readings at 5 Hz even though the
+  cameras themselves are only asked for those readings every five seconds, so
+  four out of every five frames repeated what was already on the wire. It now
+  sends once a second. Nothing on this channel is time-critical — it is there
+  so you can see at a glance that a camera is connected, charging and has card
+  space — and the result is a fifth of the bus traffic and a fifth of the log
+  rows for the same information.
+  **This does not slow down recording.** Starting and stopping cameras is
+  driven the other way, by the logging command the controller *receives*, and
+  that is acted on the moment the frame arrives, with no waiting on any timer.
+  If you were using the recording state to find the exact moment a camera
+  started, use the camera's own footage timestamps instead: it is now reported
+  once a second rather than five times.
+  The frames are also spread over the second rather than sent together, because
+  RaceCapture's script receive queue only holds five.
+  The all-off announcement sent at shutdown has been shortened from five
+  repeats to three to suit the slower cadence, so it still finishes in about
+  three seconds rather than stretching to five.
+
+## [1.4.0] - 2026-12-17
+
+### Fixed
+- **The SD-card warnings on a camera card were drawn in plain grey** — "SD
+  card full", "SD card busy", "SD card changed" and "SD needs formatting" were
+  all meant to stand out in amber, and a conflict between two style rules left
+  them looking exactly like the ordinary "2h 22m left" beside them. They now
+  read amber as intended. The low-battery and overheating badges were never
+  affected.
+- **Hero 4 telemetry read "unknown" on every poll** — the camera was answering
+  correctly all along. The controller could not find where the camera's reply
+  ended its headers and began its data, so it discarded the whole payload and
+  logged the reply as empty, which looked like a camera with nothing to say.
+  A Hero 4 marks that boundary the way almost nothing else does: it does not
+  mark it. Where a reply is supposed to leave an empty line between its headers
+  and its data, this camera runs straight from one into the other, so the
+  controller was hunting for something that was never sent. It now reads the
+  reply's headers as the lines they are and recognises where they stop, which
+  works whether or not the empty line is there. A reply it still cannot make
+  sense of is logged with a sample of what arrived, and a reply that really is
+  empty now says so instead of being reported as unreadable data.
+  Confirmed against a Hero 4 Black over USB: ~950 bytes of camera data, read and
+  reported on the first attempt after boot, with remaining recording time
+  cross-checked against the free space on the card to make sure the figure is
+  minutes and not something sixty times out.
+  This affected every Hero 4 in every build that shipped with the feature, so
+  anyone who saw blank telemetry should reflash.
+- **A Hero 4 dropping off the controller every 30-45 s** — reading telemetry
+  from the camera opened a fresh network connection to it every two seconds,
+  and a camera of that age cannot absorb that: it holds each finished
+  connection for a minute or more, runs out of room for new ones, and then
+  stops answering the controller altogether — telemetry, status and keepalives
+  at once — until it drops off and rejoins. The controller now tells the camera
+  to let each connection go the moment it is finished with it, and asks for
+  telemetry every ten seconds rather than every two. Cameras on the BLE path
+  were never affected, and nor was any camera on a build without Hero 4
+  telemetry.
+- **RaceCapture showed stale camera state after a shutdown — a camera that was
+  off could still read as connected, or even recording.** On reaching
+  shutdown-complete the controller simply stopped transmitting, and a
+  RaceCapture CAN channel holds its last received value, so every channel froze
+  on whatever the final frame happened to carry. That frame was not reliably
+  "all off", for two reasons: per-slot teardown is not synchronised to the 5 Hz
+  transmit tick, so the last frame could fire up to 200 ms before the final
+  slots finished; and a slot whose shutdown step failed or timed out can still
+  read *idle* or *recording* when transmission ceases. Which slots were caught
+  varied from one shutdown to the next, which is why it looked intermittent.
+  The per-camera telemetry frames froze the same way, leaving a battery reading
+  two bars on a camera that was switched off.
+  The controller now announces the shutdown instead of just going quiet: on
+  reaching shutdown-complete it transmits five deliberate all-off ticks —
+  every slot *disconnected*, every telemetry field at its unknown sentinel —
+  and only then goes silent. Repeated rather than sent once, because a
+  transmit is dropped rather than queued when the bus is busy and a single
+  final frame can be lost. The silence that follows is unchanged, so a logger
+  configured with a per-channel stale timeout still sees the dropout it treats
+  as the shutdown indicator; both kinds of consumer now end up correct.
+- **Web UI could fail to load as its files grew, reporting a JavaScript syntax
+  error.** Static assets were read into a buffer from `malloc()`, which on this
+  build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset
+  competed with BLE, WiFi and per-camera state for internal RAM. Once
+  `app.js.gz` passed ~19 KB a single contiguous internal allocation began
+  failing intermittently under load, and the failure path answered the
+  *script* request with the "Web UI not flashed" HTML placeholder as `200 OK`.
+  The browser parsed HTML as JavaScript and reported
+  `Uncaught SyntaxError: Unexpected token '<'`, so the page loaded with its
+  camera list stuck on the spinner and nothing pointing at memory. Assets are
+  now allocated from PSRAM (falling back to internal RAM where there is none),
+  a failed read answers anything that is not a document with `500` instead of
+  a plausible-looking page, and the error log reports the internal and PSRAM
+  heaps separately — the old line printed totals that include PSRAM, so it
+  claimed megabytes free at the moment a 20 KB internal allocation failed.
+
+### Added
+- **Telemetry for Hero 4 cameras, over their HTTP API** — a Hero 4 Black or
+  Silver now reports battery level, charging, overheating, SD-card state and
+  remaining recording time, on the same CAN frames and the same camera cards
+  as a Hero 9. Until now only BLE-control cameras (Hero 6 and newer) reported
+  anything; a Hero 4 could be started and stopped and nothing more, which is
+  awkward given it is the camera most people run in a permanent install for
+  its robustness.
+  The data comes from `GET /gp/gpControl/status` on the camera's own HTTP
+  server — the same one the controller already uses to set the camera clock —
+  polled one camera at a time, every ten seconds, on a task of its own so it
+  can never delay a shutter command or interrupt the keepalive that holds a
+  camera on the link.
+  **A Hero 4 reports its battery as a 0–3 bar level, not a percentage**, so
+  there is now a separate battery-bars channel (CAN frame byte 6, and
+  `battery_bars` in the API) and the camera card shows `2/3`. The controller
+  deliberately does **not** convert bars into a percentage: a log reading
+  "35 %" when the camera only ever said "one bar" is a number nothing stands
+  behind. Expect bars to read *unknown* while a camera is charging — the
+  camera reports charging instead of a level, not alongside one. Cameras that
+  do report a percentage (Hero 5 and newer, and every BLE camera) now report
+  both.
+  Hero 4 Black and Silver are enabled today. Hero 4 Session, Hero 5, HERO+ and
+  HERO 2018 serve the same endpoint and need only to be switched on once each
+  has been checked on real hardware. **Hero 3, Hero 3+ and Hero 2 cannot ever
+  report telemetry** — they have no status endpoint the controller can reach,
+  so they will keep reading as all-unknown, which is the correct answer for
+  them rather than a fault. See `docs/design/gopro-http-status.md`.
 - **Camera telemetry on the CAN bus and the camera cards** — battery level,
   charging state, thermal flags, SD-card state and remaining recording time
   are now read from BLE-control cameras and published both on the bus and in
@@ -39,22 +210,85 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   wired firmware's USB driver reports no telemetry yet. See
   [`docs/design/camera-telemetry.md`](docs/design/camera-telemetry.md).
 
-### Fixed
-- **Web UI could fail to load as its files grew, reporting a JavaScript syntax
-  error.** Static assets were read into a buffer from `malloc()`, which on this
-  build never uses PSRAM (`CONFIG_SPIRAM_USE_CAPS_ALLOC`) — so every asset
-  competed with BLE, WiFi and per-camera state for internal RAM. Once
-  `app.js.gz` passed ~19 KB a single contiguous internal allocation began
-  failing intermittently under load, and the failure path answered the
-  *script* request with the "Web UI not flashed" HTML placeholder as `200 OK`.
-  The browser parsed HTML as JavaScript and reported
-  `Uncaught SyntaxError: Unexpected token '<'`, so the page loaded with its
-  camera list stuck on the spinner and nothing pointing at memory. Assets are
-  now allocated from PSRAM (falling back to internal RAM where there is none),
-  a failed read answers anything that is not a document with `500` instead of
-  a plausible-looking page, and the error log reports the internal and PSRAM
-  heaps separately — the old line printed totals that include PSRAM, so it
-  claimed megabytes free at the moment a 20 KB internal allocation failed.
+### Changed
+- **A camera with no SD card is no longer sent start or stop commands.** It
+  cannot record, so the command only ever did two things: nothing at the
+  camera, and a retry every two seconds for as long as the operator's intent
+  stood — on a WiFi RC camera, a burst of traffic spent on a camera that was
+  always going to ignore it. The controller now checks what the camera says
+  about its card first and holds the command back, saying so in the log the
+  first time. **The intent is still remembered**: push a card in and the
+  camera starts on the next check, with nothing to press again. Only a camera
+  that positively reports *no card* is held back — a camera that has not
+  reported its card at all (a Hero 3, or one that has only just connected) is
+  commanded exactly as before, so nothing that worked yesterday stops working.
+  A card that is full, busy or unformatted is still commanded too: the camera
+  is the authority on those, and the operator can see them on the card in the
+  web UI. One exception by nature: "fire all" to a group of WiFi RC cameras is
+  a single broadcast every one of them hears, so it cannot be withheld from
+  one of them without stopping the others recording.
+- **A camera with no card now says so at the top of its card in the web UI,
+  and its Record button is greyed out.** It used to read a green "Idle" — the
+  same word, in the same green, as a camera that was ready to go — with a
+  working Record button beside it that sent a command nothing came of. The
+  badge now reads an orange **"No SD"** with a warning triangle, and the
+  button is greyed out with the reason on hover. The pill lower down still
+  reads "No SD card". Only "Idle" is replaced: a camera that is connecting,
+  disconnected or needs re-pairing still says so, and one that is recording
+  still plainly reads "Recording".
+- **"0m left" now reads amber** instead of sitting in the same grey as "2h 22m
+  left" — a card with no minutes on it records nothing even though the camera
+  still calls the card healthy. That camera's badge and Record button are left
+  alone on purpose: the controller does still command it, and changing the
+  camera's resolution can put minutes back on the same card.
+- **The diagnostic log now holds about a day of history instead of under two
+  hours.** The log buffer has grown from 64 KB to 1 MB. It was small because it
+  used to sit in the controller's own working memory, where it competed with
+  the cameras, the network and the web page for the same scarce space — an
+  earlier attempt to double it to 128 KB had to be reverted because it left too
+  little room to serve the web UI. The buffer has been moved into the 8 MB of
+  separate memory on the module, which nothing else was using, so the larger
+  size costs the controller nothing; in fact it **gives back** the 64 KB the old
+  buffer was occupying. Nothing about downloading or emailing a log changes, and
+  a 1 MB log still downloads in a second or two.
+  The practical difference is for chasing a fault that only shows up
+  occasionally: at 64 KB a detailed capture filled up and threw away the
+  evidence within a few minutes of starting, which is exactly how one field
+  report missed the camera drop it was pulled to explain. There is now room for
+  roughly an hour of full detail, or about a day of normal logging.
+  The size is adjustable from 8 KB up to 4 MB for anyone building their own
+  firmware. Note that a 4 MB log is an unwieldy thing to attach to an email.
+- **An older camera's battery now reaches the CAN bus as a percentage, in
+  steps of a third.** A Hero 4 has no battery percentage of its own — all it
+  reports is a coarse 0-3 bar level — so the battery channel read "no data"
+  for those cameras however full the battery was, and a dash gauge fed from it
+  never moved. The controller now fills that channel in from the bar level:
+  100, then 67, then 33, then 0. The reading therefore **drops in large jumps
+  instead of sliding**, which is the conversion and not a sudden discharge, and
+  it is not comparable with a camera that reports its own figure. The camera's
+  own bar level is still sent alongside it, untouched, for anyone who wants the
+  raw reading. Cameras that do report a percentage (Hero 5 and newer, and every
+  Bluetooth camera) are unaffected and still send their own, including a
+  genuine 0 %. Where there is no bar level either — a disconnected camera, or a
+  charging one, which reports charging *instead of* a level — the channel still
+  reads "no data" rather than inventing a number. The web UI is unchanged:
+  these cameras' cards still show a bars badge rather than a percentage the
+  camera never gave.
+- **A camera on charge now reads `101` on the battery channel instead of "no
+  data".** An older camera reports *charging* in place of a battery level, not
+  alongside one, so there was nothing to send while it was plugged in and the
+  channel read `255` — the same thing it reads for a camera that has dropped
+  off the bus entirely, and it read that for as long as the camera stayed on
+  charge. The channel now carries `101`, which is one step past the top of the
+  camera's own range on purpose: it cannot be confused with a real percentage,
+  and a gauge that clamps to 0-100 shows full rather than something
+  nonsensical. It is a marker meaning "charging", not a claim about how full
+  the battery is — the camera does not say, and neither does this. `255` on
+  that channel now means only what it always claimed to: no reading at all.
+  The charging flag and the bar-level channel are unchanged, so nothing that
+  already reads those needs to change. Cameras that report their own
+  percentage are unaffected: charging does not disturb that reading, so they
+  keep sending it.
 
 ## [1.3.0] - 2026-12-11
 

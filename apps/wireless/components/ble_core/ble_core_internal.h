@@ -24,11 +24,20 @@ void start_scan_if_needed(void);
 
 /*
  * Initialise the deferred-rescan callout used when ble_gap_connect() returns
- * BLE_HS_EDONE (controller still holds stale connection state). Call once
- * from ble_core_init() after nimble_port_init().
+ * BLE_HS_EDONE (the host still holds a connection object for the peer). Call
+ * once from ble_core_init() after nimble_port_init().
  * Defined in ble_scan.c.
  */
 void ble_core_scan_init(void);
+
+/*
+ * Clear the consecutive-BLE_HS_EDONE counter for addr, if that is the peer it
+ * is currently tracking.  Called from the CONNECT handler when a link
+ * establishes, so that refusals which have since been resolved cannot
+ * accumulate across unrelated incidents into the stuck-backoff threshold.
+ * Defined in ble_scan.c.
+ */
+void ble_core_edone_streak_reset(const ble_addr_t *addr);
 
 /*
  * True once ble_core_init() has initialised the NimBLE port (and with it the

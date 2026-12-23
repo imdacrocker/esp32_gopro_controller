@@ -1,5 +1,5 @@
 /*
- * driver.c — Component init, driver vtable, per-slot context table, and the
+ * driver.c — Component init, driver vtable, per-camera context table, and the
  * work + shutter task loops.
  *
  * Threading model (§17.4):
@@ -19,6 +19,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "camera_manager.h"
+#include "driver_ctx_pick.h"
 #include "gopro_model.h"
 #include "gopro_wifi_rc.h"
 #include "gopro_wifi_rc_internal.h"
@@ -31,6 +32,22 @@ gopro_wifi_rc_ctx_t s_ctx[CAMERA_MAX_SLOTS];
 QueueHandle_t       s_work_queue;
 QueueHandle_t       s_shutter_queue;
 int                 s_udp_sock = -1;
+
+/* ---- Context lookup ------------------------------------------------------ */
+
+gopro_wifi_rc_ctx_t *rc_ctx_for_mac(const uint8_t mac[6])
+{
+    driver_ctx_owner_t owners[CAMERA_MAX_SLOTS];
+    for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
+        memcpy(owners[i].mac, s_ctx[i].mac, sizeof(owners[i].mac));
+        owners[i].in_use = camera_manager_find_by_mac(s_ctx[i].mac) >= 0;
+    }
+    /* Never -1: there are as many contexts as slots, and the camera asking is
+     * registered, so at most CAMERA_MAX_SLOTS - 1 others are in use. */
+    int idx = driver_ctx_pick(owners, CAMERA_MAX_SLOTS, mac);
+    configASSERT(idx >= 0);
+    return &s_ctx[idx];
+}
 
 /* ---- Helper: resolve slot only for RC-emulation cameras ------------------ */
 
@@ -61,19 +78,19 @@ static void rc_work_task(void *arg)
             rc_handle_station_disconnected(cmd.mac_only.mac);
             break;
         case RC_CMD_KEEPALIVE_TICK:
-            rc_handle_keepalive_tick(cmd.slot_cmd.slot);
+            rc_handle_keepalive_tick(cmd.ctx);
             break;
         case RC_CMD_WOL_RETRY:
-            rc_handle_wol_retry(cmd.slot_cmd.slot);
+            rc_handle_wol_retry(cmd.ctx);
             break;
         case RC_CMD_STATUS_POLL_ALL:
             rc_handle_status_poll_all();
             break;
         case RC_CMD_PROMOTE:
-            rc_handle_promote(cmd.slot_cmd.slot);
+            rc_handle_promote(cmd.ctx);
             break;
         case RC_CMD_APPLY_CV:
-            rc_handle_apply_cv(cmd.slot_cmd.slot);
+            rc_handle_apply_cv(cmd.ctx);
             break;
         case RC_CMD_SYNC_TIME_ALL:
             rc_handle_sync_time_all();
@@ -163,6 +180,15 @@ static camera_recording_status_t drv_get_recording_status(void *arg)
     return ctx->recording_status;
 }
 
+/* Non-blocking cache read — invoked with the cam_core lock held.  Populated
+ * only for cameras passing gopro_model_supports_http_status(); every other RC
+ * camera leaves the cache at its unknown encoding, which is what cam_core then
+ * reports.  See docs/design/gopro-http-status.md. */
+static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
+{
+    rc_get_telemetry((gopro_wifi_rc_ctx_t *)arg, out);
+}
+
 static void drv_teardown(void *arg)
 {
     gopro_wifi_rc_ctx_t *ctx = (gopro_wifi_rc_ctx_t *)arg;
@@ -192,8 +218,7 @@ static esp_err_t drv_sleep(void *arg)
     /* rc_send_sleep blocks for up to RC_HTTP_TIMEOUT_MS on the HTTP GET, so
      * the caller (shutdown_manager_slot_task) must already be running on its
      * own per-slot FreeRTOS task — never on a NimBLE / wifi-event context. */
-    gopro_wifi_rc_ctx_t *ctx = (gopro_wifi_rc_ctx_t *)arg;
-    return rc_send_sleep(ctx->slot);
+    return rc_send_sleep((gopro_wifi_rc_ctx_t *)arg);
 }
 
 /* on_wifi_disconnected is NULL — RC cameras' lifecycle is driven entirely
@@ -203,6 +228,7 @@ static const camera_driver_t k_gopro_rc_driver = {
     .start_recording      = drv_start_recording,
     .stop_recording       = drv_stop_recording,
     .get_recording_status = drv_get_recording_status,
+    .get_telemetry        = drv_get_telemetry,
     .teardown             = drv_teardown,
     .update_slot_index    = drv_update_slot_index,
     .on_wifi_disconnected = NULL,
@@ -221,16 +247,20 @@ static bool model_matches(camera_model_t model)
 
 static void *ctx_create(int slot)
 {
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    /* The MAC is already set in camera_manager by the time ctx_create is called
+     * (camera_manager_set_model fires after register_new sets mac). */
+    camera_slot_info_t info = { 0 };
+    camera_manager_get_slot_info(slot, &info);
+    gopro_wifi_rc_ctx_t *ctx = rc_ctx_for_mac(info.mac);
     memset(ctx, 0, sizeof(*ctx));
+    memcpy(ctx->mac, info.mac, sizeof(ctx->mac));
     ctx->slot             = slot;
     ctx->recording_status = CAMERA_RECORDING_UNKNOWN;
-    /* Copy MAC now — it is already set in camera_manager by the time ctx_create
-     * is called (camera_manager_set_model fires after register_new sets mac). */
-    camera_slot_info_t info;
-    if (camera_manager_get_slot_info(slot, &info) == ESP_OK) {
-        memcpy(ctx->mac, info.mac, sizeof(ctx->mac));
-    }
+    /* memset above already zeroed the telemetry cache, which reads as "0 %, 0
+     * minutes left" — an emergency rather than an absence.  Put the sentinels
+     * back (camera-telemetry.md §5.2).  The memset is also what clears
+     * tele_body_logged, which rc_telemetry_reset deliberately leaves alone. */
+    rc_telemetry_reset(ctx);
     return ctx;
 }
 
@@ -282,9 +312,8 @@ void gopro_wifi_rc_add_camera(const uint8_t mac[6], uint32_t ip)
      * set_model assigns the gopro_wifi_rc driver and calls ctx_create. */
     camera_manager_set_model(slot, CAMERA_MODEL_GOPRO_HERO_LEGACY_RC);
 
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
+    gopro_wifi_rc_ctx_t *ctx = rc_ctx_for_mac(mac);
     ctx->last_ip = ip;
-    memcpy(ctx->mac, mac, 6);
     camera_manager_save_slot(slot);
     /* RC-emulation cameras have no multi-step pairing handshake — the user
      * picks them from the unmanaged-stations list and they're remembered
@@ -356,6 +385,13 @@ void gopro_wifi_rc_init(void)
     ok = xTaskCreatePinnedToCore(rc_udp_rx_task, "gopro_rc_udp_rx",
                                  RC_UDP_RX_TASK_STACK_BYTES / sizeof(StackType_t),
                                  NULL, RC_UDP_RX_TASK_PRIORITY, NULL, 0);
+    configASSERT(ok == pdPASS);
+
+    /* gpControl telemetry poll.  Its own task because rc_http_get blocks and
+     * the work task above also services the keepalive tick (§ http_status.c). */
+    ok = xTaskCreatePinnedToCore(rc_http_status_task, "gopro_rc_http_st",
+                                 RC_HTTP_STATUS_TASK_STACK_BYTES / sizeof(StackType_t),
+                                 NULL, RC_HTTP_STATUS_TASK_PRIORITY, NULL, 0);
     configASSERT(ok == pdPASS);
 
     /* Global 5 s status-poll timer (iterates wifi_ready slots — empty at init). */

@@ -32,11 +32,13 @@ typedef struct {
     uint16_t wifi_ap_password;        /* GP-0003, encryption-required Read */
 } gopro_gatt_handles_t;
 
-/* ---- Per-slot driver context (§15.4) ------------------------------------- */
+/* ---- Per-camera driver context (§15.4) ----------------------------------- */
 
 typedef struct {
     uint16_t             conn_handle;
-    int                  slot;
+    uint8_t              mac[6];   /* the camera this context belongs to */
+    int                  slot;     /* its current slot number; changes when
+                                      cameras are removed or reordered */
     gopro_gatt_handles_t gatt;
     uint16_t             negotiated_mtu;
 
@@ -109,7 +111,7 @@ typedef struct {
      *
      * Written by gopro_status_handle_response() on the NimBLE host task;
      * read by drv_get_telemetry from whichever task is packing a CAN frame
-     * (can_manager's TX timer at 5 Hz) or serving the web UI.  Genuinely
+     * (can_manager's TX timer) or serving the web UI.  Genuinely
      * cross-task, hence _Atomic per field rather than the bare enum write
      * cached_status gets away with.
      *
@@ -125,11 +127,14 @@ typedef struct {
      * ctx_create and drv_teardown — and all three must stay in step.
      */
     _Atomic uint8_t  tele_batt_pct;    /* status 70, or CAMERA_BATT_PCT_UNKNOWN */
+    _Atomic uint8_t  tele_batt_bars;   /* status 2 level, or CAMERA_BATT_BARS_UNKNOWN */
     atomic_bool      tele_charging;    /* status 2 == 4 */
+    atomic_bool      tele_no_battery;  /* status 1 == 0; false if never reported */
     atomic_bool      tele_overheating; /* status 6 */
     atomic_bool      tele_cold;        /* status 85 */
     _Atomic uint8_t  tele_sd_state;    /* camera_sd_state_t from status 33 */
     _Atomic uint16_t tele_rec_min;     /* status 35, or CAMERA_REC_MIN_UNKNOWN */
+    _Atomic uint8_t  tele_gps;         /* camera_gps_state_t from status 68 */
 
     /*
      * Bitmask of which telemetry statuses this camera has ever reported, for
@@ -140,26 +145,106 @@ typedef struct {
      * on it.
      */
     _Atomic uint8_t  tele_seen_mask;
+
+    /*
+     * Link epoch — tags every NimBLE GATT callback this component issues.
+     *
+     * NimBLE has no public "cancel a pending proc" API, and conn handles are
+     * reused aggressively (the same handle comes back on nearly every
+     * reconnect), so a callback issued for a link that has since dropped is
+     * indistinguishable from a live one by conn_handle alone.  Such a
+     * callback used to drive the discovery chain in gatt.c forward against
+     * the *new* link's freshly reset state: it advanced the per-slot
+     * cursors, reached "all CCCDs subscribed (0)" with an empty handle
+     * table, started readiness polling and resumed the background scan
+     * early, and put a second ATT request on a bearer that already had one
+     * outstanding — which the camera answered with "invalid handle", after
+     * which we terminated the link ourselves.  Seen on a Hero9 whose
+     * battery was pulled and reinserted: it cost one extra ~20 s reconnect
+     * cycle.
+     *
+     * Every ble_gattc_* call here passes GOPRO_GATT_TOKEN(ctx) as its
+     * cb_arg instead of ctx, and the callback resolves it through
+     * gopro_gatt_ctx_from_token(), which drops anything whose epoch or
+     * conn_handle no longer matches.  Bumped on disconnect and at the start
+     * of each discovery run.  Same idea as the generation tag in
+     * ble_gatt_write.c and the one in pair_complete.c.
+     */
+    uint32_t link_epoch;
 } gopro_ble_ctx_t;
 
-/* Bits for tele_seen_mask, in status-ID order. */
+/* Bits for tele_seen_mask.  All eight are now in use: widen the mask before
+ * adding another status. */
 #define GOPRO_TELE_SEEN_BARS        0x01u
 #define GOPRO_TELE_SEEN_OVERHEAT    0x02u
 #define GOPRO_TELE_SEEN_SD          0x04u
 #define GOPRO_TELE_SEEN_REMAINING   0x08u
 #define GOPRO_TELE_SEEN_BATT_PCT    0x10u
 #define GOPRO_TELE_SEEN_COLD        0x20u
+#define GOPRO_TELE_SEEN_PRESENT     0x40u
+#define GOPRO_TELE_SEEN_GPS         0x80u
 
 /* Sentinel for "no connection" */
 #define GOPRO_CONN_NONE  BLE_HS_CONN_HANDLE_NONE
 
+/* ---- GATT callback token (see link_epoch above) -------------------------- */
+
+/*
+ * A NimBLE callback carries one void* of context, so pack (index, epoch) into
+ * it rather than handing out the context pointer itself.  4 bits of index
+ * covers CAMERA_MAX_SLOTS many times over; the rest is the epoch.
+ *
+ * The s_ctx[] index, not ctx->slot: slot numbers are rewritten under us when
+ * cam_core compacts or reorders its slots, and a token naming a renumbered
+ * slot would resolve to a different camera's context.  gopro_ctx_index()
+ * returns -1 for a pointer outside the table, which packs as 0x0F and
+ * resolves back to NULL — i.e. the callback is dropped, which is the safe
+ * direction.
+ */
+#define GOPRO_GATT_TOKEN(ctx) \
+    ((void *)(uintptr_t)(((uint32_t)(ctx)->link_epoch << 4) | \
+                         ((uint32_t)gopro_ctx_index(ctx) & 0x0Fu)))
+
+/*
+ * Resolve a cb_arg token back to its context, or NULL when the callback
+ * belongs to a link that has since gone away.  conn_handle is the one NimBLE
+ * handed the callback.  Implemented in gatt.c.
+ */
+gopro_ble_ctx_t *gopro_gatt_ctx_from_token(uint16_t conn_handle, void *token);
+
+/*
+ * True when a callback status means the bearer itself is gone, so continuing
+ * a callback chain would only queue requests this link cannot carry — and,
+ * worse, could leave one pending for the next link to transmit.  Callers
+ * abandon the chain; the GAP disconnect handler right behind it does the
+ * teardown.
+ */
+static inline bool gopro_gatt_link_is_gone(int status)
+{
+    return status == BLE_HS_ENOTCONN || status == BLE_HS_ETIMEOUT;
+}
+
 /* ---- Context management (driver.c) --------------------------------------- */
 
-/* Returns ctx for slot, or NULL if slot is out of range / uninitialized. */
-gopro_ble_ctx_t *gopro_ctx_by_slot(int slot);
+/*
+ * Returns the context of the camera with this MAC, giving it an unused one if
+ * it has none yet.  A camera keeps the same context until it is removed.
+ * Returns NULL if other cameras are using them all.  There is deliberately no
+ * lookup by slot number: slots are renumbered, contexts are not.
+ */
+gopro_ble_ctx_t *gopro_ctx_for_mac(const uint8_t mac[6]);
 
 /* Returns ctx whose conn_handle matches, or NULL. */
 gopro_ble_ctx_t *gopro_ctx_by_conn(uint16_t conn_handle);
+
+/*
+ * Position of ctx in the driver's context table, and the reverse lookup.
+ * Stable across slot renumbering, unlike ctx->slot — see GOPRO_GATT_TOKEN.
+ * gopro_ctx_index returns -1 for a pointer that is not in the table;
+ * gopro_ctx_by_index returns NULL for an out-of-range index.
+ */
+int              gopro_ctx_index(const gopro_ble_ctx_t *ctx);
+gopro_ble_ctx_t *gopro_ctx_by_index(int idx);
 
 /*
  * Look up the advertised name captured during discovery for a given MAC.

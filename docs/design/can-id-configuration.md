@@ -3,10 +3,28 @@
 **Status:** Implemented (firmware + web UI) — on branch `feature/expose_canbus_settings`
 **Date:** 2026-05-27
 
-Cross-session reference for making the four CAN frame identifiers user-configurable
+Cross-session reference for making the CAN frame identifiers user-configurable
 from the web UI, alongside their standard-vs-extended (IDE) type. Companion to
 [`camera-manager.md`](camera-manager.md) §14, [`shutdown.md`](shutdown.md), and
 [`web-ui.md`](web-ui.md).
+
+> **The channel set has changed since this was written.** It describes
+> four channels, `cam_status` (`0x601`, TX) among them.
+> [`camera-telemetry.md`](camera-telemetry.md) §6.2 added a fifth,
+> `cam_telemetry_base` (`0x610`, TX), which owns a *block* of ids rather than
+> one; §6.6 then **removed `cam_status` entirely**, byte 3 of every telemetry
+> frame having carried the same value.
+> [`can-channel-states.md`](can-channel-states.md) §6 then put `0x601` back to
+> use for the controller's own status, `controller_status`. The live set is
+> **`logging_cmd` (RX, `0x600`), `controller_status` (TX, `0x601`),
+> `gps_utc` (RX, `0x602`), `shutdown_req` (RX, `0x603`),
+> `cam_telemetry_base` (TX, `0x610`-`0x613`)**. `controller_status` reuses the
+> old `ch_status` key, so a controller whose `0x601` was moved keeps its
+> address. Mentions of `cam_status` and of "four channels"
+> below are left as written, because the mechanism they describe — packed NVS
+> keys, merged validation, apply-on-reboot — is unchanged and still correct.
+> [`can_manager/README.md`](../../components/can_manager/README.md) is the
+> current protocol table.
 
 ### What shipped vs. what's in §8 below
 
@@ -44,7 +62,8 @@ notable deviation:
   doesn't want shutdown-over-CAN, they ignore the frame on the RaceCapture side.
 - Changing payload formats, DLC, or TX rate. Still 1 byte for `isLogging`,
   4 bytes for camera status, 8 bytes LE for UTC, 1 byte for shutdown request;
-  still 5 Hz TX for camera status.
+  still 5 Hz TX for camera status. (The TX rate did later change — 1 Hz, for
+  the telemetry block that replaced camera status: `camera-telemetry.md` §6.8.)
 - Multi-frame protocols (ISO-TP, J1939 PGN). The four IDs are independent
   single-frame messages; nothing here changes that.
 - Configurable bitrate UI changes — bitrate already has its own row in the
@@ -157,7 +176,7 @@ static can_channel_t s_channels[CAN_CH_COUNT];
 |---|---|---|---|---|---|
 | `bitrate` (existing) | `u32` | — | — | bps | 1000000 |
 | `ch_logging` | `u32` | IDE flag | reserved 0 | id | `0x00000600` |
-| `ch_status` | `u32` | IDE flag | reserved 0 | id | `0x00000601` |
+| `ch_status` | `u32` | IDE flag | reserved 0 | id | `0x00000601` — now the controller status channel, see the banner above |
 | `ch_utc` | `u32` | IDE flag | reserved 0 | id | `0x00000602` |
 | `ch_shut` | `u32` | IDE flag | reserved 0 | id | `0x00000603` |
 
@@ -178,7 +197,6 @@ on the next legitimate POST).
   "bitrate_bps": 1000000,
   "channels": {
     "logging_cmd":  { "ide": "std", "id": 1536 },
-    "cam_status":   { "ide": "std", "id": 1537 },
     "gps_utc":      { "ide": "std", "id": 1538 },
     "shutdown_req": { "ide": "std", "id": 1539 }
   }
@@ -232,7 +250,6 @@ defaults). Used by the settings modal on open and by external tooling.
   "bitrate_bps": 1000000,
   "channels": {
     "logging_cmd":  { "ide": "std", "id": 1536 },
-    "cam_status":   { "ide": "std", "id": 1537 },
     "gps_utc":      { "ide": "std", "id": 1538 },
     "shutdown_req": { "ide": "std", "id": 1539 }
   }
@@ -279,9 +296,9 @@ the existing baud-rate row, each laid out the same way as other settings rows
 │  CAN Baud Rate              [ 1 Mbps        ▾ ]         │
 │                                                         │
 │  Logging Command (RX)       [ Standard ▾ ] [ 0x600 ]    │
-│  Camera Status (TX)         [ Standard ▾ ] [ 0x601 ]    │
 │  GPS UTC (RX)               [ Standard ▾ ] [ 0x602 ]    │
 │  Shutdown Request (RX)      [ Standard ▾ ] [ 0x603 ]    │
+│  Camera Telemetry Base (TX) [ Standard ▾ ] [ 0x610 ]    │
 │                                                         │
 │  Reboot to apply new CAN settings.                      │
 │                                                         │
@@ -354,7 +371,7 @@ place. This slice just establishes the storage.
   }
   ```
   where `dispatch_table` is a static array of the existing three handlers
-  (logging / utc / shutdown) plus `NULL` for the TX-only `cam_status` slot.
+  (logging / utc / shutdown) plus `NULL` for the TX-only slot.
 - `tx_timer_cb` reads `s_channels[CAN_CH_CAM_STATUS]` and sets
   `frame.header.id` and `frame.header.ide` accordingly.
 - Delete the `CAN_ID_*` macros.
@@ -423,10 +440,10 @@ RaceCapture loopback is enough for v1.
 
 | Case | Behaviour |
 |---|---|
-| First boot, no NVS values | All four channels fall back to defaults; `cam_status` TX starts on `0x601` immediately. |
+| First boot, no NVS values | All channels fall back to defaults; TX starts on the default telemetry base immediately. |
 | NVS value with reserved bits 30–29 non-zero | Treated as missing; defaults used; first legitimate POST overwrites. Log a warning. |
 | POST body sets one channel to an ID another channel already holds | 400 with the collision message; nothing persisted. |
-| POST body sets `cam_status` to extended | Persists; on next boot, `tx_timer_cb` sends with `ide=1`. |
+| POST body sets a TX channel to extended | Persists; on next boot, `tx_timer_cb` sends with `ide=1`. |
 | POST body during `SHUTTING_DOWN` | 503 (existing `reject_if_shutting_down` gate). |
 | User changes a setting and never reboots | The on-bus behaviour is unchanged for this boot session; the next reboot picks it up. Reboot hint stays visible. |
 | User changes a setting then resets to defaults | Reset POST clears all four to defaults; reboot hint stays visible until reboot. |
@@ -444,5 +461,7 @@ operator demand surfaces:
 - Hot-swap apply (would need an RX-task quiesce + atomic swap of `s_channels`
   + dispatch-table rebuild).
 - Per-channel enable/disable.
-- Configurable TX rate for `cam_status`.
+- ~~Configurable TX rate for `cam_status`.~~ The frame is gone and the
+  telemetry block's rate is now a fixed 1 Hz (`camera-telemetry.md` §6.8);
+  making it configurable is still deferred.
 - Custom payload byte layout.

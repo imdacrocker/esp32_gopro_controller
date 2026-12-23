@@ -36,6 +36,7 @@ REQUIRES: cam_core, bt (ble_addr_t type), nvs_flash, esp_timer, freertos
 | `include/camera_manager_ble.h` | BLE-typed extensions (currently `camera_manager_is_known_ble_addr`). Include only from sites that need NimBLE types. |
 | `camera_manager.c` | Init, NVS load/save, driver registration table, BLE/WiFi state transitions, slot lifecycle (`register_new`, `remove_slot`, `reorder_slots`), and thin delegations of the recording-intent / can-state / sleep / teardown surface to cam_core. |
 | `pair_attempt.c` | Single in-flight pair-attempt state machine + watchdog (wireless-only) |
+| `driver_ctx_pick.c` | **Pure** choice of which context in a driver's table belongs to a camera, by MAC. Host-tested by `tests/host/test_driver_ctx_pick.c` |
 
 The shared, BLE-free pieces — `camera_types.h`, `mismatch.c`, `reorder_validate.c`, the `camera_driver_t` vtable, `camera_can_state_t`, the per-slot `cam_core_slot_t` record, **the recording-intent engine, mismatch poll, broadcast dispatch, CAN-state translation, and the global auto-control flag** — now live in `components/cam_core/` (see [`components/cam_core/include/cam_core.h`](../../../components/cam_core/include/cam_core.h)). See `docs/multi-variant-restructure-plan.md` §4 for the migration plan.
 
@@ -141,7 +142,7 @@ esp_err_t camera_manager_register_driver(
 );
 ```
 
-Register a driver. `matches(model)` is called for each slot to decide ownership. `create_ctx(slot)` allocates a per-slot driver context. `requires_ble` controls `has_disconnected_cameras()`. Returns `ESP_ERR_NO_MEM` if the registration table (4 entries) is full.
+Register a driver. `matches(model)` is called for each slot to decide ownership. `create_ctx(slot)` returns the driver context for the camera in that slot. The camera keeps that context when its slot number changes, so a driver must not use the slot number to find it again (see `driver_ctx_pick.h`). `requires_ble` controls `has_disconnected_cameras()`. Returns `ESP_ERR_NO_MEM` if the registration table (4 entries) is full.
 
 ---
 
@@ -228,7 +229,7 @@ camera_can_state_t camera_manager_get_slot_can_state(int slot);
 
 `get_slot_info` copies all display-relevant state into `camera_slot_info_t` (used by HTTP handlers). `is_recording` is derived inline: `wifi_status == READY && driver->get_recording_status() == ACTIVE`.
 
-`get_slot_can_state` translates slot state to the four `CAMERA_CAN_STATE_*` values used in the CAN `0x601` broadcast. Called by `can_manager` when building the payload.
+`get_slot_can_state` translates slot state to one of the four `CAMERA_CAN_STATE_*` values. Called by `can_manager` when building each per-camera CAN frame (`0x610`-`0x613` by default), where `telemetry_pack_camera()` turns it into the `Status` channel — [`can-channel-states.md`](../../../../docs/design/can-channel-states.md) §2. A camera that is linked but has not yet said whether it is recording counts as disconnected.
 
 ---
 
@@ -255,7 +256,7 @@ esp_err_t camera_manager_remove_slot(int slot);
 
 Stop the mismatch timer, call `driver->teardown()`, erase NVS for the slot, compact the array (slots above shift down by one), update NVS for compacted slots, and notify each driver of its new index via `driver->update_slot_index()`.
 
-**CAN output changes immediately** after compaction — byte positions in the `0x601` frame shift.
+**CAN output changes immediately** after compaction — a camera's telemetry moves to a different id in the `0x610`-`0x613` block.
 
 ---
 

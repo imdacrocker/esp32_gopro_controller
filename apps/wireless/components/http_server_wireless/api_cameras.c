@@ -190,11 +190,12 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
     int count = camera_manager_get_slot_count();
 
     /*
-     * Worst-case row is 459 bytes, measured by running this format string
+     * Worst-case row is 479 bytes, measured by running this format string
      * against maximal arguments (31-char name, 19-char model name, 17-char
      * MAC, "rc_emulation", "needs_repair", "key_rejected", and a telemetry
-     * object of ~160).  CAM_JSON_ROW_MAX leaves ~117 bytes of headroom per
-     * row so the next field or two needs no recount.
+     * object of ~180).  CAM_JSON_ROW_MAX leaves ~97 bytes of headroom per
+     * row so the next field or two needs no recount.  (Was 459 before
+     * `battery_bars`, which costs 20 bytes at its widest.)
      *
      * Derived from CAMERA_MAX_SLOTS rather than a flat constant.  This was
      * 1536, and four cameras carrying telemetry need 1842 — it would have
@@ -246,6 +247,14 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
                      (unsigned)info.telemetry.batt_pct);
         }
 
+        char bars_str[8];
+        if (info.telemetry.batt_bars == CAMERA_BATT_BARS_UNKNOWN) {
+            snprintf(bars_str, sizeof(bars_str), "null");
+        } else {
+            snprintf(bars_str, sizeof(bars_str), "%u",
+                     (unsigned)info.telemetry.batt_bars);
+        }
+
         char mins_str[8];
         if (info.telemetry.rec_min_remaining == CAMERA_REC_MIN_UNKNOWN) {
             snprintf(mins_str, sizeof(mins_str), "null");
@@ -271,6 +280,11 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
             "\"last_bond_fail_time\":%lu,"
             "\"telemetry\":{"
                 "\"battery_pct\":%s,"
+                /* Coarse 0-3 level, reported alongside the percentage rather
+                 * than instead of it.  On a Hero 4 this is the only battery
+                 * level there is; null while charging, because status 2
+                 * reports charging INSTEAD of a level (§4.4). */
+                "\"battery_bars\":%s,"
                 "\"charging\":%s,"
                 "\"overheating\":%s,"
                 "\"overheat_latched\":%s,"
@@ -292,6 +306,7 @@ static esp_err_t handler_paired_cameras(httpd_req_t *req)
             (unsigned)info.bond_failures,
             (unsigned long)info.last_bond_fail_time,
             batt_str,
+            bars_str,
             info.telemetry.charging         ? "true" : "false",
             info.telemetry.overheating      ? "true" : "false",
             info.telemetry.overheat_latched ? "true" : "false",

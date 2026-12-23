@@ -18,6 +18,27 @@ Originated as a user feature request: *"retrieve the charging status, the SD
 space remaining, and the battery level, then add them to a CAN channel for
 consumption by the RaceCapture or anything else on the bus."*
 
+### Later revisions
+
+Changes after the original release, recorded in place rather than rewritten
+away:
+
+- **§6.3 — the frame layout was replaced** by
+  [`can-channel-states.md`](can-channel-states.md), which is now the authority
+  for what is on the bus: five signed channels, with `-1` for "not available"
+  and `-2` for "missing or wrong". The flags byte, the SD byte and the 255 /
+  65535 markers are no longer sent. How the data is read from the cameras (§4,
+  §7), the internal data model (§5) and the web UI (§10) still work as described
+  here.
+- **§6.6 — the `cam_status` frame (`0x601`) was removed.** Byte 3 of every
+  telemetry frame already carried the same value from the same source, so it
+  was pure duplication. `0x601` has since been given to the controller's own
+  status frame ([`can-channel-states.md`](can-channel-states.md) §6).
+- **§6.8 — the TX cadence dropped from 5 Hz to 1 Hz.** The channel is
+  informational, nothing downstream needs its samples aligned, and the BLE
+  source only refreshes every 5 s. The latency that matters is on the RX
+  side (`0x600` → shutter) and is untouched by this.
+
 ### What shipped vs. what's in §11 below
 
 §11.1 through §11.7 were implemented in order, one commit each, and the data
@@ -114,10 +135,18 @@ from the thermal additions. Only the framing and channel configuration moved.
 
 ### Non-goals (v1)
 
-- **Non-BLE transports.** RC-emulation (Hero 4 and older, UDP) has no
-  equivalent status query implemented, and the wired/USB variant doesn't call
-  `can_manager_init()` at all. Both report "unknown" and are explicitly out of
-  scope. See §13 for why the wired variant is nearly free to add later.
+- ~~**Non-BLE transports.**~~ **Superseded.** RC-emulation was listed here on
+  the premise that Hero 4 exposes only battery and clock, over an unimplemented
+  UDP opcode. That premise was wrong: a Hero 4 serves the same
+  `/gp/gpControl/status` endpoint this project already drives for
+  `setup/date_time`, carrying battery, SD state, recordable minutes and a
+  thermal flag. Hero 4 Black/Silver now feed this pipeline — see
+  [`gopro-http-status.md`](gopro-http-status.md). The **wired/USB variant** is
+  still out of scope: `gopro_usb` implements no `get_telemetry` and the wired
+  app doesn't call `can_manager_init()` at all. See §13.
+- **Hero 3-class and Hero 2.** Not deferred — impossible. No `/gp/gpControl`
+  endpoint and no STA-side HTTP server at all
+  ([`gopro-http-status.md`](gopro-http-status.md) §4).
 - **Raw SD space in bytes or gigabytes.** Status 54 (`SD_CARD_REMAINING`) is
   available and an earlier revision carried it. Superseded by remaining
   minutes per the scope decisions. Deferred to §13 if a consumer ever wants
@@ -148,28 +177,28 @@ from the thermal additions. Only the framing and channel configuration moved.
 
 | Topic | Decision |
 |---|---|
-| Transport | BLE-control GoPro models only (`gopro_model_uses_ble_control`) |
+| Transport | BLE-control models (`gopro_model_uses_ble_control`), plus Hero 4-class over gpControl HTTP (`gopro_model_supports_http_status` — [`gopro-http-status.md`](gopro-http-status.md)) |
 | Acquisition | Extra status IDs appended to the existing 5 s `GetStatusValue` (`0x13`) poll in [`status.c`](../../apps/wireless/components/gopro/open_gopro_ble/status.c) — no new request, no new timer |
-| Status IDs polled | 2, 6, 33, 35, 70, 85 (plus existing 10) |
-| Battery level source | Status 70 (`INTERNAL_BATTERY_PERCENTAGE`), 0–100 |
+| Status IDs polled | 2, 6, 33, 35, 70, 85 (plus existing 10). 1 (battery present) and 68 (GPS lock) added later (§4.1) |
+| Battery level source | Status 70 (`INTERNAL_BATTERY_PERCENTAGE`), 0–100; plus status 2's 0–3 bar level in `batt_bars` (§4.4) |
 | Charging source | Status 2 (`INTERNAL_BATTERY_BARS`) `== 4`, and nothing else (§4.4) |
 | Thermal source | Status 6 (`OVERHEATING`) and 85 (`COLD`), both bool. No numeric temperature exists (§4.5) |
 | Remaining-time source | Status 35 (`REMAINING_VIDEO_TIME`), 4-byte big-endian, seconds |
 | SD health source | Status 33 (`PRIMARY_STORAGE`) enum |
-| **Frame layout** | **One 8-byte frame per camera**, identical layout in each (§6.3) |
+| **Frame layout** | **One 8-byte frame per camera**, identical layout in each. Current layout: [`can-channel-states.md`](can-channel-states.md) §1 |
 | **Channel config** | **One configurable base ID.** Camera *N* transmits on `base + (N−1)` (§6.2) |
 | Base default | `0x610` std → block `0x610`–`0x613` at four cameras |
-| TX rate | 5 Hz, same `tx_timer_cb` as `cam_status` — 1 + `CAMERA_MAX_SLOTS` frames per tick |
-| Unconfigured slots | Frame still transmitted, all-unknown. Presence is constant (§6.5) |
+| TX rate | **1 Hz** per frame, one frame every 200 ms. Was 5 Hz alongside `cam_status`; see §6.8 |
+| Unconfigured slots | Frame still transmitted, `-1` in every channel. Presence is constant (§6.5) |
 | Multi-byte CAN fields | **Little-endian**, matching the existing `gps_utc` frame |
-| Unknown sentinels | `0xFF` (battery %), `0xFFFF` (minutes), `0` (SD state), bit clear (flags) |
-| Remaining-time units | uint16 **whole minutes** (1 min resolution, ~45 day range) |
+| Unknown sentinels | Internal only: `0xFF` (battery %), `0xFFFF` (minutes), `0` (SD state). On the bus, unknown is `-1` |
+| Remaining-time units | **Whole minutes**, up to 32767 (about 22 days) |
 | Overheat latch | Sticky, held through disconnect, lives on `cam_core_slot_t` (§5.3) |
-| Recording state | Duplicated into each per-camera frame; `0x601` kept unchanged (§6.6) |
+| Recording state | `Status`, byte 0 of each per-camera frame. **Sole carrier** — `cam_status` (`0x601`) removed (§6.6) |
 | Driver surface | **Nullable** `get_telemetry` entry on `camera_driver_t`; `NULL` → cam_core synthesises all-unknown |
 | Concurrency | Per-field `_Atomic` scalars on the slot context. **No new mutex** |
 | Apply timing | On reboot, inherited from the existing channel model |
-| Shutdown behaviour | All telemetry frames go silent at `SHUTDOWN_STATE_COMPLETE`, exactly like `cam_status` |
+| Shutdown behaviour | All frames carry a three-round all-off burst at `SHUTDOWN_STATE_COMPLETE`, then go silent (shutdown.md §6.3) |
 | Web UI | Camera-card battery/time/thermal display ships in the same release (§10.2) |
 
 ---
@@ -208,12 +237,11 @@ from the thermal additions. Only the framing and channel configuration moved.
                    │
                    ▼
 ┌──────────────────────────────────────────────┐
-│ can_manager  tx_timer_cb  (5 Hz)             │
-│   frame 0:  cam_status      (existing 0x601) │
-│   frame 1:  base + 0   cam 1                 │
-│   frame 2:  base + 1   cam 2                 │
-│   frame 3:  base + 2   cam 3                 │
-│   frame 4:  base + 3   cam 4                 │
+│ can_manager  tx_timer_cb  (1 Hz, §6.8)        │
+│   frame 0:  base + 0   cam 1                 │
+│   frame 1:  base + 1   cam 2                 │
+│   frame 2:  base + 2   cam 3                 │
+│   frame 3:  base + 3   cam 4                 │
 │   packing via telemetry_pack.c (pure logic)  │
 └──────────────────┬───────────────────────────┘
                    ▼
@@ -249,16 +277,22 @@ source is the authoritative reference for this work.
 
 | ID | Hex | Name | Width | Meaning |
 |---|---|---|---|---|
+| 1 | `0x01` | `BATTERY_PRESENT` | 1 B | bool — *added later*, for "no battery" |
 | 2 | `0x02` | `INTERNAL_BATTERY_BARS` | 1 B | 0–3 bars, **4 = CHARGING**. Read *only* for the charging bit (§4.4) |
 | 6 | `0x06` | `OVERHEATING` | 1 B | bool — camera is overheating (§4.5) |
 | 33 | `0x21` | `PRIMARY_STORAGE` | 1 B | SD health enum, see §4.3 |
 | 35 | `0x23` | `REMAINING_VIDEO_TIME` | 4 B BE | seconds recordable at current settings |
+| 68 | `0x44` | `GPS_LOCK` | 1 B | bool — *added later* |
 | 70 | `0x46` | `INTERNAL_BATTERY_PERCENTAGE` | 1 B | 0–100 |
 | 85 | `0x55` | `COLD` | 1 B | bool — camera is too cold (§4.5) |
 | 10 | `0x0A` | `ENCODING` | 1 B | *existing* — recording flag |
 
-Six added IDs. Statuses 1 (`BATTERY_PRESENT`), 54 (`SD_CARD_REMAINING`) and
-115 (`USB_CONNECTED`) were considered and dropped — see §1.
+Six added IDs at first, and two more since. Statuses 54 (`SD_CARD_REMAINING`)
+and 115 (`USB_CONNECTED`) were considered and dropped — see §1. Status 1 was
+dropped too, then added together with 68 for the new frame. Tested on
+2026-12-22: Hero 7 and Hero 9 report a missing battery correctly, and a Hero 10
+Bones always claims to have one
+([`can-channel-states.md`](can-channel-states.md) §2).
 
 Multi-byte status values are **big-endian** on the BLE wire. Status 35 is
 `Int32ub`, needing a four-byte big-endian assemble rather than a byte copy,
@@ -322,6 +356,20 @@ charging = (status_2 == 4)      /* InternalBatteryBars.CHARGING */
 the camera telling us it is charging. Note that when it reads 4 you lose the
 bars *level* — which is exactly why the level comes from status 70 and the two
 are kept as independent reads. Status 70 is unaffected by charging state.
+
+**Revised: the bar level is now carried too, in `batt_bars`.** This section
+originally had the parser discard it, on the grounds that status 70 is strictly
+better. That holds wherever status 70 exists — but it does not exist on a
+Hero 4, which reports status 2 and nothing else, so discarding the level there
+would mean reporting no battery at all. `batt_bars` gives it somewhere honest
+to go (frame byte 6), and both transports now fill both fields so the frame and
+the UI stay transport-agnostic.
+
+The consequence of the paragraph above is unchanged and is now a documented
+property of that field: **a charging camera reports no bar level**, so
+`batt_bars` reads its sentinel whenever `charging` is set. Deriving a level
+there would mean inventing one. See
+[`gopro-http-status.md`](gopro-http-status.md) §6.
 
 Status 115 (`USB_CONNECTED`) is **not polled**. An earlier revision ORed it
 into the charging bit to mean "externally powered and/or charging"; the
@@ -464,11 +512,12 @@ alongside `camera_recording_status_t`, so it stays free of ESP-IDF headers and
 can be used by host-side tests (`camera-manager.md` §23.2).
 
 ```c
-/* ---- Per-camera telemetry (camera-telemetry.md §5) ---- */
+/* ---- Per-camera telemetry (camera-telemetry.md §5) ----
+ * As first shipped.  batt_bars, no_battery and gps were added later. */
 
 #define CAMERA_BATT_PCT_UNKNOWN  0xFFu
 #define CAMERA_REC_MIN_UNKNOWN   0xFFFFu
-#define CAMERA_REC_MIN_MAX       0xFFFEu   /* clamp; 0xFFFF reserved */
+#define CAMERA_REC_MIN_MAX       0x7FFFu   /* clamp; the bus value is signed */
 
 typedef enum {
     CAMERA_SD_UNKNOWN      = 0,
@@ -535,6 +584,17 @@ reads as a genuine emergency. The sentinels let RaceCapture mask the channel
 instead. `batt_pct` of `0xFF` is unambiguous because the camera's own range
 is 0–100.
 
+One deliberate exception, at the packer and nowhere else: where a camera
+reports no percentage at all but does report a bar level — a Hero 4 — the
+frame carries a percentage derived from the bars, in steps of a third
+([`gopro-http-status.md`](gopro-http-status.md) §6.2). The struct field, and
+the `battery_pct` the web API serves from it, stay at the sentinel.
+
+Such a camera reports charging *instead of* a level (§4.4), so there is
+nothing to derive while it is plugged in. `BattPct` is then `-1` and `Battery`
+says "charging". (Until the layout was replaced, the percentage byte carried a
+special value of 101 for this.)
+
 The bools have no unknown state, and don't need one: when the camera is
 unreachable `batt_pct` is already `0xFF`, which is the field a consumer gates
 on. A stray `charging = 0` beside it carries no additional claim. Spending a
@@ -574,8 +634,13 @@ Semantics:
 
 So the latch means *"overheating has been seen and has not since been
 contradicted by the camera itself."* A camera that cooks itself and vanishes
-keeps `overheat_latched = 1` on the wire until it comes back and says
-otherwise — which is precisely the log trace that explains the stop.
+keeps `Battery` at 5 on the wire until it comes back and says otherwise —
+which is precisely the log trace that explains the stop.
+
+**"Clean report" needs the camera to have answered.** Right after a reconnect
+the driver's cache holds defaults, not news, so `overheating == 0` clears the
+latch only once the camera's recording state is known. Without that, the latch
+would be wiped before the camera had said anything.
 
 **Where the update happens.** `cam_core_get_telemetry` reads the driver's live
 values and folds the observed `overheating` into the slot's latch inside the
@@ -598,16 +663,17 @@ with one more bool and one more bit.
 ### 5.4 Scaling `REMAINING_VIDEO_TIME`
 
 ```
-rec_min_remaining = clamp(camera_seconds / 60, 0, 0xFFFE)
+rec_min_remaining = clamp(camera_seconds / 60, 0, 0x7FFF)
 ```
 
-- uint16 whole minutes gives a 0–65534 min (~45 day) range at 1 minute
-  resolution. Far more headroom than any real card and preset combination
-  needs, and 1 minute is the right granularity for a dash readout.
+- Whole minutes up to 32767 is about 22 days. Far more headroom than any real
+  card and preset combination needs, and 1 minute is the right granularity for a
+  dash readout.
 - Integer division truncates, so 119 s reports 1 minute. Truncating is the
   correct direction for a "how much is left" figure — it never overstates.
-- Clamp to `0xFFFE`, not `0xFFFF`, so an implausibly large figure can never
-  be mistaken for "unknown".
+- Clamp to `0x7FFF`, because the bus value is signed: anything larger would
+  read as negative, and so as "not available" or "card error". (It was `0xFFFE`
+  while the field was unsigned.)
 - A camera reporting under 60 s left reports 0 minutes, which is correct and
   distinct from unknown. Pair it with `sd_state` for the reason why.
 
@@ -658,11 +724,15 @@ configuration for cameras 1–4 keeps working untouched if 5–8 ever appear.
 **What it costs.** Three things, stated plainly:
 
 - **More frames on the wire.** Five per tick instead of three at four
-  cameras. See §6.5.
-- **Two conventions in one device.** `cam_status` stays field-major because it
-  is shipped and already mapped in the field; the telemetry frames are
-  camera-major. That is a genuine wart, and naming it is better than
-  pretending the device is uniform.
+  cameras. See §6.5. ~~Superseded by §6.6 and §6.8:~~ `cam_status` was
+  later removed and the cadence dropped to 1 Hz, so it is now four frames
+  per second rather than twenty-five.
+- ~~**Two conventions in one device.**~~ **Resolved.** This originally read:
+  "`cam_status` stays field-major because it is shipped and already mapped
+  in the field; the telemetry frames are camera-major. That is a genuine
+  wart, and naming it is better than pretending the device is uniform."
+  §6.6 removed `cam_status`, so the device is now uniformly camera-major
+  and the wart is gone.
 - **A range of identifiers instead of two scalars**, which complicates
   collision validation (§6.4).
 
@@ -703,37 +773,34 @@ UI helps with by displaying the computed range (§10.1).
 
 ### 6.3 Per-camera frame — `base + (N−1)`, DLC 8
 
-Identical layout for every camera. This table expressed as RaceCapture channel
-mappings — offsets, widths, multipliers, enum values — is in
-[`racecapture-can-mapping.md`](../racecapture-can-mapping.md).
+**The layout this section defined has been replaced.** The current one, with
+what every value means, is in [`can-channel-states.md`](can-channel-states.md)
+§1–§2, and as RaceCapture settings in
+[`racecapture-can-mapping.md`](../racecapture-can-mapping.md):
 
-| Byte | Field | Encoding |
+| Byte | Field | Encoding, signed |
 |---|---|---|
-| 0 | Battery % | 0–100, `0xFF` = unknown |
+| 0 | `Status` | -2 disconnected · -1 no camera · 1 idle · 2 recording |
+| 1 | `Battery` | -2 no battery · -1 not available · 0–3 bars · 4 charging · 5 overheating |
+| 2 | `BattPct` | -1 not available · 0–100 |
+| 3–4 | `Time` | int16 **little-endian**: -2 card error · -1 not available · 0 full · minutes |
+| 5 | `GPS` | -1 not available · 0 no lock · 1 locked |
+| 6–7 | Unused | zero |
+
+<details>
+<summary>The original layout, sent up to v1.4.0</summary>
+
+| Byte | Field | Encoding, unsigned |
+|---|---|---|
+| 0 | Battery % | 0–100, `101` = charging and this camera reports no percentage, `0xFF` = unknown |
 | 1 | Flags | bit0 charging · bit1 overheating · bit2 cold · bit3 overheat latched · bits 4–7 reserved |
 | 2 | SD state | `camera_sd_state_t`, 0–6 (§5.1) |
-| 3 | Recording state | `CAMERA_CAN_STATE_*`, 0–3 (§6.6) |
-| 4–5 | Minutes remaining | uint16 **little-endian**, `0xFFFF` = unknown |
-| 6–7 | Reserved | zero |
+| 3 | Recording state | `CAMERA_CAN_STATE_*`, 0–3 |
+| 4–5 | Minutes remaining | uint16 little-endian, `0xFFFF` = unknown |
+| 6 | Battery bars | 0–3, `0xFF` = unknown, also while charging |
+| 7 | Reserved | zero |
 
-Flag bits in detail:
-
-```
-bit 0   charging           camera reports bars == 4            (§4.4)
-bit 1   overheating        status 6, live                      (§4.5)
-bit 2   cold               status 85, live                     (§4.5)
-bit 3   overheat latched   sticky, survives disconnect         (§5.3)
-bit 4-7 reserved           zero
-```
-
-Byte 2 gets a whole byte for the SD enum rather than the nibble the
-field-major layout forced, so there is no nibble extraction on the consumer
-side and the enum has room to grow past 6.
-
-**Growth room: two full bytes plus five flag bits per camera.** That is what
-"not sure how much we will add" needs. Candidates that would fit without any
-channel-configuration change: SD capacity, remaining photos, GPS lock, active
-preset ID, zoom level, a numeric temperature if GoPro ever exposes one.
+</details>
 
 ### 6.4 Validation of a base ID
 
@@ -757,73 +824,145 @@ one that would put malformed identifiers on a vehicle bus.
 
 ### 6.5 Bus load, TX queue and unconfigured slots
 
-At four cameras the timer sends **five frames per tick**: `cam_status` plus
-four telemetry frames.
+At four cameras the controller sends **five frames a second**: its own one-byte
+status and one frame per camera. They go out 200 ms apart, one per timer tick,
+because RaceCapture's Lua receive queue holds only five frames
+([`can-channel-states.md`](can-channel-states.md) §6). The table below was
+worked out for the four camera frames sent together, and the status frame adds
+less than a quarter to it.
 
-| Bitrate | Five 8-byte std frames | Share of a 200 ms tick |
-|---|---|---|
-| 1 Mbps (default) | ~0.55 ms | ~0.3 % |
-| 250 kbps | ~2.6 ms | ~1.3 % |
-| 50 kbps (slowest supported) | ~13 ms | ~6.5 % |
+| Bitrate | Four 8-byte std frames | Share of a 1 s tick | (was: five frames / 200 ms tick) |
+|---|---|---|---|
+| 1 Mbps (default) | ~0.44 ms | ~0.04 % | ~0.3 % |
+| 250 kbps | ~2.1 ms | ~0.21 % | ~1.3 % |
+| 50 kbps (slowest supported) | ~10.5 ms | ~1.05 % | ~6.5 % |
 
-Comfortable everywhere, including the slowest supported bitrate.
+Comfortable everywhere, and now with an order of magnitude in hand at the
+slowest supported bitrate.
 
-**`CAN_TX_QUEUE_DEPTH` is 8**
-([`can_manager.c:34`](../../components/can_manager/can_manager.c)). Five
-frames per tick fits with margin. **At eight cameras it would be nine frames
-per tick and would not fit** — so raising that constant is a prerequisite for
-any camera-count increase, and is noted in §6.6 rather than done speculatively
-now.
+**`CAN_TX_QUEUE_DEPTH` is 16**
+([`can_manager.c`](../../components/can_manager/can_manager.c)) — it was
+raised from 8 when this block landed, which an earlier revision of this
+section failed to record and then cited as a prerequisite for raising the
+camera count. It is not: a tick queues a single frame, however many cameras
+there are.
 
 **Unconfigured slots still transmit**, carrying all-unknown. The alternative —
 skipping empty slots — was rejected because a consumer that sees a CAN ID
 appear and disappear has to distinguish "no camera configured" from "bus
-fault", whereas a constantly-present frame full of `0xFF` says exactly one
-thing. It also keeps frame count per tick constant, which makes the queue-depth
-arithmetic above a fixed number rather than a function of operator
-configuration. Sparse transmission is noted as a deferred option in §13 for a
+fault", whereas a constantly-present frame full of `-1` says exactly one
+thing. It also keeps the number of frames per second constant rather than a
+function of operator configuration. Sparse transmission is noted as a deferred option in §13 for a
 future high-count, low-bitrate setup.
 
-### 6.6 Relationship to `cam_status` (`0x601`)
+### 6.6 `cam_status` (`0x601`) — removed
 
-`cam_status` is **unchanged**: still four bytes, one `CAMERA_CAN_STATE_*` per
-slot, still at `0x601` by default. Existing RaceCapture configurations keep
-working with no edit.
+> **Since then:** `0x601` is in use again, for a different purpose. It carries
+> the controller's own one-byte status, so that a script can tell when the
+> controller has gone quiet ([`can-channel-states.md`](can-channel-states.md)
+> §6). Recording state is now byte 0 of each camera frame, not byte 3. The rest
+> of this section is the record of why the old frame was removed.
 
-Byte 3 of each telemetry frame duplicates that slot's value. This is
-deliberate, for two reasons:
+**This section originally kept `cam_status` and justified duplicating recording
+state into byte 3. The frame has since been removed and byte 3 is now its sole
+carrier.** What follows is the revised reasoning; the original text is quoted
+below it, because the argument that changed is worth keeping on the record.
 
-1. **Diagnosis** (§4.5). A log reader seeing a camera stop wants the cause in
-   the same frame at the same timestamp, not correlated across two CAN IDs
-   with different sample instants.
-2. **Expansion.** `cam_status` is four bytes and already deployed, so it can
-   never represent cameras 5–8 without a breaking change to a frame other
-   people have mapped. Carrying recording state per-camera means the
-   expansion path never has to touch it.
+`0x601` carried exactly one thing — one `CAMERA_CAN_STATE_*` per slot in bytes
+0–3 — and byte 3 of each telemetry frame already carried the same value, from
+the same `cam_core_get_can_state()`, at the same cadence, with the same all-off
+behaviour at shutdown. It was pure duplication, so removing it costs no
+information at all.
 
-The duplication cannot drift: both values come from the same
-`cam_core_get_can_state()` call in the same loop iteration (§9.3).
+**What was actually given up**, stated plainly:
 
-**What a camera-count increase would actually require**, so the scope of this
-design's "don't block it" promise is clear:
+- **The single-frame snapshot.** `0x601` put all four slots in one frame: one
+  arbitration, one timestamp, delivered atomically. Four frames are four
+  independent arbitrations. This is worth nothing to the consumers that exist:
+  RaceCapture holds each CAN channel at its own last received value and samples
+  on its own clock, so it never saw those four bytes as one instant anyway.
+  **Nothing downstream requires these samples to line up** — the whole channel
+  is an at-a-glance check that a camera is connected, charging and has card
+  space.
+- **Nothing else.** Frame-loss granularity in fact improves: a dropped `0x601`
+  cost all four slots for a tick; a dropped telemetry frame costs one camera's.
+
+**What removing it bought:**
+
+1. **One convention, not two.** `cam_status` was the only field-major frame on
+   the device, and §6.1 named that split as a genuine wart it was accepting.
+   It is now gone.
+2. **The expansion path never touches a deployed frame.** Four bytes cannot
+   represent cameras 5–8. With recording state carried per camera, raising
+   `CAMERA_MAX_SLOTS` adds frames and changes no existing layout.
+3. **A settings row, an NVS key (`ch_status`), a JSON key, an enum member, a
+   validation entry and a UI row**, in both app variants.
+4. **A false claim in the code comments.** The original text below asserted the
+   duplication could not drift because both values came from one
+   `cam_core_get_can_state()` call. They did not — `tx_timer_cb` called it once
+   per loop, in two separate loops. Microseconds apart and so never observed,
+   but the invariant as stated was not the one the code had.
+
+**Why `0x601` was left unassigned rather than reused.** Closing the gap (UTC to
+`0x601`, shutdown to `0x602`) buys tidiness and costs every already-mapped bus
+configuration an edit. A hole in an id map is free; a renumber is not. `0x601`
+now joins `0x604`–`0x60F` as spare space for a future scalar channel.
+
+**Arbitration priority was considered and declined as a reason to move the
+telemetry base.** Recording state moved from `0x601` to `0x610`–`0x613`, so it
+now arbitrates behind everything else the device touches. At four frames per
+second that is unmeasurable, and the controller's only latency-sensitive path
+is RX (§6.8). If this device ever shares a loaded 50 kbps bus with a real ECU
+network, moving the base to `0x604` would restore the priority and still leave
+`0x608`–`0x60F` free — noted here so the option is on the record, not because
+it is needed.
+
+**What a camera-count increase would require**, so the scope of this design's
+"don't block it" promise stays clear:
 
 - `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` is **5**
   ([`sdkconfig.defaults:22`](../../apps/wireless/sdkconfig.defaults)). Eight
   cameras needs nine. Raising it on an ESP32-S3 that simultaneously runs a
   SoftAP on one shared antenna is an RF and RAM question, not a config edit —
   and it is the real ceiling.
-- `CAN_TX_QUEUE_DEPTH` 8 → at least 16 (§6.5).
+- ~~`CAN_TX_QUEUE_DEPTH` 8 → at least 16.~~ Already 16, and §6.5 was stale in
+  saying otherwise. Not a blocker.
 - `CAMERA_MAX_SLOTS` appears ~70 times across 26 files, but it *is* a single
   `#define` — the codebase is parameterised rather than littered with
   hardcoded 4s. This is the easy part.
 - Web UI slot grid, NVS slot records, and the RF coexistence budget.
 
-This design contributes nothing to that list, which is the whole of its
-obligation.
+<details>
+<summary>The original §6.6, superseded</summary>
+
+> `cam_status` is **unchanged**: still four bytes, one `CAMERA_CAN_STATE_*` per
+> slot, still at `0x601` by default. Existing RaceCapture configurations keep
+> working with no edit.
+>
+> Byte 3 of each telemetry frame duplicates that slot's value. This is
+> deliberate, for two reasons:
+>
+> 1. **Diagnosis** (§4.5). A log reader seeing a camera stop wants the cause in
+>    the same frame at the same timestamp, not correlated across two CAN IDs
+>    with different sample instants.
+> 2. **Expansion.** `cam_status` is four bytes and already deployed, so it can
+>    never represent cameras 5–8 without a breaking change to a frame other
+>    people have mapped. Carrying recording state per-camera means the
+>    expansion path never has to touch it.
+>
+> The duplication cannot drift: both values come from the same
+> `cam_core_get_can_state()` call in the same loop iteration (§9.3).
+
+Reason 1 is the one that survived — it is now the only reason, and it is
+served better without a second frame. Reason 2 argued for duplication and
+turned into the argument for removal. The closing claim was factually wrong;
+see point 4 above.
+
+</details>
 
 ### 6.7 Byte order
 
-Little-endian for the uint16. Two reasons: it matches the existing `gps_utc`
+Little-endian for the 16-bit minutes value. Two reasons: it matches the existing `gps_utc`
 frame, already documented as "64-bit little-endian Unix epoch" in
 [`can_manager/README.md`](../../components/can_manager/README.md), and it is
 RaceCapture's default for multi-byte CAN channel mapping. Mixing endianness
@@ -833,6 +972,50 @@ This must be stated explicitly in the `can_manager` README protocol table — it
 is the single most likely thing for an integrator to get wrong, and a
 byte-swapped minutes value (`0x2C 0x01` → 300 min vs. 11265 min) is plausible
 enough to go unnoticed for a while.
+
+### 6.8 TX cadence — 1 Hz
+
+**Was 5 Hz.** The original rationale, in §6.5's code comment, was that "byte 3
+carries the live recording state, and a steady cadence is what a data logger
+expects". The cadence is still steady; it is simply slower, because 5 Hz was
+oversampling its own source by 25x:
+
+- **The BLE status poll refreshes every 5 s.** Battery, SD state, thermal flags
+  and remaining minutes physically cannot change faster than that, so four
+  fifths of every second's frames carried bytes already on the wire.
+- **The channel is informational.** It exists so an operator can see at a
+  glance that a camera is connected, charging and has space. Nothing
+  downstream needs these samples aligned with anything.
+- **Recording state is the only field that can change between polls**, and a
+  1 s worst-case lag on an informational display of it is not worth 5x the bus
+  traffic and 5x the log rows.
+
+**This changes nothing about the latency that matters.** The one
+latency-sensitive path on this bus runs the other way: a `0x600` frame flipping
+`isLogging` must reach the shutter as fast as possible. That path is ISR →
+`s_rx_queue` → `rx_task` → `cam_core_set_desired_all()`, which dispatches to
+the driver **synchronously, inside the RX task**, and never consults the TX
+timer. Shutdown (`0x603`) takes the same path. Lowering the TX rate if anything
+helps it slightly, by waking the `esp_timer` task a fifth as often and leaving
+the TWAI TX path idle more of the time.
+
+**Consequences recorded elsewhere:**
+
+- `CAN_SHUTDOWN_ALL_OFF_TICKS` dropped 5 → 3. The burst is counted in ticks, so
+  at 1 Hz five ticks would have stretched the post-shutdown tail to 5 s, and
+  the shutdown screen's REBOOT button can truncate it at any point. Three
+  keeps three chances against a dropped frame and bounds the tail at ~3 s.
+  See [`shutdown.md`](shutdown.md) §6.3.
+- This used to advise a longer per-channel stale timeout in RaceCapture. Its
+  published firmware has no such setting for CAN channels. The Lua script in
+  [`racecapture-can-mapping.md`](../racecapture-can-mapping.md) §4 shows when the
+  controller has been quiet for 5 s instead. It can't clear the camera channels.
+
+**Why not slower.** 0.5 Hz or less would save little beyond what 1 Hz already
+saves — bus load is already under 0.05 % at the default bitrate — and makes a
+glance at the logger feel laggy when an operator presses record and waits to
+see it land. 1 Hz also matches the web UI's own `/api/paired-cameras` poll, so
+the two surfaces refresh at the same rate.
 
 ---
 
@@ -845,18 +1028,20 @@ currently sends a fixed 3-byte packet. It becomes:
 
 ```c
 /*
- * GetStatusValue request (9 bytes):
- *   [0] 0x08   GPBS header (general, len = 8)
- *   [1] 0x13   cmd_id = GetStatusValue
- *   [2] 0x0A   Encoding                     (recording flag)
- *   [3] 0x02   InternalBatteryBars          (== 4 means charging)
- *   [4] 0x06   Overheating
- *   [5] 0x21   PrimaryStorage               (SD health enum)
- *   [6] 0x23   RemainingVideoTime           (4-byte BE, seconds)
- *   [7] 0x46   InternalBatteryPercentage
- *   [8] 0x55   Cold
+ * GetStatusValue request (11 bytes):
+ *   [0]  0x0A  GPBS header (general, len = 10)
+ *   [1]  0x13  cmd_id = GetStatusValue
+ *   [2]  0x0A  Encoding                     (recording flag)
+ *   [3]  0x01  BatteryPresent               (added later)
+ *   [4]  0x02  InternalBatteryBars          (== 4 means charging)
+ *   [5]  0x06  Overheating
+ *   [6]  0x21  PrimaryStorage               (SD health enum)
+ *   [7]  0x23  RemainingVideoTime           (4-byte BE, seconds)
+ *   [8]  0x44  GpsLock                      (added later)
+ *   [9]  0x46  InternalBatteryPercentage
+ *   [10] 0x55  Cold
  */
-static const uint8_t k_get_status_pkt[9] = { ... };
+static const uint8_t k_get_status_pkt[11] = { ... };
 ```
 
 `GetStatusValue` accepts an arbitrary list of status IDs in one request, so
@@ -864,7 +1049,7 @@ this stays a single write and a single response — **no change to request rate
 or round-trip count**. The general GPBS start-packet header carries lengths up
 to 31, so the request remains a one-packet write with room to spare.
 
-The *response* grows from ~5 bytes to 26:
+The *response* grows from ~5 bytes to 32 (26 before the last two were added):
 
 ```
 [0x13][0x00]
@@ -875,9 +1060,12 @@ The *response* grows from ~5 bytes to 26:
 [0x23][0x04][4 bytes BE seconds]
 [0x46][0x01][pct]
 [0x55][0x01][cold]
+[0x01][0x01][battery present]
+[0x44][0x01][gps lock]
+(in the order requested)
 ```
 
-26 bytes exceeds the 20-byte payload of an unnegotiated 23-byte ATT MTU, so on
+32 bytes exceeds the 20-byte payload of an unnegotiated 23-byte ATT MTU, so on
 a connection that never negotiates up the response arrives as a GPBS
 extended-13 start packet plus one continuation. (An intermediate draft of this
 design fit in a single packet at 17 bytes; the two thermal statuses push it
@@ -987,8 +1175,9 @@ New **nullable** entry on `camera_driver_t`:
  * Nullable — non-blocking cache read of per-camera telemetry (battery,
  * charging, thermal, SD state, recordable minutes).  Same contract as
  * get_recording_status: invoked under the cam_core lock, must not block.
- * Drivers with no telemetry source (RC-emulation, USB) leave this NULL and
- * cam_core reports all-unknown.  Does NOT populate overheat_latched — that
+ * A driver with no telemetry source leaves this NULL and cam_core reports
+ * all-unknown (the USB driver today; the RC driver implements the entry but
+ * reports unknown for a model it does not poll).  Does NOT populate overheat_latched — that
  * is cam_core's, since it must outlive this driver's context.
  * See docs/design/camera-telemetry.md.
  */
@@ -1018,15 +1207,15 @@ Shape, under the lock throughout:
 1. `valid_idx(idx)` → else all-unknown, return.
 2. `lock()`.
 3. If registered, ready, has a driver, and `get_telemetry != NULL`: call it,
-   then `if (out->overheating) sl->overheat_latched = true;` and
-   `else sl->overheat_latched = false;`
+   then set the latch if it says `overheating`, or clear it if it doesn't and
+   the camera's recording state is known (§5.3).
 4. Otherwise: fill all-unknown. **Leave the latch alone** — holding it through
    a disconnect is the point.
 5. `out->overheat_latched = sl->overheat_latched;` in both branches.
 6. `unlock()`.
 
 Gate the live fields on `sl->ready` exactly as `cam_core_get_can_state` does,
-so a slot reporting `CAMERA_CAN_STATE_DISCONNECTED` on `0x601` never shows a
+so a slot whose state is `CAMERA_CAN_STATE_DISCONNECTED` never shows a
 confident battery percentage. The latch is the single deliberate exception.
 
 **On locking, and a nearby pre-existing marker.** `cam_core_get_telemetry`
@@ -1075,10 +1264,10 @@ Two supporting details settled during implementation:
   packer needs it and `cam_core.h` pulls in `esp_err.h` / `esp_timer.h`, which
   a host test cannot compile. `cam_core.h` includes `camera_types.h`, so every
   existing user is unaffected.
-- **The flag bit masks are `#define`s in `camera_types.h`**
-  (`CAMERA_TELE_FLAG_CHARGING` and friends) rather than literals in the
-  packer, so the packer, the host tests, the web UI and the `can_manager`
-  README cannot disagree about bit positions.
+- **The bus values are `#define`s in `camera_types.h`** (`CAMERA_CAN_STATUS_*`,
+  `CAMERA_CAN_BATT_*` and friends) rather than literals in the packer, so the
+  packer and the host tests cannot disagree about them. (They replaced the flag
+  bit masks when the layout changed.)
 
 Splitting it out is what makes the wire format host-testable (§11.1), and
 follows the precedent of `mismatch.c` and `reorder_validate.c`.
@@ -1113,11 +1302,12 @@ upgraded device and falls back to the default through the existing
 | `RX_DISPATCH` entry — **`NULL`**, TX-only | [`can_manager.c:445`](../../components/can_manager/can_manager.c) |
 | `CHANNEL_JSON_KEYS` `"cam_telemetry_base"` | [`api_settings.c:126`](../../components/http_server_core/api_settings.c) |
 
-The RX dispatch table already carries a `NULL` for the TX-only `cam_status`
-slot and the lookup loop tolerates it, so TX-only channels need no new
-handling. Note the existing consequence: an inbound frame whose id equals the
-base is claimed by this channel and dropped rather than falling through —
-identical to today's `cam_status` behaviour, and worth one line in the README.
+The RX dispatch table carries a `NULL` for TX-only channels and the lookup
+loop skips them, so they need no special handling. Note the consequence: an
+inbound frame whose id equals the base is claimed by this channel and
+dropped rather than falling through — worth one line in the README. (When
+this was written `cam_status` was the only TX-only entry. Today they are the
+telemetry base and the controller status frame.)
 
 ### 9.2 Range validation
 
@@ -1159,7 +1349,6 @@ const can_channel_t tel = s_channels[CAN_CH_CAM_TELEMETRY_BASE];
 
 for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
     camera_can_state_t st = cam_core_get_can_state(i);
-    status[i] = (uint8_t)st;
 
     camera_telemetry_t t;
     cam_core_get_telemetry(i, &t);
@@ -1168,21 +1357,34 @@ for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
     telemetry_pack_camera(&t, st, payload);
     tx_frame(tel.id + (uint32_t)i, tel.extended, payload, 8);
 }
-/* then the existing cam_status frame from status[] */
 ```
 
-Reading `cam_core_get_can_state(i)` once per slot and using it for **both**
-the `cam_status` byte and the telemetry frame's byte 3 is what makes the
-duplication in §6.6 incapable of drifting.
+**Revised by §6.6.** This loop also built a `status[]` array for a trailing
+`cam_status` frame, and this paragraph claimed that reading
+`cam_core_get_can_state(i)` once per slot and using it for both that byte and
+byte 3 made the duplication incapable of drifting. The shipped code did not
+do that — it called the getter once in each of two separate loops — and the
+frame is now gone. The timer has since changed again: it sends one frame per
+tick, chosen by the pure `tx_schedule.c`, rather than looping over the slots.
 
 Both existing guards must cover every frame:
 
 - `if (!s_can_tx_enabled) return;` — the bus-off gate.
-- `if (shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE) return;` —
-  [`shutdown.md`](shutdown.md) §6.3 makes CAN silence the shutdown indicator.
-  All telemetry frames must go silent with `cam_status`, or a RaceCapture
-  watching the telemetry block would see the controller as alive after
+- The shutdown-complete check. Every telemetry frame must stop, or a
+  RaceCapture watching the block would see the controller as alive after
   shutdown.
+
+  **Revised after this design shipped.** This originally read
+  `if (shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE) return;`,
+  on the grounds that [`shutdown.md`](shutdown.md) §6.3 makes CAN silence the
+  shutdown indicator. Going straight to silence turned out to freeze every
+  channel on its last received value — a battery reading 2 bars forever on a
+  camera that is switched off. Reaching `COMPLETE` now transmits a short
+  all-off burst first, each telemetry frame packed by
+  `telemetry_pack_camera()` with `NULL` for the readings, and *then* goes
+  quiet. See the rewritten `shutdown.md` §6.3 for why. The
+  structural point above is unchanged: both guards still sit at the top of
+  the callback and cover every frame.
 
 Both guards sit at the top of the callback and precede the loop, so this falls
 out naturally — but it is worth an explicit review check, because a `return`
@@ -1313,6 +1515,53 @@ Card display:
   — "SD card full" is the useful message, and "0m left" beside it is noise.
   Both that pill and the remaining-time pill carry the SD glyph, since both
   are statements about the card and only one of them is ever on screen.
+- **"0m left" is amber**, not the neutral grey of "2h 22m left". A card with
+  no minutes on it records nothing even though the camera still reports the
+  card itself as `ok`. It stays a *remaining-time* pill and only the colour
+  changes — the figure is still the useful one, and §4.2 means a preset change
+  can move it back off zero, so it is a warning and not a verdict. The badge
+  and the Record button are untouched in this case for the same reason: the
+  firmware still commands such a camera.
+
+#### No card: one state, said three times on the same card
+
+`sd_state == "removed"` is the one telemetry value the firmware acts on — it
+withholds the shutter command entirely
+([`camera-manager.md`](camera-manager.md) §13.3c) — so the card says so in the
+three places an operator's eye lands, all in the same orange (`#b26a00`):
+
+| Where | Normally | With no card |
+|---|---|---|
+| Status badge, top of the card | green **Idle** | orange **No SD**, with the warning triangle |
+| Record button, bottom of the card | green, live | greyed out and disabled, with the reason on hover |
+| Card pill | "2h 22m left" | amber **No SD card** |
+
+- **The badge substitution replaces `idle` and nothing else.** On any other
+  status the camera's own state is the more important message — "Not
+  Connected" and "Needs Re-pair" are already actionable — and a `recording`
+  camera must never have the fact that it is rolling hidden behind a card
+  warning. "Idle" is the one label that is strictly true and operationally
+  useless here: it is the same word, in the same green, as a camera that will
+  record the moment it is asked. `no_sd` is therefore a **card-level
+  substitute, not an API status**; `/api/paired-cameras` is unchanged and
+  still reports `idle`, because that is what the camera reports.
+- **The button is greyed out, not hidden.** A button that vanishes reads as a
+  bug in the page; a disabled one with a reason on hover reads as a problem
+  with the camera, which is what it is. It is disabled for Stop as well as
+  Record, because the firmware gate does not distinguish either — a camera
+  reporting `recording` with no card is self-contradictory and should not
+  happen, and if it ever does, a disabled Stop tells the truth about what the
+  controller will send.
+- **The pill keeps the ordinary amber** rather than escalating to red. The
+  badge and the button now carry the signal, and a third, louder colour for
+  the same condition would make one problem look like two.
+- `SD_STATE_BLOCKS_SHUTTER` and `camShutterBlocked()` in `app.js` mirror
+  `telemetry_sd_blocks_recording()`, and like it they **fail open**: a camera
+  that has reported nothing about its card (no telemetry object at all on the
+  wired variant, a Hero 3, a slot whose first poll has not landed) renders
+  exactly as before. The UI must never grey out a button the controller would
+  have honoured. A state added to one side and not the other leaves the page
+  telling the operator the opposite of the truth.
 - The glyphs are inline SVG using `currentColor`, matching the existing
   status icons, so the low-battery and SD-warning colours tint them with no
   extra rule.
@@ -1360,6 +1609,9 @@ Test cases:
 - The `0xFFFE` clamp, and 0 minutes distinct from unknown.
 - Recording state round-trips into byte 3 for all four enum values.
 - Bytes 6–7 are zero, and flag bits 4–7 are zero.
+
+(The tests were rewritten for the current layout; see
+[`can-channel-states.md`](can-channel-states.md) §7.)
 
 Worth a test of its own: **unknown must not be confused with zero**, per the
 §5.2 contract. That is what a careless refactor breaks silently.
@@ -1451,12 +1703,12 @@ Per §10.2. Ships in this release — not optional.
 |---|---|
 | Upgraded device, no NVS key for the base | Falls back to `0x610` through the existing not-found path. No migration, no re-pair, no flash erase. |
 | Camera firmware omits a requested status ID | Entry absent from the response; cached field stays at its unknown sentinel. Other fields in the same response are unaffected. |
-| Camera disconnects mid-session | `sl->ready` goes false; live fields report sentinels. **`overheat_latched` is held** (§5.3). Consistent with `0x601` reporting `DISCONNECTED`. |
+| Camera disconnects mid-session | `sl->ready` goes false; live fields report sentinels. **`overheat_latched` is held** (§5.3). Byte 3 reports `DISCONNECTED`. |
 | **Camera overheats, stops recording, powers off** | Byte 3 goes to `DISCONNECTED`, live flags clear, `overheat_latched` stays set. This is the trace the feature exists to produce. |
 | Camera overheats, cools, reconnects, reports clean | Latch clears on that first clean report. The log retains the earlier window. |
 | Overheated camera never comes back | Latch stays set for the rest of the session, until the slot is removed or the controller reboots. |
 | Controller reboots after an overheat | Latch clears — it is in-RAM by design. The record lives in the RaceCapture log. |
-| Slot never configured | All-unknown, latch clear, frame still transmitted (§6.5). `0x601` reports `UNDEFINED` for the distinction. |
+| Slot never configured | All-unknown, latch clear, frame still transmitted (§6.5). Byte 3 reports `UNDEFINED`, which is what distinguishes it from a camera that is merely disconnected. |
 | Camera reports `PRIMARY_STORAGE` = −1 (`0xFF`) | Maps to `CAMERA_SD_UNKNOWN` (0), not 255. |
 | Camera reports an unrecognised `PRIMARY_STORAGE` value | Maps to `CAMERA_SD_UNKNOWN`. Log once at DEBUG with the raw value. |
 | Status 2 reads 4 (charging) | `charging` true; battery level still from status 70, unaffected. |
@@ -1469,16 +1721,17 @@ Per §10.2. Ships in this release — not optional.
 | Remaining time < 60 s | Reports 0 minutes. Distinct from unknown. |
 | Base set so the block would exceed the IDE range | Rejected at the API with §6.4 rule 1. Never reaches the TWAI driver. |
 | Base set so the block overlaps a scalar channel | 400 with the concrete overlap message (§6.4 rule 4). Nothing persisted. |
-| Inbound frame arrives on the base id | Claimed by the TX-only channel and dropped, same as today's `cam_status`. Documented in the README. |
+| Inbound frame arrives on the base id | Claimed by the TX-only channel and dropped rather than falling through to another handler. Documented in the README. |
 | Base set to an extended id | Persists; next boot transmits the whole block with `ide=1`. |
 | `CAMERA_MAX_SLOTS` raised to 8 | Block grows automatically; **`CAN_TX_QUEUE_DEPTH` 8 becomes insufficient at 9 frames/tick** (§6.5), and NimBLE connections are the real blocker (§6.6). |
 | Response fragments across ATT notifications | Reassembled by `query.c`'s existing per-slot, per-channel GPBS reassembly. Expected at default MTU now (§7.1). |
 | Band query in flight when a periodic response arrives | Disjoint — `band_bridge_signal` only fires on `id == 0x4C`, never requested by the periodic poll (§7.4). |
 | Bus enters BUS_OFF | All frames suppressed by the existing `s_can_tx_enabled` gate; resumed together. |
-| `SHUTDOWN_STATE_COMPLETE` | All frames go silent together, preserving the CAN-silence shutdown indicator. |
-| `SHUTTING_DOWN` (not yet complete) | Frames continue, showing slots transitioning as cameras are slept. Matches existing `cam_status` behaviour. |
+| `SHUTDOWN_STATE_COMPLETE` | All frames carry the all-off encoding for a 5-tick burst, then go silent together — last-value consumers settle on "off", and the CAN-silence indicator still follows ([`shutdown.md`](shutdown.md) §6.3). |
+| `SHUTTING_DOWN` (not yet complete) | Frames continue, showing slots transitioning as cameras are slept. |
 | `/api/paired-cameras` row grows past `BUF_SIZE` | Existing handler breaks out of the loop on truncation, dropping later cameras. Budget re-checked in §10.2. |
-| RC-emulation or USB slot | `get_telemetry` is `NULL`; all-unknown, latch clear. Drivers not edited. |
+| USB slot, or an RC slot whose model is not gpControl-capable | All-unknown, latch clear. The USB driver leaves `get_telemetry` NULL; the RC driver implements it but its cache stays at the unknown encoding for a camera it never polls ([`gopro-http-status.md`](gopro-http-status.md) §4). |
+| Hero 4-class RC slot | Battery **bars** (not a percentage), charging, overheating, SD state, minutes. `cold` is always false — that status does not exist on this surface. |
 
 ---
 
@@ -1497,16 +1750,21 @@ Per §10.2. Ships in this release — not optional.
   is roughly a dozen lines of extra cJSON lookups plus the same scaling
   helper. The wired app would also need `can_manager_init()` uncommented,
   which is a separate decision.
-- **RC-emulation telemetry.** Hero 4 and older expose battery and clock via
-  the `YY` UDP opcode, documented but unimplemented (`camera-manager.md`
-  §17.2). No SD-space or thermal equivalent is known.
+- ~~**RC-emulation telemetry.**~~ **Done, and the reasoning here was wrong.**
+  This entry claimed Hero 4 exposes only battery and clock via the `YY` UDP
+  opcode, with no SD-space or thermal equivalent known. In fact Hero 4-class
+  cameras serve `/gp/gpControl/status` over HTTP with battery (status 2), SD
+  state (33), recordable seconds (35) and a thermal flag (6) — the data was
+  behind HTTP, not UDP. Implemented for Hero 4 Black/Silver; see
+  [`gopro-http-status.md`](gopro-http-status.md). Hero 3-class genuinely has
+  nothing, for the reason in §2.
 - **Absolute SD space** (status 54, `Int64ub` kB). Superseded by remaining
   minutes. If a consumer later wants capacity *alongside* time — to tell
   "nearly full card" from "high-bitrate preset", which minutes alone cannot
-  distinguish (§4.2) — it now fits in a camera's reserved bytes 6–7 with **no
+  distinguish (§4.2) — it now fits in a camera's spare bytes 6–7 with **no
   new CAN identifier**, which is exactly the flexibility §6.1 was chosen for.
 - **"USB connected" / externally powered** (status 115). Declined for v1.
-  Fits a reserved flag bit if the need appears.
+  Fits a spare byte if the need appears.
 - **Sparse transmission.** Skipping frames for unconfigured slots, rejected in
   §6.5 for predictability. Worth revisiting only for a high-camera-count
   install on a slow bus.

@@ -1,17 +1,19 @@
 /*
  * Host-side unit tests for telemetry_minutes_from_seconds() and
- * telemetry_pack_camera() (docs/design/camera-telemetry.md §6.3, §11.1).
+ * telemetry_pack_camera() (docs/design/can-channel-states.md).
  *
- * The two behaviours worth protecting here are easy to break silently:
+ * The behaviours worth protecting here are easy to break silently:
  *
- *  1. "Unknown" must never be confused with zero.  A disconnected camera
- *     reports 0xFF / 0xFFFF; a camera genuinely at 0% or with under a
- *     minute left reports 0x00 / 0x0000.  Collapsing those would put
- *     "0% battery, 0 minutes left" on the bus for every absent camera.
+ *  1. "Not available" (-1) and "something is wrong" (-2) must never be
+ *     confused with zero, or with each other.  0 is a real reading on every
+ *     channel but Status: an empty battery, a full card, no GPS lock.
  *
- *  2. The overheat latch must pack even when every live field is unknown.
- *     That is the disconnected-after-overheat case (§5.3) — the single
- *     sample that explains why a camera stopped recording.
+ *  2. The remembered overheat must reach the bus even when nothing else does.
+ *     That is the disconnected-after-overheat case (camera-telemetry.md §5.3)
+ *     — the single sample that explains why a camera stopped recording.
+ *
+ * Frames are decoded here the way a logger does it, as signed integers, so a
+ * test failure reads in the units the dash shows.
  */
 #include <stdio.h>
 #include <string.h>
@@ -27,18 +29,64 @@ static camera_telemetry_t unknown_telemetry(void)
     camera_telemetry_t t;
     memset(&t, 0, sizeof(t));
     t.batt_pct          = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
+    t.batt_bars         = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
     t.charging          = false;
     t.overheating       = false;
     t.cold              = false;
     t.overheat_latched  = false;
     t.sd_state          = CAMERA_SD_UNKNOWN;
     t.rec_min_remaining = (uint16_t)CAMERA_REC_MIN_UNKNOWN;
+    t.no_battery        = false;
+    t.gps               = CAMERA_GPS_UNKNOWN;
     return t;
 }
 
-static uint16_t minutes_le(const uint8_t out[8])
+/* A healthy connected camera: 2 bars, 64%, 90 minutes left, GPS locked. */
+static camera_telemetry_t healthy_telemetry(void)
 {
-    return (uint16_t)((uint16_t)out[4] | ((uint16_t)out[5] << 8));
+    camera_telemetry_t t = unknown_telemetry();
+    t.batt_bars         = 2u;
+    t.batt_pct          = 64u;
+    t.sd_state          = CAMERA_SD_OK;
+    t.rec_min_remaining = 90u;
+    t.gps               = CAMERA_GPS_LOCKED;
+    return t;
+}
+
+/* The five channels as a logger decodes them: signed, Time little-endian. */
+typedef struct {
+    int status, battery, pct, time, gps;
+} channels_t;
+
+static channels_t decode(const uint8_t f[8])
+{
+    channels_t c;
+    c.status  = (int8_t)f[0];
+    c.battery = (int8_t)f[1];
+    c.pct     = (int8_t)f[2];
+    c.time    = (int16_t)(uint16_t)((uint16_t)f[3] | ((uint16_t)f[4] << 8));
+    c.gps     = (int8_t)f[5];
+    return c;
+}
+
+static channels_t pack(const camera_telemetry_t *t, camera_can_state_t state)
+{
+    uint8_t f[8];
+    memset(f, 0xAA, sizeof(f));       /* anything left unwritten would show */
+    telemetry_pack_camera(t, state, f);
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0u, f[6], "byte 6 must be 0");
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0u, f[7], "byte 7 must be 0");
+    return decode(f);
+}
+
+static void expect(const char *what, channels_t c,
+                   int status, int battery, int pct, int time, int gps)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE(status,  c.status,  what);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(battery, c.battery, what);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(pct,     c.pct,     what);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(time,    c.time,    what);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(gps,     c.gps,     what);
 }
 
 /* ---- Scaling: telemetry_minutes_from_seconds ----------------------------- */
@@ -64,6 +112,9 @@ void test_minutes_clamps_to_max_not_unknown(void)
     uint16_t over = telemetry_minutes_from_seconds(((uint32_t)CAMERA_REC_MIN_MAX + 1u) * 60u);
     TEST_ASSERT_EQUAL_UINT16((uint16_t)CAMERA_REC_MIN_MAX, over);
     TEST_ASSERT_NOT_EQUAL_UINT16((uint16_t)CAMERA_REC_MIN_UNKNOWN, over);
+
+    /* The CAN channel is signed, so the largest value must still be positive. */
+    TEST_ASSERT_TRUE((int16_t)over > 0);
 
     /* Saturated input also clamps rather than wrapping. */
     uint16_t huge = telemetry_minutes_from_seconds(0xFFFFFFFFu);
@@ -136,229 +187,377 @@ void test_sd_remap_output_always_fits_one_byte(void)
     }
 }
 
-/* ---- Packing: the all-unknown frame -------------------------------------- */
+/* ---- Packing: every row of the plan's table (can-channel-states.md §3) --- */
 
-void test_all_unknown_packs_sentinels(void)
-{
-    camera_telemetry_t t = unknown_telemetry();
-    uint8_t out[8];
-    memset(out, 0xAA, sizeof(out));
-
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_DISCONNECTED, out);
-
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[1]);
-    TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_SD_UNKNOWN, out[2]);
-    TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_CAN_STATE_DISCONNECTED, out[3]);
-    TEST_ASSERT_EQUAL_HEX16(CAMERA_REC_MIN_UNKNOWN, minutes_le(out));
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[6]);
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[7]);
-}
-
-void test_null_telemetry_still_yields_wellformed_frame(void)
-{
-    uint8_t out[8];
-    memset(out, 0xAA, sizeof(out));
-
-    telemetry_pack_camera(NULL, CAMERA_CAN_STATE_UNDEFINED, out);
-
-    /* No stack garbage reaches the bus, and rec_state still lands. */
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[1]);
-    TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_SD_UNKNOWN, out[2]);
-    TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_CAN_STATE_UNDEFINED, out[3]);
-    TEST_ASSERT_EQUAL_HEX16(CAMERA_REC_MIN_UNKNOWN, minutes_le(out));
-}
-
-/* ---- The contract that matters: unknown is not zero ---------------------- */
-
-void test_zero_is_distinct_from_unknown(void)
-{
-    camera_telemetry_t flat = unknown_telemetry();
-    flat.batt_pct          = 0u;    /* genuinely flat battery */
-    flat.sd_state          = CAMERA_SD_OK;
-    flat.rec_min_remaining = 0u;    /* genuinely under a minute left */
-
-    uint8_t flat_out[8];
-    telemetry_pack_camera(&flat, CAMERA_CAN_STATE_IDLE, flat_out);
-
-    camera_telemetry_t absent = unknown_telemetry();
-    uint8_t absent_out[8];
-    telemetry_pack_camera(&absent, CAMERA_CAN_STATE_IDLE, absent_out);
-
-    /* A flat battery and an absent reading must look different on the wire. */
-    TEST_ASSERT_EQUAL_HEX8(0x00u, flat_out[0]);
-    TEST_ASSERT_EQUAL_HEX8(0xFFu, absent_out[0]);
-    TEST_ASSERT_EQUAL_HEX16(0x0000u, minutes_le(flat_out));
-    TEST_ASSERT_EQUAL_HEX16(0xFFFFu, minutes_le(absent_out));
-}
-
-void test_battery_full_range_passes_through(void)
-{
-    const uint8_t pcts[] = { 0u, 1u, 50u, 99u, 100u };
-    for (unsigned i = 0; i < sizeof(pcts) / sizeof(pcts[0]); i++) {
-        camera_telemetry_t t = unknown_telemetry();
-        t.batt_pct = pcts[i];
-
-        uint8_t out[8];
-        telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, out);
-
-        char msg[64];
-        snprintf(msg, sizeof(msg), "batt_pct=%u", (unsigned)pcts[i]);
-        TEST_ASSERT_EQUAL_HEX8_MESSAGE(pcts[i], out[0], msg);
-    }
-}
-
-/* ---- Flag bit positions -------------------------------------------------- */
-
-void test_each_flag_bit_in_isolation(void)
+void test_situations_table(void)
 {
     camera_telemetry_t t;
-    uint8_t out[8];
+
+    t = unknown_telemetry();
+    expect("no camera in this slot",
+           pack(&t, CAMERA_CAN_STATE_UNDEFINED), -1, -1, -1, -1, -1);
+    expect("switched off or out of range",
+           pack(&t, CAMERA_CAN_STATE_DISCONNECTED), -2, -1, -1, -1, -1);
+
+    t = healthy_telemetry();
+    expect("ready, 90 minutes left",
+           pack(&t, CAMERA_CAN_STATE_IDLE), 1, 2, 64, 90, 1);
+
+    t.batt_pct = 60u;
+    t.rec_min_remaining = 85u;
+    expect("recording, 85 minutes left",
+           pack(&t, CAMERA_CAN_STATE_RECORDING), 2, 2, 60, 85, 1);
+
+    t = healthy_telemetry();
+    t.charging  = true;
+    t.batt_bars = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
+    t.batt_pct  = 55u;
+    t.gps       = CAMERA_GPS_NO_LOCK;
+    expect("ready, on charge indoors",
+           pack(&t, CAMERA_CAN_STATE_IDLE), 1, 4, 55, 90, 0);
+
+    t = healthy_telemetry();
+    t.no_battery = true;
+    t.batt_bars  = 0u;
+    t.batt_pct   = 0u;
+    expect("ready, external power, no battery",
+           pack(&t, CAMERA_CAN_STATE_IDLE), 1, -2, -1, 90, 1);
+
+    t = healthy_telemetry();
+    t.batt_bars = 3u;
+    t.batt_pct  = 95u;
+    t.sd_state  = CAMERA_SD_REMOVED;
+    t.rec_min_remaining = 0u;
+    expect("ready, no card",
+           pack(&t, CAMERA_CAN_STATE_IDLE), 1, 3, 95, -2, 1);
+
+    t.sd_state = CAMERA_SD_FULL;
+    expect("card full",
+           pack(&t, CAMERA_CAN_STATE_IDLE), 1, 3, 95, 0, 1);
+
+    t = healthy_telemetry();
+    t.batt_pct = 40u;
+    t.rec_min_remaining = 60u;
+    t.overheating = true;
+    t.overheat_latched = true;
+    expect("recording and overheating",
+           pack(&t, CAMERA_CAN_STATE_RECORDING), 2, 5, 40, 60, 1);
+
+    t = unknown_telemetry();
+    t.overheat_latched = true;
+    expect("overheated and shut down",
+           pack(&t, CAMERA_CAN_STATE_DISCONNECTED), -2, 5, -1, -1, -1);
 
     t = unknown_telemetry();
     t.charging = true;
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_CHARGING, out[1]);
+    t.sd_state = CAMERA_SD_OK;
+    t.rec_min_remaining = 90u;
+    expect("Hero 4 on charge",
+           pack(&t, CAMERA_CAN_STATE_IDLE), 1, 4, -1, 90, -1);
 
     t = unknown_telemetry();
-    t.overheating = true;
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_OVERHEATING, out[1]);
+    expect("Hero 2 or 3 recording, reports nothing else",
+           pack(&t, CAMERA_CAN_STATE_RECORDING), 2, -1, -1, -1, -1);
 
-    t = unknown_telemetry();
-    t.cold = true;
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_COLD, out[1]);
-
-    t = unknown_telemetry();
-    t.overheat_latched = true;
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_OVERHEAT_LATCHED, out[1]);
+    /* What can_manager asks for in the shutdown burst. */
+    expect("controller shut down, camera assigned",
+           pack(NULL, CAMERA_CAN_STATE_DISCONNECTED), -2, -1, -1, -1, -1);
+    expect("controller shut down, empty slot",
+           pack(NULL, CAMERA_CAN_STATE_UNDEFINED), -1, -1, -1, -1, -1);
 }
 
-void test_flag_bits_are_distinct(void)
+void test_exact_wire_bytes(void)
 {
-    /* Four single-bit masks, no overlap, all inside the low nibble so bits
-     * 4-7 stay available for the deferred temperature flags (§13). */
-    TEST_ASSERT_EQUAL_HEX8(0x0Fu, (uint8_t)(CAMERA_TELE_FLAG_CHARGING
-                                          | CAMERA_TELE_FLAG_OVERHEATING
-                                          | CAMERA_TELE_FLAG_COLD
-                                          | CAMERA_TELE_FLAG_OVERHEAT_LATCHED));
-}
-
-void test_overheating_live_and_latched_together(void)
-{
-    /* The normal steady state while a camera is actually cooking. */
-    camera_telemetry_t t = unknown_telemetry();
-    t.overheating      = true;
-    t.overheat_latched = true;
-
-    uint8_t out[8];
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, out);
-
-    TEST_ASSERT_EQUAL_HEX8(
-        (uint8_t)(CAMERA_TELE_FLAG_OVERHEATING | CAMERA_TELE_FLAG_OVERHEAT_LATCHED),
-        out[1]);
-}
-
-void test_latched_survives_all_fields_unknown(void)
-{
-    /*
-     * §5.3, and the reason the latch exists at all: the camera overheated,
-     * stopped recording, powered off and dropped its BLE link.  Every live
-     * field is unknown, the slot reads DISCONNECTED — and the latch must
-     * still be set, because this is the sample that explains the stop.
-     */
-    camera_telemetry_t t = unknown_telemetry();
-    t.overheat_latched = true;   /* held through the disconnect */
-
-    uint8_t out[8];
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_DISCONNECTED, out);
-
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_TELE_FLAG_OVERHEAT_LATCHED, out[1]);
-    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, out[0]);
-    TEST_ASSERT_EQUAL_HEX8((uint8_t)CAMERA_CAN_STATE_DISCONNECTED, out[3]);
-    TEST_ASSERT_EQUAL_HEX16(CAMERA_REC_MIN_UNKNOWN, minutes_le(out));
-
-    /* The live overheating bit is correctly clear — we are not claiming a
-     * powered-off camera is currently hot, only that it was. */
-    TEST_ASSERT_EQUAL_HEX8(0u, (uint8_t)(out[1] & CAMERA_TELE_FLAG_OVERHEATING));
-}
-
-/* ---- Remaining fields ---------------------------------------------------- */
-
-void test_minutes_little_endian_byte_order(void)
-{
-    camera_telemetry_t t = unknown_telemetry();
+    /* The one test that does not go through decode(): byte positions, order
+     * and two's complement, spelled out. */
+    camera_telemetry_t t = healthy_telemetry();
     t.rec_min_remaining = 300u;   /* 0x012C — distinct bytes, so a swap shows */
 
-    uint8_t out[8];
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, out);
+    uint8_t f[8];
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, f);
+    const uint8_t live[8] = { 0x02u, 0x02u, 64u, 0x2Cu, 0x01u, 0x01u, 0u, 0u };
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(live, f, 8);
 
-    TEST_ASSERT_EQUAL_HEX8(0x2Cu, out[4]);   /* low byte first */
-    TEST_ASSERT_EQUAL_HEX8(0x01u, out[5]);
-    TEST_ASSERT_EQUAL_HEX16(300u, minutes_le(out));
+    telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, f);
+    const uint8_t off[8] = { 0xFEu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0u, 0u };
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(off, f, 8);
+
+    t.sd_state = CAMERA_SD_REMOVED;
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, f);
+    TEST_ASSERT_EQUAL_HEX8(0xFEu, f[3]);
+    TEST_ASSERT_EQUAL_HEX8(0xFFu, f[4]);
 }
 
-void test_sd_state_round_trips(void)
+void test_null_out_is_a_no_op(void)
 {
-    const camera_sd_state_t states[] = {
-        CAMERA_SD_UNKNOWN, CAMERA_SD_OK, CAMERA_SD_FULL, CAMERA_SD_REMOVED,
-        CAMERA_SD_FORMAT_ERROR, CAMERA_SD_BUSY, CAMERA_SD_SWAPPED };
+    camera_telemetry_t t = healthy_telemetry();
+    telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, NULL);
+}
 
-    for (unsigned i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+/* ---- Battery: one channel, one meaning ----------------------------------- */
+
+void test_battery_priority(void)
+{
+    /* Everything at once, then peel the winners off one by one. */
+    camera_telemetry_t t = healthy_telemetry();
+    t.overheating = true;
+    t.no_battery  = true;
+    t.charging    = true;
+    TEST_ASSERT_EQUAL_INT(5, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
+
+    t.overheating = false;
+    TEST_ASSERT_EQUAL_INT(-2, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
+
+    t.no_battery = false;
+    TEST_ASSERT_EQUAL_INT(4, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
+
+    t.charging = false;
+    TEST_ASSERT_EQUAL_INT(2, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
+}
+
+void test_battery_bars_pass_through(void)
+{
+    for (uint8_t bars = 0u; bars <= CAMERA_BATT_BARS_MAX; bars++) {
         camera_telemetry_t t = unknown_telemetry();
-        t.sd_state = states[i];
-
-        uint8_t out[8];
-        telemetry_pack_camera(&t, CAMERA_CAN_STATE_IDLE, out);
-
-        char msg[64];
-        snprintf(msg, sizeof(msg), "sd_state=%d", (int)states[i]);
-        TEST_ASSERT_EQUAL_HEX8_MESSAGE((uint8_t)states[i], out[2], msg);
-        /* One byte, not a nibble — the high nibble must stay clear. */
-        TEST_ASSERT_EQUAL_HEX8_MESSAGE(0u, (uint8_t)(out[2] & 0xF0u), msg);
+        t.batt_bars = bars;
+        TEST_ASSERT_EQUAL_INT(bars, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
     }
 }
 
-void test_recording_state_round_trips(void)
+void test_silence_is_not_a_missing_battery(void)
 {
-    const camera_can_state_t states[] = {
-        CAMERA_CAN_STATE_UNDEFINED, CAMERA_CAN_STATE_DISCONNECTED,
-        CAMERA_CAN_STATE_IDLE, CAMERA_CAN_STATE_RECORDING };
+    /* A camera that never says whether it has a battery is assumed to. */
+    camera_telemetry_t t = unknown_telemetry();
+    TEST_ASSERT_EQUAL_INT(-1, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
+}
 
-    for (unsigned i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+void test_overheat_is_remembered_until_the_camera_is_heard_from(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    t.overheat_latched = true;
+
+    /* Dropped off the bus: only the reason it stopped is reported. */
+    expect("latched, disconnected",
+           pack(&t, CAMERA_CAN_STATE_DISCONNECTED), -2, 5, -1, -1, -1);
+
+    /* Back, but cam_core has not had a clean report yet. */
+    TEST_ASSERT_EQUAL_INT(5, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
+
+    /* And once it has, the memory is cleared. */
+    t.overheat_latched = false;
+    TEST_ASSERT_EQUAL_INT(2, pack(&t, CAMERA_CAN_STATE_IDLE).battery);
+
+    /* An empty slot has nothing to remember. */
+    t.overheat_latched = true;
+    expect("latched, empty slot",
+           pack(&t, CAMERA_CAN_STATE_UNDEFINED), -1, -1, -1, -1, -1);
+}
+
+/* ---- BattPct ------------------------------------------------------------- */
+
+void test_pct_full_range_passes_through(void)
+{
+    for (uint8_t pct = 0u; pct <= 100u; pct++) {
         camera_telemetry_t t = unknown_telemetry();
-        uint8_t out[8];
-        telemetry_pack_camera(&t, states[i], out);
-
-        char msg[64];
-        snprintf(msg, sizeof(msg), "rec_state=%d", (int)states[i]);
-        TEST_ASSERT_EQUAL_HEX8_MESSAGE((uint8_t)states[i], out[3], msg);
+        t.batt_pct = pct;
+        TEST_ASSERT_EQUAL_INT(pct, pack(&t, CAMERA_CAN_STATE_RECORDING).pct);
     }
 }
 
-void test_reserved_bytes_always_zero(void)
+void test_pct_never_leaves_its_range(void)
 {
-    /* Every field set, to prove bytes 6-7 are never collateral. */
-    camera_telemetry_t t;
-    t.batt_pct          = 77u;
-    t.charging          = true;
-    t.overheating       = true;
-    t.cold              = true;
-    t.overheat_latched  = true;
-    t.sd_state          = CAMERA_SD_SWAPPED;
-    t.rec_min_remaining = 0xBEEFu;
+    /* 101-255 are not percentages.  Cast to signed, 200 would read -56. */
+    for (unsigned raw = 101u; raw <= 0xFFu; raw++) {
+        camera_telemetry_t t = unknown_telemetry();
+        t.batt_pct = (uint8_t)raw;
+        TEST_ASSERT_EQUAL_INT(-1, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+    }
+}
 
-    uint8_t out[8];
-    memset(out, 0xAA, sizeof(out));
-    telemetry_pack_camera(&t, CAMERA_CAN_STATE_RECORDING, out);
+void test_pct_survives_charging_and_overheating(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    t.charging = true;
+    TEST_ASSERT_EQUAL_INT(64, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+    t.overheating = true;
+    TEST_ASSERT_EQUAL_INT(64, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+}
 
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[6]);
-    TEST_ASSERT_EQUAL_HEX8(0x00u, out[7]);
-    /* Flag byte uses only the low nibble. */
-    TEST_ASSERT_EQUAL_HEX8(0x00u, (uint8_t)(out[1] & 0xF0u));
+void test_pct_not_available_without_a_battery(void)
+{
+    /* Hero 7 and Hero 9 report 0% with the battery out. */
+    camera_telemetry_t t = healthy_telemetry();
+    t.no_battery = true;
+    t.batt_pct   = 0u;
+    TEST_ASSERT_EQUAL_INT(-1, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+
+    /* Nor may the bars sneak a level back in. */
+    t.batt_pct  = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
+    t.batt_bars = 2u;
+    TEST_ASSERT_EQUAL_INT(-1, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+}
+
+void test_pct_from_bars_mapping(void)
+{
+    /* Quantised in thirds, rounded, and 3 bars is exactly full. */
+    TEST_ASSERT_EQUAL_UINT8(0u,   telemetry_pct_from_bars(0u));
+    TEST_ASSERT_EQUAL_UINT8(33u,  telemetry_pct_from_bars(1u));
+    TEST_ASSERT_EQUAL_UINT8(67u,  telemetry_pct_from_bars(2u));
+    TEST_ASSERT_EQUAL_UINT8(100u, telemetry_pct_from_bars(CAMERA_BATT_BARS_MAX));
+}
+
+void test_pct_from_bars_rejects_non_levels(void)
+{
+    /* No level in, no percentage out.  A charging camera lands here. */
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN,
+                           telemetry_pct_from_bars((uint8_t)CAMERA_BATT_BARS_UNKNOWN));
+    /* GoPro's 4 is "charging", not a fifth bar — never 133%. */
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, telemetry_pct_from_bars(4u));
+    TEST_ASSERT_EQUAL_HEX8(CAMERA_BATT_PCT_UNKNOWN, telemetry_pct_from_bars(254u));
+}
+
+void test_pct_derived_only_when_camera_reports_none(void)
+{
+    /* A Hero 4 reports bars and no percentage. */
+    camera_telemetry_t t = unknown_telemetry();
+    t.batt_bars = 2u;
+    TEST_ASSERT_EQUAL_INT(67, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+
+    /* A camera with its own percentage keeps it, whatever the bars say. */
+    t.batt_pct = 12u;
+    TEST_ASSERT_EQUAL_INT(12, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+
+    /* And a genuine 0% is not mistaken for "no reading" and overwritten. */
+    t.batt_pct = 0u;
+    TEST_ASSERT_EQUAL_INT(0, pack(&t, CAMERA_CAN_STATE_IDLE).pct);
+}
+
+/* ---- Time ---------------------------------------------------------------- */
+
+void test_time_for_each_card_state(void)
+{
+    static const struct { camera_sd_state_t sd; int with_90_min; } rows[] = {
+        { CAMERA_SD_UNKNOWN,      90 },   /* older cameras report no card state */
+        { CAMERA_SD_OK,           90 },
+        { CAMERA_SD_FULL,          0 },
+        { CAMERA_SD_REMOVED,      -2 },
+        { CAMERA_SD_FORMAT_ERROR, -2 },
+        { CAMERA_SD_BUSY,         90 },   /* clears by itself: not an error */
+        { CAMERA_SD_SWAPPED,      -2 },
+    };
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        camera_telemetry_t t = healthy_telemetry();
+        t.sd_state = rows[i].sd;
+        char msg[32];
+        snprintf(msg, sizeof(msg), "sd_state=%d", (int)rows[i].sd);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(rows[i].with_90_min,
+            pack(&t, CAMERA_CAN_STATE_IDLE).time, msg);
+    }
+}
+
+void test_missing_card_beats_zero_minutes(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    t.sd_state = CAMERA_SD_REMOVED;
+    t.rec_min_remaining = 0u;
+    TEST_ASSERT_EQUAL_INT(-2, pack(&t, CAMERA_CAN_STATE_IDLE).time);
+}
+
+void test_time_unknown_is_not_full(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    t.rec_min_remaining = (uint16_t)CAMERA_REC_MIN_UNKNOWN;
+    TEST_ASSERT_EQUAL_INT(-1, pack(&t, CAMERA_CAN_STATE_IDLE).time);
+    t.rec_min_remaining = 0u;
+    TEST_ASSERT_EQUAL_INT(0, pack(&t, CAMERA_CAN_STATE_IDLE).time);
+}
+
+void test_time_is_never_negative_by_accident(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    t.rec_min_remaining = (uint16_t)CAMERA_REC_MIN_MAX;
+    TEST_ASSERT_EQUAL_INT(32767, pack(&t, CAMERA_CAN_STATE_IDLE).time);
+
+    /* The scaler never produces more, but the packer must not trust that. */
+    t.rec_min_remaining = 0x8000u;
+    TEST_ASSERT_EQUAL_INT(32767, pack(&t, CAMERA_CAN_STATE_IDLE).time);
+    t.rec_min_remaining = 0xFFFEu;
+    TEST_ASSERT_EQUAL_INT(32767, pack(&t, CAMERA_CAN_STATE_IDLE).time);
+}
+
+/* ---- GPS ----------------------------------------------------------------- */
+
+void test_gps_has_three_distinct_values(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    t.gps = CAMERA_GPS_LOCKED;
+    TEST_ASSERT_EQUAL_INT(1, pack(&t, CAMERA_CAN_STATE_IDLE).gps);
+    t.gps = CAMERA_GPS_NO_LOCK;
+    TEST_ASSERT_EQUAL_INT(0, pack(&t, CAMERA_CAN_STATE_IDLE).gps);
+    t.gps = CAMERA_GPS_UNKNOWN;
+    TEST_ASSERT_EQUAL_INT(-1, pack(&t, CAMERA_CAN_STATE_IDLE).gps);
+}
+
+/* ---- Connection gates every reading -------------------------------------- */
+
+void test_leftover_readings_are_not_sent(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    t.charging = true;
+    expect("leftovers, disconnected",
+           pack(&t, CAMERA_CAN_STATE_DISCONNECTED), -2, -1, -1, -1, -1);
+    expect("leftovers, empty slot",
+           pack(&t, CAMERA_CAN_STATE_UNDEFINED), -1, -1, -1, -1, -1);
+
+    /* A leftover live flag is not the remembered one. */
+    t.overheating = true;
+    TEST_ASSERT_EQUAL_INT(-1, pack(&t, CAMERA_CAN_STATE_DISCONNECTED).battery);
+}
+
+void test_status_is_never_zero(void)
+{
+    camera_telemetry_t t = healthy_telemetry();
+    for (int s = CAMERA_CAN_STATE_UNDEFINED; s <= CAMERA_CAN_STATE_RECORDING; s++) {
+        TEST_ASSERT_NOT_EQUAL_INT(0, pack(&t, (camera_can_state_t)s).status);
+    }
+}
+
+/* ---- Shutter gate (camera-manager.md §13.3c) ----------------------------- */
+
+void test_sd_gate_blocks_only_a_removed_card(void)
+{
+    TEST_ASSERT_TRUE(telemetry_sd_blocks_recording(CAMERA_SD_REMOVED));
+}
+
+void test_sd_gate_never_blocks_on_unknown(void)
+{
+    /* The load-bearing case.  UNKNOWN is what a Hero 4 over RC emulation, the
+     * USB driver, and any slot whose first poll has not landed all report —
+     * gating on it would silently break the shutter for them. */
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_UNKNOWN));
+}
+
+void test_sd_gate_passes_every_card_present_state(void)
+{
+    /* A card is in the slot in all of these.  Whether it can be written to is
+     * the camera's call, not ours. */
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_OK));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_FULL));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_FORMAT_ERROR));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_BUSY));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(CAMERA_SD_SWAPPED));
+}
+
+void test_sd_gate_follows_the_gopro_remap(void)
+{
+    /* End to end from the wire: GoPro's raw 2 is the one value that must stop
+     * a shutter command, and its -1 (0xFF) must not. */
+    TEST_ASSERT_TRUE(telemetry_sd_blocks_recording(
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_REMOVED)));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_UNKNOWN)));
+    TEST_ASSERT_FALSE(telemetry_sd_blocks_recording(
+        telemetry_sd_state_from_gopro(CAMERA_SD_RAW_OK)));
 }
 
 int main(void)
@@ -371,17 +570,30 @@ int main(void)
     RUN_TEST(test_sd_remap_minus_one_is_unknown);
     RUN_TEST(test_sd_remap_undefined_values_are_unknown);
     RUN_TEST(test_sd_remap_output_always_fits_one_byte);
-    RUN_TEST(test_all_unknown_packs_sentinels);
-    RUN_TEST(test_null_telemetry_still_yields_wellformed_frame);
-    RUN_TEST(test_zero_is_distinct_from_unknown);
-    RUN_TEST(test_battery_full_range_passes_through);
-    RUN_TEST(test_each_flag_bit_in_isolation);
-    RUN_TEST(test_flag_bits_are_distinct);
-    RUN_TEST(test_overheating_live_and_latched_together);
-    RUN_TEST(test_latched_survives_all_fields_unknown);
-    RUN_TEST(test_minutes_little_endian_byte_order);
-    RUN_TEST(test_sd_state_round_trips);
-    RUN_TEST(test_recording_state_round_trips);
-    RUN_TEST(test_reserved_bytes_always_zero);
+    RUN_TEST(test_situations_table);
+    RUN_TEST(test_exact_wire_bytes);
+    RUN_TEST(test_null_out_is_a_no_op);
+    RUN_TEST(test_battery_priority);
+    RUN_TEST(test_battery_bars_pass_through);
+    RUN_TEST(test_silence_is_not_a_missing_battery);
+    RUN_TEST(test_overheat_is_remembered_until_the_camera_is_heard_from);
+    RUN_TEST(test_pct_full_range_passes_through);
+    RUN_TEST(test_pct_never_leaves_its_range);
+    RUN_TEST(test_pct_survives_charging_and_overheating);
+    RUN_TEST(test_pct_not_available_without_a_battery);
+    RUN_TEST(test_pct_from_bars_mapping);
+    RUN_TEST(test_pct_from_bars_rejects_non_levels);
+    RUN_TEST(test_pct_derived_only_when_camera_reports_none);
+    RUN_TEST(test_time_for_each_card_state);
+    RUN_TEST(test_missing_card_beats_zero_minutes);
+    RUN_TEST(test_time_unknown_is_not_full);
+    RUN_TEST(test_time_is_never_negative_by_accident);
+    RUN_TEST(test_gps_has_three_distinct_values);
+    RUN_TEST(test_leftover_readings_are_not_sent);
+    RUN_TEST(test_status_is_never_zero);
+    RUN_TEST(test_sd_gate_blocks_only_a_removed_card);
+    RUN_TEST(test_sd_gate_never_blocks_on_unknown);
+    RUN_TEST(test_sd_gate_passes_every_card_present_state);
+    RUN_TEST(test_sd_gate_follows_the_gopro_remap);
     return UNITY_END();
 }

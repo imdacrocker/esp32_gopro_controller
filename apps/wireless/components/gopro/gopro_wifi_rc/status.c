@@ -24,12 +24,9 @@ static const char *TAG = "gopro_rc/status";
 
 /* ---- Status-response decode (§17.2.4) ------------------------------------ */
 
-void rc_parse_st_response(int slot, const uint8_t *buf, int len)
+void rc_parse_st_response(gopro_wifi_rc_ctx_t *ctx, const uint8_t *buf, int len)
 {
-    if (slot < 0 || slot >= CAMERA_MAX_SLOTS) return;
     if (len < RC_RESP_MIN_BYTES) return;
-
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
 
     uint8_t pwr   = buf[RC_RESP_PWR_OFFSET];
     uint8_t state = buf[RC_RESP_STATE_OFFSET];
@@ -46,7 +43,7 @@ void rc_parse_st_response(int slot, const uint8_t *buf, int len)
 
     if (next != ctx->recording_status) {
         ESP_LOGD(TAG, "slot %d: %s → %s",
-                 slot,
+                 ctx->slot,
                  ctx->recording_status == CAMERA_RECORDING_ACTIVE ? "recording" :
                  ctx->recording_status == CAMERA_RECORDING_IDLE   ? "idle"      :
                                                                     "unknown",
@@ -68,11 +65,11 @@ void rc_parse_st_response(int slot, const uint8_t *buf, int len)
  * Strings are not NUL-terminated; we use the length prefixes to carve them
  * out and copy into ctx with caps to fit the per-slot buffers.
  */
-void rc_parse_cv_response(int slot, const uint8_t *buf, int len)
+void rc_parse_cv_response(gopro_wifi_rc_ctx_t *ctx, const uint8_t *buf, int len)
 {
-    if (slot < 0 || slot >= CAMERA_MAX_SLOTS) return;
     if (len <= RC_CV_RESP_FW_LEN_OFFSET) return;  /* not enough bytes for fw_len */
 
+    int       slot       = ctx->slot;
     int       fw_len_off = RC_CV_RESP_FW_LEN_OFFSET;
     uint8_t   fw_len     = buf[fw_len_off];
     int       fw_off     = fw_len_off + 1;
@@ -93,8 +90,6 @@ void rc_parse_cv_response(int slot, const uint8_t *buf, int len)
         return;
     }
 
-    gopro_wifi_rc_ctx_t *ctx = &s_ctx[slot];
-
     int fw_copy = fw_len < (int)sizeof(ctx->parsed_firmware) - 1
                   ? fw_len : (int)sizeof(ctx->parsed_firmware) - 1;
     memcpy(ctx->parsed_firmware, &buf[fw_off], fw_copy);
@@ -109,8 +104,7 @@ void rc_parse_cv_response(int slot, const uint8_t *buf, int len)
              slot, ctx->parsed_model_name, ctx->parsed_firmware);
 
     /* Hand off to the work task to do the (lock-taking, NVS-writing) apply. */
-    rc_work_cmd_t cmd = { .type = RC_CMD_APPLY_CV,
-                          .slot_cmd = { .slot = slot } };
+    rc_work_cmd_t cmd = { .type = RC_CMD_APPLY_CV, .ctx = ctx };
     xQueueSend(s_work_queue, &cmd, 0);
 }
 
@@ -127,6 +121,7 @@ void rc_handle_status_poll_all(void)
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
         gopro_wifi_rc_ctx_t *ctx = &s_ctx[i];
         if (ctx->last_ip == 0) continue;
+        if (camera_manager_find_by_mac(ctx->mac) < 0) continue;   /* removed */
         rc_send_st(ctx->last_ip);
     }
 }

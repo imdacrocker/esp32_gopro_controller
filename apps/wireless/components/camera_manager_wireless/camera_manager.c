@@ -84,7 +84,9 @@ typedef struct {
 
     /* WiFi (§7.3) */
     wifi_cam_status_t wifi_status;
-    uint32_t          ip_addr;
+    uint32_t          ip_addr;          /* live: set on DHCP, cleared on
+                                           disconnect.  Contrast last_ip,
+                                           which is persisted and kept. */
     bool              wifi_associated;  /* true between SoftAP station join
                                            and disassociation events; RC
                                            cameras only */
@@ -464,11 +466,25 @@ void camera_manager_on_station_ip(const uint8_t mac[6], uint32_t ip)
     if (slot < 0) return;
 
     lock();
+    /*
+     * Two addresses, deliberately: last_ip is persisted and survives the
+     * camera going away, so it can be used to reach a sleeping camera on
+     * reconnect; ip_addr is RAM-only and means "reachable right now", which
+     * is why camera_manager_on_wifi_disconnected clears it and does not
+     * clear last_ip.
+     *
+     * ip_addr was previously never assigned — only zeroed on disconnect — so
+     * camera_manager_get_slot_info copied a permanent zero and the API's `ip`
+     * field was empty for every camera, on every build, since the field was
+     * introduced. Setting it here is what makes that clear-on-disconnect
+     * mean something.
+     */
     s_slots[slot].last_ip         = ip;
+    s_slots[slot].ip_addr         = ip;
     s_slots[slot].wifi_associated = true;  /* DHCP implies association */
     unlock();
 
-    ESP_LOGD(TAG, "slot %d: last_ip updated", slot);
+    ESP_LOGD(TAG, "slot %d: ip updated", slot);
 }
 
 void camera_manager_on_station_associated(const uint8_t mac[6])
@@ -477,6 +493,22 @@ void camera_manager_on_station_associated(const uint8_t mac[6])
     if (slot < 0) return;
     lock();
     s_slots[slot].wifi_associated = true;
+    /*
+     * A camera that still holds its DHCP lease re-associates WITHOUT asking
+     * for one, so camera_manager_on_station_ip never fires for it and the
+     * live address would stay zero for the whole session — which is the
+     * common case, not the exception: the RC driver's "associated (no DHCP)"
+     * path primes itself from this same cached address and talks to the
+     * camera on it.  Reflect it here so `ip_addr` means what it says.
+     *
+     * If the cache is stale and the camera does take a fresh lease,
+     * on_station_ip overwrites this; if it is stale and the camera does not,
+     * the driver fails to reach it and the slot never goes ready, so no
+     * telemetry is published against a wrong address.
+     */
+    if (s_slots[slot].last_ip != 0) {
+        s_slots[slot].ip_addr = s_slots[slot].last_ip;
+    }
     unlock();
     ESP_LOGD(TAG, "slot %d: station associated", slot);
 }
@@ -937,6 +969,30 @@ bool camera_manager_should_reconnect_ble_addr(ble_addr_t addr)
     bool ok = !s_slots[slot].needs_repair;
     unlock();
     return ok;
+}
+
+/*
+ * ble_core is_peer_linked callback: true while this camera's slot holds a
+ * working BLE link.
+ *
+ * Same predicate as the connected arm of camera_manager_has_disconnected_
+ * cameras(), per address instead of across all slots.  READY counts as well as
+ * CONNECTED: a slot part-way through its readiness sequence is mid-handshake on
+ * a live link, and redialling it is the one thing that must not happen.
+ *
+ * An address with no slot reads false — ble_core only asks about peers
+ * is_known_addr() already recognised, so that is the defensive branch, and
+ * false leaves ble_core on its NimBLE-only fallback.
+ */
+bool camera_manager_is_ble_addr_linked(ble_addr_t addr)
+{
+    int slot = camera_manager_find_by_mac(addr.val);
+    if (slot < 0) return false;
+    lock();
+    bool linked = (s_slots[slot].ble_status == CAM_BLE_CONNECTED ||
+                   s_slots[slot].ble_status == CAM_BLE_READY);
+    unlock();
+    return linked;
 }
 
 static const char *repair_reason_str(uint8_t r)

@@ -10,6 +10,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "open_gopro_ble_internal.h"
+#include "cam_core.h"
 #include "camera_manager_ble.h"   /* camera_manager_on_ble_bond_ok */
 #include "shutdown_manager.h"
 
@@ -25,7 +26,13 @@ static const char *TAG = "gopro_ble/pair";
 static int on_mtu_exchanged(uint16_t conn_handle, const struct ble_gatt_error *error,
                              uint16_t mtu, void *arg)
 {
-    gopro_ble_ctx_t *ctx = (gopro_ble_ctx_t *)arg;
+    /* Resolved through the link-epoch token: an exchange owed to a link that
+     * has since dropped must not start discovery on the one that replaced it.
+     * See link_epoch in open_gopro_ble_internal.h. */
+    gopro_ble_ctx_t *ctx = gopro_gatt_ctx_from_token(conn_handle, arg);
+    if (!ctx) {
+        return 0;
+    }
     if (error->status == 0) {
         ctx->negotiated_mtu = mtu;
         ESP_LOGI(TAG, "slot %d: MTU exchanged, negotiated mtu=%u",
@@ -76,7 +83,7 @@ void gopro_on_connected(uint16_t conn_handle, ble_addr_t addr)
         return;
     }
 
-    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
+    gopro_ble_ctx_t *ctx = gopro_ctx_for_mac(addr.val);
     if (!ctx) {
         return;
     }
@@ -127,9 +134,18 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
      * flag on this slot. */
     camera_manager_on_ble_bond_ok(addr.val);
 
-    gopro_ble_ctx_t *ctx = gopro_ctx_by_slot(slot);
+    gopro_ble_ctx_t *ctx = gopro_ctx_for_mac(addr.val);
     if (!ctx) {
+        ESP_LOGW(TAG, "slot %d: a removed camera is still disconnecting — "
+                      "dropping conn=%d, try again", slot, conn_handle);
+        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         return;
+    }
+
+    /* cam_core keeps ctx->slot current, but only once a driver is attached,
+     * which for a new camera is after it reports its model. */
+    if (!cam_core_slot_has_driver(slot)) {
+        ctx->slot = slot;
     }
 
     ctx->conn_handle    = conn_handle;
@@ -148,7 +164,8 @@ void gopro_on_encrypted(uint16_t conn_handle, ble_addr_t addr)
      * it, and the default 23-byte MTU prevents larger protobuf commands
      * (e.g. RequestConnectNew) from fitting in a single ATT Write Request.
      */
-    int rc = ble_gattc_exchange_mtu(conn_handle, on_mtu_exchanged, ctx);
+    int rc = ble_gattc_exchange_mtu(conn_handle, on_mtu_exchanged,
+                                     GOPRO_GATT_TOKEN(ctx));
     if (rc != 0) {
         ESP_LOGW(TAG, "slot %d: ble_gattc_exchange_mtu rc=%d, proceeding with mtu=%d",
                  slot, rc, ctx->negotiated_mtu);
@@ -185,7 +202,11 @@ void gopro_on_disconnected(uint16_t conn_handle, ble_addr_t addr,
     gopro_status_poll_stop(ctx);
     gopro_query_free(ctx);
 
-    /* Clear BLE context state. */
+    /* Clear BLE context state.  Bumping the epoch retires every GATT
+     * callback still owed to this link, so none of them can drive the
+     * discovery chain in gatt.c once the slot reconnects — conn handles are
+     * reused, so the handle alone would not tell them apart. */
+    ctx->link_epoch++;
     memset(&ctx->gatt, 0, sizeof(ctx->gatt));
     ctx->conn_handle           = GOPRO_CONN_NONE;
     ctx->negotiated_mtu        = 0;

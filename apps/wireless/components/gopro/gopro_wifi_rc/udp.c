@@ -86,7 +86,12 @@ static void log_tx(const char *what, uint32_t ip, size_t len)
     char ip_str[16];
     ip4_addr_t a = { .addr = ip };
     ip4addr_ntoa_r(&a, ip_str, sizeof(ip_str));
-    ESP_LOGD(TAG, "TX %s → %s:%d (%u bytes)",
+    /* VERBOSE, not DEBUG: this fires for every keepalive (3 s) and every
+     * status probe (5 s) on every RC slot.  The diagnostic ring captures
+     * DEBUG (log_ring_init raises "*" to ESP_LOG_DEBUG), so at DEBUG this
+     * one line plus its RX counterparts crowded everything else out of the
+     * 64 kB ring in under five minutes.  See the RX task for the full note. */
+    ESP_LOGV(TAG, "TX %s → %s:%d (%u bytes)",
              what, ip_str, RC_UDP_TX_PORT, (unsigned)len);
 }
 
@@ -172,21 +177,23 @@ void rc_send_wol(uint32_t ip, const uint8_t mac[6])
 /* ---- UDP RX task --------------------------------------------------------- */
 
 /*
- * Find the slot whose ctx->last_ip matches src_ip (and last_ip != 0).
- * Returns -1 if no slot is currently associated with that source IP.
+ * Find the camera whose ctx->last_ip matches src_ip (and last_ip != 0).
+ * Returns NULL if no registered camera has that source IP; a removed camera's
+ * context keeps its last_ip until it is reused, so it has to be skipped.
  */
-static int find_slot_by_ip(uint32_t src_ip)
+static gopro_wifi_rc_ctx_t *find_ctx_by_ip(uint32_t src_ip)
 {
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
-        if (s_ctx[i].last_ip == src_ip && s_ctx[i].last_ip != 0) {
-            return i;
+        if (s_ctx[i].last_ip == src_ip && s_ctx[i].last_ip != 0 &&
+            camera_manager_find_by_mac(s_ctx[i].mac) >= 0) {
+            return &s_ctx[i];
         }
     }
-    return -1;
+    return NULL;
 }
 
 /*
- * Common bookkeeping for any datagram we receive from a known slot's IP:
+ * Common bookkeeping for any datagram we receive from a known camera's IP:
  *   - Refresh last_response_tick (drives the WoL silence watchdog)
  *   - If the slot is not yet wifi_ready, post CMD_PROMOTE so the work task
  *     flips the flag, applies cv data if it has already arrived (or nudges
@@ -196,13 +203,12 @@ static int find_slot_by_ip(uint32_t src_ip)
  * stores are atomic, so the single-writer (this task) / single-reader
  * (work task in keepalive_tick) pattern needs no mutex.
  */
-static void on_response_from_slot(int slot)
+static void on_response(gopro_wifi_rc_ctx_t *ctx)
 {
-    s_ctx[slot].last_response_tick = xTaskGetTickCount();
+    ctx->last_response_tick = xTaskGetTickCount();
 
-    if (!s_ctx[slot].wifi_ready) {
-        rc_work_cmd_t cmd = { .type = RC_CMD_PROMOTE,
-                              .slot_cmd = { .slot = slot } };
+    if (!ctx->wifi_ready) {
+        rc_work_cmd_t cmd = { .type = RC_CMD_PROMOTE, .ctx = ctx };
         xQueueSend(s_work_queue, &cmd, 0);
     }
 }
@@ -240,9 +246,22 @@ void rc_udp_rx_task(void *arg)
 
         uint32_t src_ip = src.sin_addr.s_addr;
 
-        /* DEBUG-TRACE: log every received datagram with source, length, and
-         * a few key bytes (first byte + bytes 11-12 if it's a binary frame).
-         * Lower to LOGD once the legacy protocol is stable on hardware. */
+        /*
+         * Per-datagram trace: source, length, first byte, and the bytes 11-12
+         * opcode if it is a binary frame.
+         *
+         * VERBOSE, not DEBUG.  The diagnostic ring captures DEBUG — log_ring_init
+         * raises "*" to ESP_LOG_DEBUG and then silences a denylist of noisy
+         * ESP-IDF tags, which this component is not on — so "DEBUG" here meant
+         * "in every field capture", not "available when troubleshooting".  One
+         * connected Hero 4 answering a 3 s keepalive and a 5 s status probe
+         * emitted ~180 lines/min through this task, and a capture taken after a
+         * 34-minute run held 81% gopro_rc/udp and under 1% gopro_ble — the ring
+         * covered only its last 4 min 46 s, so the reported fault had already
+         * been evicted.  VERBOSE keeps these compiled in
+         * (CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y) and off unless someone raises
+         * this tag deliberately.
+         */
         char src_str[16];
         ip4_addr_t src_a = { .addr = src_ip };
         ip4addr_ntoa_r(&src_a, src_str, sizeof(src_str));
@@ -257,23 +276,24 @@ void rc_udp_rx_task(void *arg)
                 snprintf(opcode_str, sizeof(opcode_str), "%02x%02x", o0, o1);
             }
         }
-        ESP_LOGD(TAG, "RX %s:%d (%d bytes) first=0x%02x op='%s'",
+        ESP_LOGV(TAG, "RX %s:%d (%d bytes) first=0x%02x op='%s'",
                  src_str, ntohs(src.sin_port), n, buf[0], opcode_str);
 
-        /* Hex+ASCII dump at DEBUG so it's available when troubleshooting a
-         * new camera but doesn't spam during normal operation. */
-        ESP_LOG_BUFFER_HEXDUMP(TAG, buf, n, ESP_LOG_DEBUG);
+        /* Hex+ASCII dump — the single largest consumer of the ring when this
+         * ran at DEBUG: one to two lines of ~80 bytes for every datagram. */
+        ESP_LOG_BUFFER_HEXDUMP(TAG, buf, n, ESP_LOG_VERBOSE);
 
-        int slot = find_slot_by_ip(src_ip);
-        if (slot < 0) {
+        gopro_wifi_rc_ctx_t *ctx = find_ctx_by_ip(src_ip);
+        if (!ctx) {
             ESP_LOGI(TAG, "  └ unknown source — ignored");
             continue;
         }
+        int slot = ctx->slot;
 
         /* Keepalive ACK — first byte is `_` (0x5F). */
         if (buf[0] == RC_UDP_KEEPALIVE_ACK_BYTE) {
-            ESP_LOGD(TAG, "  └ slot %d: keepalive ACK", slot);
-            on_response_from_slot(slot);
+            ESP_LOGV(TAG, "  └ slot %d: keepalive ACK", slot);
+            on_response(ctx);
             continue;
         }
 
@@ -281,13 +301,13 @@ void rc_udp_rx_task(void *arg)
         if (n >= RC_RESP_MIN_BYTES &&
             buf[RC_RESP_OPCODE_OFFSET]     == 's' &&
             buf[RC_RESP_OPCODE_OFFSET + 1] == 't') {
-            ESP_LOGD(TAG, "  └ slot %d: st response (pwr=%u mode=%u state=%u)",
+            ESP_LOGV(TAG, "  └ slot %d: st response (pwr=%u mode=%u state=%u)",
                      slot,
                      (unsigned)buf[RC_RESP_PWR_OFFSET],
                      (unsigned)buf[RC_RESP_MODE_OFFSET],
                      (unsigned)buf[RC_RESP_STATE_OFFSET]);
-            rc_parse_st_response(slot, buf, n);
-            on_response_from_slot(slot);
+            rc_parse_st_response(ctx, buf, n);
+            on_response(ctx);
             continue;
         }
 
@@ -302,7 +322,7 @@ void rc_udp_rx_task(void *arg)
                      slot,
                      n > RC_RESP_OPCODE_OFFSET + 2 ?
                          (unsigned)buf[RC_RESP_OPCODE_OFFSET + 2] : 0);
-            on_response_from_slot(slot);
+            on_response(ctx);
             continue;
         }
 
@@ -315,8 +335,8 @@ void rc_udp_rx_task(void *arg)
             buf[RC_RESP_OPCODE_OFFSET]     == 'c' &&
             buf[RC_RESP_OPCODE_OFFSET + 1] == 'v') {
             ESP_LOGI(TAG, "  └ slot %d: cv response (%d bytes)", slot, n);
-            rc_parse_cv_response(slot, buf, n);
-            on_response_from_slot(slot);
+            rc_parse_cv_response(ctx, buf, n);
+            on_response(ctx);
             continue;
         }
 

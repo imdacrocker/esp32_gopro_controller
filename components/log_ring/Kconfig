@@ -2,10 +2,22 @@ menu "Log Ring"
 
 config LOG_RING_SIZE_KB
     int "Ring buffer size (KB)"
-    default 64
-    range 8 256
+    default 1024
+    range 8 4096
     help
-        Size of the in-RAM log ring buffer. Consumes static (.bss) memory.
-        Larger values capture more history at the cost of internal SRAM.
+        Size of the diagnostic log ring buffer, allocated from PSRAM
+        (MALLOC_CAP_SPIRAM) at the top of app_main. Costs no internal DRAM.
+
+        Must be a power of two: the ring indexes itself with a modulo that
+        the compiler reduces to an AND mask only for power-of-two sizes.
+        A _Static_assert in log_ring.c enforces this.
+
+        The scarce resource is minutes of captured history, not bytes --
+        see docs/design/log-capture.md section 10.1 for measured rates.
+        1024 KB covers roughly a day of current steady-state logging, or
+        about an hour with the per-packet sites turned up to DEBUG.
+
+        An app built without PSRAM gets no ring at all (capture is simply
+        disabled; console logging is unaffected).
 
 endmenu

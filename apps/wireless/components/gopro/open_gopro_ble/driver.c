@@ -1,5 +1,5 @@
 /*
- * driver.c — Component init, per-slot context table, discovery list, and
+ * driver.c — Component init, per-camera context table, discovery list, and
  * the camera_driver_t vtable for BLE-control GoPro models.
  *
  * Threading:
@@ -19,22 +19,61 @@
 #include "host/ble_gap.h"
 #include "open_gopro_ble_internal.h"
 #include "camera_manager_ble.h"   /* camera_manager_is_known_ble_addr */
+#include "driver_ctx_pick.h"
 #include "ble_core.h"
 #include "gopro_model.h"
 #include "shutdown_manager.h"
 
 static const char *TAG = "gopro_ble";
 
-/* ---- Per-slot context table ---------------------------------------------- */
+/* ---- Per-camera context table -------------------------------------------- */
 
 static gopro_ble_ctx_t s_ctx[CAMERA_MAX_SLOTS];
 
-gopro_ble_ctx_t *gopro_ctx_by_slot(int slot)
+/*
+ * A context is in use while its camera is registered, and also while its link
+ * is up: a camera removed while connected stays connected until the bond purge
+ * hangs up, and its callbacks still land here.
+ */
+gopro_ble_ctx_t *gopro_ctx_for_mac(const uint8_t mac[6])
 {
-    if (slot < 0 || slot >= CAMERA_MAX_SLOTS) {
+    driver_ctx_owner_t owners[CAMERA_MAX_SLOTS];
+    for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
+        memcpy(owners[i].mac, s_ctx[i].mac, sizeof(owners[i].mac));
+        owners[i].in_use = s_ctx[i].conn_handle != GOPRO_CONN_NONE ||
+                           camera_manager_find_by_mac(s_ctx[i].mac) >= 0;
+    }
+    int idx = driver_ctx_pick(owners, CAMERA_MAX_SLOTS, mac);
+    if (idx < 0) {
         return NULL;
     }
-    return &s_ctx[slot];
+    memcpy(s_ctx[idx].mac, mac, sizeof(s_ctx[idx].mac));
+    return &s_ctx[idx];
+}
+
+/*
+ * Index of a context within s_ctx[], and the reverse lookup.
+ *
+ * NOT the same as ctx->slot: cam_core renumbers slots on removal and on a
+ * user reorder (camera_manager compacts s_slots[] and calls
+ * update_slot_index), while s_ctx[] itself is never permuted — so ctx->slot
+ * and the array index diverge from then on.  The index is what stays put, so
+ * it is what GOPRO_GATT_TOKEN packs to name a context across a callback.
+ */
+int gopro_ctx_index(const gopro_ble_ctx_t *ctx)
+{
+    if (!ctx || ctx < s_ctx || ctx >= s_ctx + CAMERA_MAX_SLOTS) {
+        return -1;
+    }
+    return (int)(ctx - s_ctx);
+}
+
+gopro_ble_ctx_t *gopro_ctx_by_index(int idx)
+{
+    if (idx < 0 || idx >= CAMERA_MAX_SLOTS) {
+        return NULL;
+    }
+    return &s_ctx[idx];
 }
 
 gopro_ble_ctx_t *gopro_ctx_by_conn(uint16_t conn_handle)
@@ -175,10 +214,11 @@ void open_gopro_ble_sync_time_all(void)
     int skipped_disconnected = 0;
     for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
         gopro_ble_ctx_t *ctx = &s_ctx[i];
-        if (!gopro_model_uses_ble_control(camera_manager_get_model(i))) continue;
+        int slot = camera_manager_find_by_mac(ctx->mac);
+        if (!gopro_model_uses_ble_control(camera_manager_get_model(slot))) continue;
         considered++;
         if (ctx->conn_handle == GOPRO_CONN_NONE) {
-            ESP_LOGI(TAG, "slot %d: datetime (BLE) skipped — not connected", i);
+            ESP_LOGI(TAG, "slot %d: datetime (BLE) skipped — not connected", slot);
             skipped_disconnected++;
             continue;
         }
@@ -237,7 +277,7 @@ static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
     if (!ctx || !out) return;
 
     /*
-     * Six independent atomic loads, no lock — this runs on can_manager's TX
+     * Independent atomic loads, no lock — this runs on can_manager's TX
      * timer and on the HTTP task, while the writer is the NimBLE host task.
      * Fields are not mutually consistent by design; see the note on the
      * cache fields in open_gopro_ble_internal.h.
@@ -246,11 +286,14 @@ static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
      * because it has to outlive this context.
      */
     out->batt_pct          = atomic_load(&ctx->tele_batt_pct);
+    out->batt_bars         = atomic_load(&ctx->tele_batt_bars);
     out->charging          = atomic_load(&ctx->tele_charging);
+    out->no_battery        = atomic_load(&ctx->tele_no_battery);
     out->overheating       = atomic_load(&ctx->tele_overheating);
     out->cold              = atomic_load(&ctx->tele_cold);
     out->sd_state          = (camera_sd_state_t)atomic_load(&ctx->tele_sd_state);
     out->rec_min_remaining = atomic_load(&ctx->tele_rec_min);
+    out->gps               = (camera_gps_state_t)atomic_load(&ctx->tele_gps);
 }
 
 static esp_err_t drv_sleep(void *arg)
@@ -314,9 +357,13 @@ static bool model_matches(camera_model_t model)
 
 static void *ctx_create(int slot)
 {
-    /* The context already exists in s_ctx[]; just hand back the pointer.
-     * conn_handle / cached_status are zero-initialised in open_gopro_ble_init. */
-    gopro_ble_ctx_t *ctx = &s_ctx[slot];
+    /* A camera being paired already has a context from gopro_on_encrypted, with
+     * a live link in it, so only the fields below are reset.  There are as many
+     * contexts as slots, so one loaded at boot always gets one too. */
+    camera_slot_info_t info = { 0 };
+    camera_manager_get_slot_info(slot, &info);
+    gopro_ble_ctx_t *ctx = gopro_ctx_for_mac(info.mac);
+    configASSERT(ctx);
     ctx->slot          = slot;
     ctx->cached_status = CAMERA_RECORDING_UNKNOWN;
     gopro_telemetry_reset(ctx);
@@ -359,6 +406,7 @@ void open_gopro_ble_init(void)
         .is_shutdown_active        = shutdown_manager_is_active,
         .on_bond_failed            = camera_manager_on_ble_bond_failed,
         .should_reconnect          = camera_manager_should_reconnect_ble_addr,
+        .is_peer_linked            = camera_manager_is_ble_addr_linked,
     };
     ble_core_register_callbacks(&cbs);
 

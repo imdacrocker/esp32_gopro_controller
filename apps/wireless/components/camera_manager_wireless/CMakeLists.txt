@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "camera_manager.c"
+        "driver_ctx_pick.c"
         "pair_attempt.c"
     INCLUDE_DIRS
         "include"

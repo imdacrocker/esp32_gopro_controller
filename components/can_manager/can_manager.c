@@ -3,7 +3,10 @@
  *
  * Hardware: 1 Mbps, TX=GPIO7, RX=GPIO6, standard 11-bit IDs.
  * Receives:  0x600 (RaceCapture logging command), 0x602 (GPS UTC timestamp).
- * Transmits: 0x601 (camera status) at 5 Hz via esp_timer.
+ * Transmits: 0x601 (controller status) and 0x610..0x613 (per-camera
+ *            telemetry), each once a second and evenly spaced, via esp_timer.
+ *            On shutdown-complete those frames carry a short all-off burst
+ *            and then stop (shutdown.md §6.3).
  *
  * RX model: on_rx_done ISR callback reads the frame and enqueues it to a
  * FreeRTOS queue; the RX task (priority 5, core 1) dequeues and processes.
@@ -12,6 +15,7 @@
 #include "can_manager.h"
 #include "cam_core.h"
 #include "shutdown_manager.h"
+#include "tx_schedule.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_twai.h"
@@ -32,22 +36,40 @@ static const char *TAG = "can_manager";
 #define CAN_TX_GPIO          7
 #define CAN_RX_GPIO          6
 /*
- * One TX tick now enqueues 1 camera-status frame plus CAMERA_MAX_SLOTS
- * telemetry frames (5 at four slots), where it used to enqueue 1.  The
- * hardware drains that in well under 2 ms even at 250 kbit/s, so the deeper
- * queue is headroom for a transient stall rather than steady-state need —
- * but at depth 8 a single tick would have filled most of the queue.
+ * One TX tick enqueues one frame, so this depth is headroom for a transient
+ * stall rather than steady-state need: 16 is about three seconds of frames.
  */
 #define CAN_TX_QUEUE_DEPTH   16
 
 /* ---- Protocol constants (§14.2) ------------------------------------------ *
  *
- * The four CAN identifiers (logging command, camera status, GPS UTC, shutdown
- * request) are no longer hard-coded — they're user-configurable per
- * docs/design/can-id-configuration.md.  Defaults still match the §14.2 values:
- * 0x600/0x601/0x602/0x603, all standard 11-bit.  See CHANNEL_DEFAULTS below. */
+ * The CAN identifiers (logging command, controller status, GPS UTC, shutdown
+ * request, camera telemetry base) are not hard-coded — they're
+ * user-configurable per docs/design/can-id-configuration.md.  Defaults:
+ * 0x600-0x603 and a 0x610 telemetry base, all standard 11-bit.  See
+ * CHANNEL_DEFAULTS below. */
 
-#define STATUS_TX_PERIOD_US  200000   /* 5 Hz */
+/*
+ * TX cadence.  Every frame goes out once a second, not the 5 Hz this used to
+ * run at.
+ *
+ * Everything on this channel is informational — a glance-at-it check that a
+ * camera is connected, charging and has card space.  Nothing downstream needs
+ * these samples to line up with anything, and the underlying BLE status poll
+ * only refreshes every 5 s, so 5 Hz was oversampling the source by 25x.
+ *
+ * The one genuinely latency-sensitive path on this bus is RX, not TX: a 0x600
+ * frame flipping isLogging must reach the shutter as fast as possible.  That
+ * path is ISR -> queue -> rx_task -> cam_core_set_desired_all(), which
+ * dispatches to the driver synchronously and never waits on this timer.
+ *
+ * The timer itself fires once per FRAME, not once per round: the frames are
+ * spaced evenly across the second (200 ms apart at four slots) because
+ * RaceCapture's Lua receive queue holds only five frames for the whole bus and
+ * drops the rest (can-channel-states.md §6).
+ */
+#define TX_ROUND_PERIOD_US   1000000   /* each frame once a second */
+#define TX_TICK_PERIOD_US    (TX_ROUND_PERIOD_US / CAN_TX_ROUND_FRAMES)
 #define WATCHDOG_TIMEOUT_US  5000000  /* 5 s  */
 
 /* First valid 0x602 timestamp: 2020-01-01 00:00:00 UTC in ms */
@@ -65,6 +87,8 @@ static const char *TAG = "can_manager";
  * is treated as missing and the default is substituted (and a warning logged).
  * See docs/design/can-id-configuration.md §4.2. */
 #define NVS_KEY_CH_LOGGING   "ch_logging"
+/* Same key the old camera-status channel used, so a controller whose 0x601 was
+ * moved to another identifier keeps that identifier. */
 #define NVS_KEY_CH_STATUS    "ch_status"
 #define NVS_KEY_CH_UTC       "ch_utc"
 #define NVS_KEY_CH_SHUT      "ch_shut"
@@ -146,7 +170,7 @@ static can_channel_t s_channels[CAN_CH_COUNT];
  * and the NVS-not-found path read from the same source. */
 static const can_channel_t CHANNEL_DEFAULTS[CAN_CH_COUNT] = {
     [CAN_CH_LOGGING_CMD]        = { .extended = false, .id = 0x600u },
-    [CAN_CH_CAM_STATUS]         = { .extended = false, .id = 0x601u },
+    [CAN_CH_CTRL_STATUS]        = { .extended = false, .id = 0x601u },
     [CAN_CH_GPS_UTC]            = { .extended = false, .id = 0x602u },
     [CAN_CH_SHUTDOWN_REQ]       = { .extended = false, .id = 0x603u },
     /* Base of the per-camera telemetry block.  0x610 rather than 0x604 to
@@ -157,7 +181,7 @@ static const can_channel_t CHANNEL_DEFAULTS[CAN_CH_COUNT] = {
 
 static const char *CHANNEL_NVS_KEYS[CAN_CH_COUNT] = {
     [CAN_CH_LOGGING_CMD]        = NVS_KEY_CH_LOGGING,
-    [CAN_CH_CAM_STATUS]         = NVS_KEY_CH_STATUS,
+    [CAN_CH_CTRL_STATUS]        = NVS_KEY_CH_STATUS,
     [CAN_CH_GPS_UTC]            = NVS_KEY_CH_UTC,
     [CAN_CH_SHUTDOWN_REQ]       = NVS_KEY_CH_SHUT,
     [CAN_CH_CAM_TELEMETRY_BASE] = NVS_KEY_CH_TELBASE,
@@ -175,7 +199,7 @@ static QueueHandle_t      s_state_queue;
 
 /* TX gate: cleared while the node is in BUS_OFF (or recovering), set
  * otherwise.  Single-word writes are atomic on Xtensa LX7, so this is safe
- * without a lock.  Without this gate, the 5 Hz tx_timer_cb would log
+ * without a lock.  Without this gate, tx_timer_cb would log
  * ESP_ERR_INVALID_STATE on every tick once bus-off is entered. */
 static volatile bool      s_can_tx_enabled = true;
 
@@ -455,14 +479,14 @@ static void recovery_task(void *arg)
 
 typedef void (*rx_handler_fn)(const can_rx_item_t *);
 
-/* NULL for CAN_CH_CAM_STATUS — it's TX-only.  We still need a slot so the
+/* NULL for the channels that are TX-only.  They still need an entry so the
  * table lines up with can_channel_id_t for direct indexing. */
 static const rx_handler_fn RX_HANDLERS[CAN_CH_COUNT] = {
     [CAN_CH_LOGGING_CMD]        = handle_logging_cmd,
-    [CAN_CH_CAM_STATUS]         = NULL,
+    [CAN_CH_CTRL_STATUS]        = NULL,   /* TX-only */
     [CAN_CH_GPS_UTC]            = handle_gps_utc,
     [CAN_CH_SHUTDOWN_REQ]       = handle_shutdown_request,
-    [CAN_CH_CAM_TELEMETRY_BASE] = NULL,   /* TX-only, like CAN_CH_CAM_STATUS */
+    [CAN_CH_CAM_TELEMETRY_BASE] = NULL,   /* TX-only */
 };
 
 /* ---- RX task (§14.4 — priority 5, core 1) -------------------------------- */
@@ -481,7 +505,7 @@ static void rx_task(void *arg)
                                s_cbs.on_rx_frame_arg);
         }
 
-        /* Linear scan over four entries — branch-predicted hot path on the
+        /* Linear scan over three RX entries — branch-predicted hot path on the
          * configured ID, plus the (ide, id) tuple matches what the bus actually
          * delivers (standard 0x600 and extended 0x600 are distinct frames). */
         for (int i = 0; i < CAN_CH_COUNT; i++) {
@@ -520,12 +544,11 @@ static void rx_task(void *arg)
  *
  * So the frames live in a static round-robin pool instead.
  *
- * Width is the widest payload any channel sends — the 8-byte telemetry
- * frames, not cam_status's 4 — because every frame draws from this one pool.
+ * Width is the 8-byte telemetry payload, the widest any channel sends, because
+ * every frame draws from this one pool.
  *
- * Depth stays at TX_QUEUE_DEPTH + 2 even though a tick now queues
- * 1 + CAMERA_MAX_SLOTS frames rather than one.  What has to be bounded is how
- * many references the driver can hold at once — at most tx_queue_depth queued
+ * Depth is TX_QUEUE_DEPTH + 2.  What has to be bounded is how many
+ * references the driver can hold at once — at most tx_queue_depth queued
  * plus one in flight — not how fast we hand slots out: reusing a slot requires
  * CAN_TX_POOL_DEPTH - 1 newer frames to have been taken after it, so at
  * depth + 2 any slot coming back round is already older than every reference
@@ -534,11 +557,8 @@ static void rx_task(void *arg)
  */
 #define CAN_TX_POOL_DEPTH   (CAN_TX_QUEUE_DEPTH + 2)
 #define CAN_TX_PAYLOAD_MAX  CAMERA_TELE_FRAME_LEN
-
-_Static_assert(CAMERA_MAX_SLOTS <= CAN_TX_PAYLOAD_MAX,
-               "cam_status payload no longer fits the shared TX pool");
-_Static_assert(CAMERA_TELE_FRAME_LEN <= CAN_TX_PAYLOAD_MAX,
-               "telemetry payload no longer fits the shared TX pool");
+_Static_assert(CAN_CTRL_STATUS_FRAME_LEN <= CAN_TX_PAYLOAD_MAX,
+               "controller status frame does not fit the TX pool");
 
 static twai_frame_t s_tx_pool[CAN_TX_POOL_DEPTH];
 static uint8_t      s_tx_payload[CAN_TX_POOL_DEPTH][CAN_TX_PAYLOAD_MAX];
@@ -556,95 +576,120 @@ static twai_frame_t *tx_pool_take(uint8_t **payload_out)
     return &s_tx_pool[slot];
 }
 
-/* ---- 0x601 + telemetry-block TX timer (5 Hz) ----------------------------- */
+/* Fill in and queue one frame.  `payload` must be the buffer tx_pool_take()
+ * returned with `frame`. */
+static void tx_send(twai_frame_t *frame, uint8_t *payload, uint8_t len,
+                    can_channel_t ch, uint32_t id_offset, const char *what)
+{
+    *frame = (twai_frame_t){
+        .header = {
+            .id  = ch.id + id_offset,
+            .dlc = len,
+            .ide = ch.extended ? 1 : 0,
+            .rtr = 0,
+            .fdf = 0,
+        },
+        .buffer     = payload,
+        .buffer_len = len,
+    };
+
+    esp_err_t err = twai_node_transmit(s_node, frame, 0);
+    if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+        ESP_LOGW(TAG, "%s tx 0x%X: %s", what,
+                 (unsigned)frame->header.id, esp_err_to_name(err));
+    }
+}
+
+/* ---- TX timer — one frame per tick ---------------------------------------- */
 
 static void tx_timer_cb(void *arg)
 {
     /* Skip transmit while the node is in bus-off / recovery — every TX
      * attempt would otherwise return ESP_ERR_INVALID_STATE and spam the log
-     * at 5 Hz.  Gate is re-opened by on_state_change_isr() once the
+     * on every tick.  Gate is re-opened by on_state_change_isr() once the
      * controller leaves BUS_OFF. */
     if (!s_can_tx_enabled) {
         return;
     }
 
-    /* Once shutdown is complete, stop announcing camera status on the bus.
-     * RaceCapture-side observers treat CAN silence on 0x601 as the shutdown
-     * indicator.  We keep transmitting during SHUTTING_DOWN so the bus sees
-     * the per-slot state transition to DISCONNECTED in real time.
-     * See docs/design/shutdown.md §6.3. */
-    if (shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE) {
+    /*
+     * Decide what this tick sends.  During IDLE and SHUTTING_DOWN it is live
+     * state, so the bus sees slots transition to DISCONNECTED as their
+     * drivers tear down.  After SHUTDOWN_COMPLETE a few rounds deliberately
+     * say "all off", and then the bus goes quiet for good.
+     *
+     * The burst exists because a last-value observer (RaceCapture holds each
+     * CAN channel at its most recent value) would otherwise freeze on
+     * whatever the final live frame happened to carry, and that frame is not
+     * reliably "all off": teardown is not synchronised to this timer, and
+     * a slot whose shutdown step failed or timed out can still read IDLE or
+     * RECORDING (shutdown.md §10).  Which slots those are varies per
+     * shutdown, which is exactly the flakiness this fixes.
+     *
+     * Burst-then-quiet serves both kinds of observer: last-value consumers
+     * end up on all-off, and a Lua script watching for the controller status
+     * frame sees it stop.  See docs/design/shutdown.md §6.3.
+     *
+     * The call sits below the bus-off gate on purpose — the burst counts
+     * rounds actually put on the wire, not time elapsed, so ticks that
+     * transmit nothing must not consume it.
+     */
+    static can_tx_schedule_t s_schedule;
+
+    const shutdown_state_t shutdown = shutdown_manager_get_state();
+    const can_tx_step_t    step     = can_tx_schedule_next(
+        &s_schedule,
+        shutdown == SHUTDOWN_STATE_SHUTTING_DOWN,
+        shutdown == SHUTDOWN_STATE_COMPLETE);
+
+    if (step.kind == CAN_TX_FRAME_NONE) {
         return;
     }
 
-    /* Frame and payload come from the static pool above — they must outlive
-     * this call, because twai_node_transmit() is zero-copy. */
-    uint8_t      *data  = NULL;
-    twai_frame_t *frame = tx_pool_take(&data);
-
-    for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
-        data[i] = (uint8_t)cam_core_get_can_state(i);
+    if (step.burst_start) {
+        /* One line, so a log pulled after a field shutdown shows whether the
+         * all-off announcement actually went out. */
+        ESP_LOGI(TAG, "shutdown complete — announcing all-off for %u rounds, then going quiet",
+                 (unsigned)CAN_SHUTDOWN_ALL_OFF_TICKS);
     }
 
-    const can_channel_t status_ch = s_channels[CAN_CH_CAM_STATUS];
-    *frame = (twai_frame_t){
-        .header = {
-            .id  = status_ch.id,
-            .dlc = CAMERA_MAX_SLOTS,
-            .ide = status_ch.extended ? 1 : 0,
-            .rtr = 0,
-            .fdf = 0,
-        },
-        .buffer     = data,
-        .buffer_len = CAMERA_MAX_SLOTS,
-    };
+    uint8_t      *payload = NULL;
+    twai_frame_t *frame   = tx_pool_take(&payload);
 
-    /* Non-blocking — drop the frame if the TX queue is full. */
-    esp_err_t err = twai_node_transmit(s_node, frame, 0);
-    if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
-        ESP_LOGW(TAG, "twai_node_transmit: %s", esp_err_to_name(err));
+    if (step.kind == CAN_TX_FRAME_CTRL_STATUS) {
+        /* Exists so that a consumer can notice when it stops
+         * (can-channel-states.md §6). */
+        payload[0] = step.ctrl_state;
+        tx_send(frame, payload, CAN_CTRL_STATUS_FRAME_LEN,
+                s_channels[CAN_CH_CTRL_STATUS], 0u, "controller status");
+        return;
     }
 
     /*
-     * ---- Per-camera telemetry block (camera-telemetry.md §6, §9.2) ----
-     *
-     * One 8-byte frame per slot at base + (N-1), transmitted unconditionally
-     * for every slot including absent ones: a consumer should be able to tell
-     * "camera 3 is not here" from the all-unknown encoding rather than from
-     * the absence of a frame, which is indistinguishable from a wiring fault.
-     *
-     * Sent at the full 5 Hz tick even though the BLE source data only
-     * refreshes every 5 s. The oversampling is deliberate — byte 3 carries
-     * the live recording state, and a steady cadence is what a data logger
-     * expects. Five 8-byte frames per tick is well under 1% bus load at
-     * 250 kbit/s.
+     * One 8-byte telemetry frame per slot at base + (N-1), transmitted for
+     * every slot including absent ones: a consumer should be able to tell
+     * "camera 3 is not here" from the frame's contents rather than from its
+     * absence, which is indistinguishable from a wiring fault.
      */
-    const can_channel_t tele_ch = s_channels[CAN_CH_CAM_TELEMETRY_BASE];
-    for (int i = 0; i < CAMERA_MAX_SLOTS; i++) {
-        camera_telemetry_t tele;
-        cam_core_get_telemetry(i, &tele);
+    camera_can_state_t rec_state = cam_core_get_can_state(step.slot);
+    camera_telemetry_t tele;
 
-        uint8_t      *tbuf   = NULL;
-        twai_frame_t *tframe = tx_pool_take(&tbuf);
-        telemetry_pack_camera(&tele, cam_core_get_can_state(i), tbuf);
-
-        *tframe = (twai_frame_t){
-            .header = {
-                .id  = tele_ch.id + (uint32_t)i,
-                .dlc = CAMERA_TELE_FRAME_LEN,
-                .ide = tele_ch.extended ? 1 : 0,
-                .rtr = 0,
-                .fdf = 0,
-            },
-            .buffer     = tbuf,
-            .buffer_len = CAMERA_TELE_FRAME_LEN,
-        };
-
-        err = twai_node_transmit(s_node, tframe, 0);
-        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
-            ESP_LOGW(TAG, "telemetry tx slot %d: %s", i, esp_err_to_name(err));
+    if (step.all_off) {
+        /* An empty slot stays "not available"; every other camera is
+         * disconnected, whatever its driver still says. */
+        if (rec_state != CAMERA_CAN_STATE_UNDEFINED) {
+            rec_state = CAMERA_CAN_STATE_DISCONNECTED;
         }
+    } else {
+        cam_core_get_telemetry(step.slot, &tele);
     }
+
+    /* NULL is the supported way to ask for "no readings".  Without it the
+     * telemetry channels would freeze too, leaving a battery reading 2 bars
+     * forever on a camera that is switched off. */
+    telemetry_pack_camera(step.all_off ? NULL : &tele, rec_state, payload);
+    tx_send(frame, payload, CAMERA_TELE_FRAME_LEN,
+            s_channels[CAN_CH_CAM_TELEMETRY_BASE], step.slot, "telemetry");
 }
 
 /* ---- NVS ------------------------------------------------------------------ */
@@ -849,13 +894,13 @@ void can_manager_init(void)
     };
     ESP_ERROR_CHECK(esp_timer_create(&wd_args, &s_watchdog_timer));
 
-    /* 0x601 TX timer at 5 Hz. */
+    /* TX timer: one frame per tick, every frame once a second. */
     esp_timer_create_args_t tx_args = {
         .callback = tx_timer_cb,
         .name     = "can_tx",
     };
     ESP_ERROR_CHECK(esp_timer_create(&tx_args, &s_tx_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(s_tx_timer, STATUS_TX_PERIOD_US));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(s_tx_timer, TX_TICK_PERIOD_US));
 
     /* Periodic UTC-to-NVS save.  Created here but only armed once UTC becomes
      * valid (either by NVS restore above or by the first GPS / manual set). */

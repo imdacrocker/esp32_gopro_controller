@@ -57,6 +57,34 @@ typedef void (*ble_core_on_bond_failed_cb_t)(ble_addr_t addr,
  */
 typedef bool (*ble_core_should_reconnect_cb_t)(ble_addr_t addr);
 
+/*
+ * Returns true if the application already holds a working link to this peer:
+ * its slot reads connected or ready, i.e. the camera is one we are talking to
+ * right now, not one waiting to be redialled.  Nullable — NULL means ble_core
+ * cannot tell, and falls back to NimBLE's own view of the host connection.
+ *
+ * Two things need this answer, both in the background-reconnect path:
+ *
+ *   1. A GoPro refreshes its BLE advertising when its recording state changes,
+ *      so a camera that is connected and mid-command emits a short burst of
+ *      advertisements.  Without this gate the scanner treats that burst as a
+ *      camera asking to be reconnected and calls ble_gap_connect() on a link
+ *      it is already using.
+ *
+ *   2. That connect is refused with BLE_HS_EDONE, and the EDONE recovery
+ *      terminates the host connection object behind the refusal.  That is the
+ *      right move for an orphaned link — the condition it was written for —
+ *      and exactly the wrong one for a live link: observed on hardware as a
+ *      self-inflicted disconnect about 1 s after every shutter command, each
+ *      costing ~6 s of reconnect during which the camera reads DISCONNECTED on
+ *      CAN while it is in fact still recording.
+ *
+ * NimBLE's own connection list cannot answer this: it holds an object in both
+ * cases, which is what made the two indistinguishable.  Only the application
+ * knows whether that object is still in service.
+ */
+typedef bool (*ble_core_is_peer_linked_cb_t)(ble_addr_t addr);
+
 typedef struct {
     ble_core_on_disc_cb_t                   on_disc;
     ble_core_on_connected_cb_t              on_connected;
@@ -68,6 +96,7 @@ typedef struct {
     ble_core_is_shutdown_active_cb_t        is_shutdown_active;
     ble_core_on_bond_failed_cb_t            on_bond_failed;
     ble_core_should_reconnect_cb_t          should_reconnect;
+    ble_core_is_peer_linked_cb_t            is_peer_linked;
 } ble_core_callbacks_t;
 
 /*

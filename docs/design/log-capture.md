@@ -40,7 +40,8 @@ report flow. Companion to [`camera-manager.md`](camera-manager.md),
 | Noisy-tag silencing | A short allow-list of known-noisy ESP-IDF internal tags (`httpd_*`, `vfs_calls`, `efuse`, `intr_alloc`, `temperature_sensor_hal`, `nvs`) is held at `ESP_LOG_INFO` even though the global runtime level is `DEBUG`. Cuts ring volume by ~85% — the first field test was 99.9% IDF internals with zero useful content. |
 | Persistence | None. Reboot clears the ring. |
 | Console behaviour | UART continues to show INFO+ only; ring receives DEBUG+ |
-| Compile-time max level | `CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y` (VERBOSE excluded) |
+| Compile-time max level | `CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y` — VERBOSE is compiled in and filtered at runtime, which is what makes the row below possible. (This table said `..._DEBUG=y` / "VERBOSE excluded" until the ring budget fix; the shipped `sdkconfig.defaults` had already moved to VERBOSE as the "ceiling for runtime override".) |
+| Periodic per-packet traces | **`ESP_LOGV`, never `ESP_LOGD`.** The ring's floor is DEBUG, so DEBUG means "in every field capture". Any trace that fires per packet, per poll or per timer tick has to sit at VERBOSE to be genuinely off by default — see §10.1. |
 | Default runtime level | `CONFIG_LOG_DEFAULT_LEVEL_INFO=y` (clean boot before hook installs) |
 | Runtime level after hook install | `esp_log_level_set("*", ESP_LOG_DEBUG)` |
 | Component layout | New `components/log_ring/`. HTTP endpoints live in `http_server_core/api_logs.c`. |
@@ -143,9 +144,9 @@ void log_ring_get_stats(log_ring_stats_t *out);
 ### Internal layout
 
 ```c
-#define LOG_RING_SIZE (64 * 1024)
+#define LOG_RING_SIZE (CONFIG_LOG_RING_SIZE_KB * 1024)   /* power of two */
 
-static char           s_ring[LOG_RING_SIZE];  /* .bss */
+static char          *s_ring;                 /* PSRAM; heap_caps_malloc'd in init */
 static size_t         s_head;                 /* next write offset */
 static size_t         s_tail;                 /* oldest byte offset */
 static size_t         s_used;
@@ -226,10 +227,11 @@ menu "Log Ring"
 
 config LOG_RING_SIZE_KB
     int "Ring buffer size (KB)"
-    default 64
-    range 8 256
+    default 1024
+    range 8 4096
     help
-        Size of the in-RAM log ring buffer. Consumes static (.bss) memory.
+        Size of the log ring, allocated from PSRAM. Costs no internal DRAM.
+        Must be a power of two (enforced by a _Static_assert).
 
 config LOG_RING_DEFAULT_LEVEL
     int "Runtime log level after init (raised by hook)"
@@ -272,12 +274,18 @@ Add to `apps/wireless/sdkconfig.defaults`:
 
 ```
 # Diagnostic log ring
-CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 ```
 
-Result: DEBUG strings are compiled into the binary (+1–3 KB flash), but the
-boot path stays quiet on UART until `log_ring_init()` runs.
+Result: DEBUG and VERBOSE strings are compiled into the binary (+1–3 KB flash),
+but the boot path stays quiet on UART until `log_ring_init()` runs.
+
+`MAXIMUM_LEVEL_VERBOSE` rather than `..._DEBUG` is load-bearing, not slack:
+`log_ring_init()` sets the runtime floor to DEBUG, so VERBOSE is the only level
+a chatty call site can sit at and still be *present* for someone who raises its
+tag deliberately. Lowering this to `..._DEBUG` would compile those call sites
+out and silently retire that escape hatch.
 
 ---
 
@@ -333,7 +341,7 @@ Example header block (prepended server-side):
 # firmware:  1.4.2 (May 16 2026 14:01:33) channel:beta
 # captured:  2026-05-16T14:32:11Z  (utc_valid:true session_synced:true)
 # uptime:    1843 s
-# ring:      65536 bytes capacity, 11423 used, 0 lines dropped (lifetime)
+# ring:      1048576 bytes capacity, 11423 used, 0 lines dropped (lifetime)
 #
 ```
 
@@ -560,17 +568,129 @@ console).
 
 | Resource | Cost |
 |---|---|
-| RAM (static) | 64 KB ring + ~40 B mutex + ~50 B counters ≈ 64.1 KB. **Hard ceiling on internal-DRAM rings is ~64 KB on this build** — 128 KB starved the heap. Bigger needs PSRAM. |
+| RAM (internal, static) | ~40 B mutex + ~50 B counters + one pointer. The ring itself is **not** here. |
+| RAM (PSRAM) | `LOG_RING_SIZE_KB`, 1 MB by default, allocated once at the top of `app_main` and never freed |
 | RAM (heap, transient) | None — downloads stream from a 2 KB stack buffer |
 | Flash (code) | log_ring + api_logs ≈ 2 KB |
 | Flash (DEBUG strings) | +1–3 KB across all components, varies with how chatty existing code is |
-| CPU | One memcpy + mutex pair per log line. Negligible relative to existing serial output. |
+| CPU | One memcpy + mutex pair per log line, plus roughly one 32-byte PSRAM cache-line fill per line written. Negligible relative to existing serial output. |
 
-The static array is visible to `idf.py size` so RAM regressions show up at
-build time. If `apps/wireless` ever runs tight on internal SRAM, options in order
-of preference: lower `LOG_RING_SIZE_KB` to 32; switch the ring to PSRAM if a
-hardware module with PSRAM gets adopted; gzip the download to allow a smaller
-ring without sacrificing capture history.
+### 10.0 Why PSRAM
+
+The ring began as a 64 KB `static char[]` in `.bss`, sized by what internal
+DRAM could spare rather than by how much history is useful. 128 KB was tried
+and reverted: it dropped the largest contiguous internal block to ~7.7 KB,
+smaller than the smallest web UI file. That ceiling is gone — the N8R8 module's
+8 MB of octal PSRAM is enabled on both the wireless and wired apps, and the
+ring is now a `heap_caps_malloc(RING_CAP, MALLOC_CAP_SPIRAM)` in
+`log_ring_init()`. Moving it out of `.bss` *returned* 64 KB of internal DRAM.
+
+Two properties of the implementation are load-bearing and easy to break:
+
+- **`RING_CAP` stays a compile-time power of two.** Only the storage is
+  heap-allocated; the capacity is not a runtime value. The eviction loop walks
+  the ring with `% RING_CAP`, which the compiler reduces to an AND mask — make
+  the capacity a variable and that becomes a hardware division *per evicted
+  byte*. A `_Static_assert` in `log_ring.c` holds the line.
+- **Nothing may log from a cache-disabled context.** PSRAM is reachable only
+  through the MSPI cache. This is already guaranteed rather than merely hoped
+  for: `log_tee()` is flash-resident so it cannot execute while the cache is
+  off, `ESP_EARLY_LOGx` / `ESP_DRAM_LOGx` bypass the vprintf hook entirely, IDF
+  stalls the other CPU for the duration of a flash write, and the only
+  `IRAM_ATTR` handlers in the project (the two TWAI ISRs in `can_manager`) just
+  enqueue without logging. It is the same invariant the mutex already required
+  (REVIEW[log_ring:M1]), now with a second reason behind it.
+
+There is deliberately **no internal-RAM fallback**. The sizes this ring exists
+for cannot fit in internal DRAM, so a fallback would only disguise a
+missing-PSRAM board. If the allocation fails, `log_ring_init()` returns
+`ESP_ERR_NO_MEM` without installing the hook: console logging keeps IDF's
+default behaviour, capture is off, and `/api/logs/stats` reports
+`capacity: 0`. Recovery, which is built PSRAM-free, does not link `log_ring`.
+
+One consequence worth knowing: the ring is no longer visible to `idf.py size`,
+which used to make a sizing regression a build-time event. Two runtime reports
+stand in for it: `log_ring_init()` logs `ring ready: <n> KB in PSRAM
+(spiram_free=<n> KB)`, which lands both on the console and as the ring's own
+first entry (so every downloaded report states its own capacity), and the
+`capacity` field of `/api/logs/stats`.
+
+### 10.0.1 What 1 MB buys
+
+Measured against the two rates recorded in §10.1 below — ~596 B/min for
+today's steady state, ~13.7 KB/min for the pre-fix per-packet chatter:
+
+| Ring | Steady state | Per-packet sites at DEBUG |
+|---|---|---|
+| 64 KB (the old ceiling) | ~110 min | ~4.8 min |
+| 512 KB | ~15 h | ~38 min |
+| **1024 KB (default)** | **~29 h** | **~75 min** |
+| 4096 KB (max) | ~5 days | ~5 h |
+
+The second column is the real gain. A 64 KB ring could not hold a DEBUG-level
+capture long enough to contain the event being chased — that is exactly how the
+field capture in §10.1 failed — so the per-packet sites had to live at VERBOSE
+permanently. At 1 MB a tester can raise them for a session and still get a
+usable window.
+
+§10.1's rules of thumb are **not** repealed by the bigger ring. A per-packet
+`ESP_LOGD` still burns 23x the history of the same line at VERBOSE; it is now
+merely survivable rather than fatal.
+
+Going past 1 MB is cheap in RAM but starts to cost elsewhere: 4 MB of plain
+text is an awkward mail attachment, so the gzip item in §12 is the natural
+pairing for anything that large. Downloads themselves stay fine — the endpoint
+is chunked, so 1 MB is a second or two over the SoftAP.
+
+### 10.1 Ring budget — what may log at DEBUG
+
+The scarce resource is not RAM, it is **minutes of history**. The ring buys a
+fixed number of bytes, so the only question that matters for any new log line
+is how much wall-clock time the ring still covers once that line is in it. The
+capture below was taken with the 64 KB ring; the ratios it establishes are what
+carry over, and §10.0.1 applies them to the current 1 MB default.
+
+A field capture pulled 2026-12-15 (`dev-cf236a3`, one Hero 4 on the SoftAP plus
+two BLE cameras, 2019 s uptime) shows what gets this wrong:
+
+| Tag | Bytes of 65,476 | Share |
+|---|---|---|
+| `gopro_rc/udp` | 53,049 | **81.0%** |
+| `gopro_rc/cmd` | 9,100 | 13.9% |
+| `gopro_rc/http_status` | 2,184 | 3.3% |
+| `gopro_ble/ctrl` | 630 | **0.96%** |
+| everything else | 513 | 0.8% |
+
+The ring covered **4 min 46 s of a 33.6 min run** — 13% — and 5,583 lines had
+already been evicted. The report was pulled to diagnose intermittent BLE camera
+drops; the two BLE cameras got under 1% of the ring between them, and the drop
+itself was long gone. One connected Hero 4 answering a 3 s keepalive and a 5 s
+status probe was emitting ~180 lines/min, four of them per datagram including a
+full `ESP_LOG_BUFFER_HEXDUMP`.
+
+Both offending sites were already *commented* as mitigated — `HTTP_TRACE`'s
+`quiet` flag said it existed to avoid exactly this, and the hexdump said it was
+at DEBUG so it "doesn't spam during normal operation". Both demoted to DEBUG,
+which is the ring's floor. **Demoting to DEBUG is not a volume mitigation.**
+Moving the five steady-state sites to VERBOSE took the same 64 KB from ~4.8
+minutes to ~110 minutes of coverage, about 23x.
+
+Rules of thumb for new call sites:
+
+- **Per packet / per poll / per timer tick → `ESP_LOGV`.** Not DEBUG.
+- **State *changes* → `ESP_LOGI`.** `recording → ACTIVE`, `charging → yes`,
+  `disconnected: reason=0x08`. These are what a capture is read for and they
+  cost nothing when nothing is happening.
+- **A periodic heartbeat is worth its bytes, but budget it.** One line per
+  camera per minute is the pattern (`gopro_ble/ctrl`'s
+  `link ok — keepalive 20/20 acked`, which replaced per-ack DEBUG lines that
+  were themselves 98% of the ring). `gopro_rc/http_status`' one line per 10 s
+  poll is kept deliberately — it is the RC path's only liveness signal — but at
+  ~458 B/min it is itself ~40% of a one-hour budget and is the next thing to
+  summarise if the window needs to grow again.
+- **A camera that has dropped goes silent.** Absence of a heartbeat is the only
+  evidence, and a reader has to know to look for it. Prefer logging the
+  transition loudly over relying on silence.
 
 ---
 
@@ -631,6 +751,11 @@ ring without sacrificing capture history.
    and update
    [`memory/project_http_server.md`](../../memory/project_http_server.md)
    with the new endpoints and `max_uri_handlers` value.
+
+**Status as of 2026-12-15:** the ring moved from a 64 KB `.bss` array to a
+1 MB PSRAM allocation (§10.0). No caller changed — the stream API already hid
+the storage, the download endpoint is chunked with no `Content-Length`, and the
+web UI's byte formatter already rendered MB.
 
 **Status as of 2026-05-17:** firmware + web UI both implemented. Capture
 ON/OFF, download, email handoff, and clear all functional. Field-tested with

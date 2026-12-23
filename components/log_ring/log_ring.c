@@ -1,6 +1,19 @@
 /*
  * log_ring.c — Implementation of the diagnostic log ring buffer.
  *
+ * The ring body lives in PSRAM (see log_ring_init). Two invariants follow from
+ * that, both of which the existing design already satisfies:
+ *
+ *   - PSRAM is reachable only through the MSPI cache, so touching s_ring with
+ *     the cache disabled would fault. log_tee() is flash-resident, so it
+ *     cannot execute in a cache-off window at all; ESP_EARLY_LOGx and
+ *     ESP_DRAM_LOGx bypass the vprintf hook entirely, and IDF stalls the other
+ *     CPU for the duration of a flash write. Nothing in this project logs from
+ *     an IRAM ISR (the two TWAI handlers in can_manager only enqueue).
+ *   - RING_CAP stays a compile-time power of two so `% RING_CAP` compiles to an
+ *     AND mask. Only the storage is heap-allocated; the capacity is not a
+ *     runtime value. See the _Static_assert below.
+ *
  * See docs/design/log-capture.md for the full design.
  */
 
@@ -13,6 +26,7 @@
 #include <stdlib.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
@@ -26,16 +40,24 @@
 #define RING_CAP        ((size_t)CONFIG_LOG_RING_SIZE_KB * 1024U)
 #define LINE_BUF_BYTES  256
 
+/* The hot paths index the ring with `% RING_CAP`, which the compiler turns
+ * into an AND mask only while RING_CAP is a compile-time power of two. A
+ * non-power-of-two size would emit a hardware division per evicted byte. */
+_Static_assert((RING_CAP & (RING_CAP - 1U)) == 0U,
+               "CONFIG_LOG_RING_SIZE_KB must be a power of two");
+
 #define NVS_NAMESPACE   "logring"
 #define NVS_KEY_ENABLED "enabled"
 
-static char              s_ring[RING_CAP];   /* .bss */
+static char             *s_ring;             /* PSRAM; allocated in log_ring_init */
 static size_t            s_head;             /* next write index, [0, RING_CAP) */
 static size_t            s_tail;             /* oldest byte index, [0, RING_CAP) */
 static size_t            s_used;
 static uint64_t          s_total_written;
 static uint64_t          s_total_dropped;
 static uint64_t          s_tail_byte_abs;    /* monotonic absolute position of s_tail; ticks per evicted byte */
+
+static const char *const TAG = "log_ring";
 
 /* REVIEW[log_ring:M1] (minor/contract): s_mtx is a non-recursive mutex taken
  * inside the esp_log vprintf hook (log_tee) with portMAX_DELAY. Two standing
@@ -199,8 +221,33 @@ esp_err_t log_ring_init(void)
     if (atomic_load(&s_initialized)) {
         return ESP_OK;
     }
+
+    /*
+     * PSRAM, with no internal-RAM fallback.
+     *
+     * A multi-hundred-KB ring is the whole point of putting it here, and that
+     * much contiguous internal DRAM does not exist on this build — a fallback
+     * would only paper over a missing-PSRAM board with an allocation that
+     * cannot succeed. On failure we leave the vprintf hook UNINSTALLED, so the
+     * console keeps IDF's default behaviour untouched and only ring capture is
+     * lost. PSRAM is mapped and added to the heap during startup (cpu_start.c,
+     * then the CORE-stage init at priority 103), both well before app_main, so
+     * this call is valid as the first line of app_main.
+     */
+    s_ring = heap_caps_malloc(RING_CAP, MALLOC_CAP_SPIRAM);
+    if (!s_ring) {
+        ESP_LOGE(TAG, "no PSRAM for a %u-byte log ring (spiram_free=%u "
+                      "spiram_largest=%u) - capture disabled",
+                 (unsigned)RING_CAP,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        return ESP_ERR_NO_MEM;
+    }
+
     s_mtx = xSemaphoreCreateMutex();
     if (!s_mtx) {
+        heap_caps_free(s_ring);
+        s_ring = NULL;
         return ESP_ERR_NO_MEM;
     }
     esp_log_set_vprintf(log_tee);
@@ -209,6 +256,17 @@ esp_err_t log_ring_init(void)
         esp_log_level_set(SILENCED_DEBUG_TAGS[i], ESP_LOG_INFO);
     }
     atomic_store(&s_initialized, true);
+
+    /*
+     * State the ring's size on the console and as the ring's own first entry.
+     * Moving the buffer out of .bss took it out of `idf.py size`, so this line
+     * is now the only report of how much history a capture can hold — which is
+     * exactly the thing a reader of a downloaded report needs to know. It also
+     * confirms at a glance that the PSRAM allocation succeeded.
+     */
+    ESP_LOGI(TAG, "ring ready: %u KB in PSRAM (spiram_free=%u KB)",
+             (unsigned)(RING_CAP / 1024U),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024U));
     return ESP_OK;
 }
 
@@ -325,7 +383,9 @@ void log_ring_clear(void)
 void log_ring_get_stats(log_ring_stats_t *out)
 {
     if (!out) return;
-    out->capacity = RING_CAP;
+    /* capacity 0 means the ring was never allocated (no PSRAM), which the UI
+     * should not render as "0 B used / 1.0 MB". */
+    out->capacity = s_mtx ? RING_CAP : 0;
     if (!s_mtx) {
         out->used = 0;
         out->bytes_written_total = 0;

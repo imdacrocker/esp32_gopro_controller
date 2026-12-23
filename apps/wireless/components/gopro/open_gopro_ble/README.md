@@ -18,7 +18,7 @@ All recording control travels over BLE — there is no HTTPS path. The BLE conne
   4. `SetDateTime` (best-effort; deferred via `datetime_pending_utc` if UTC isn't session-synced yet).
   5. Start the 5 s `GetStatusValue` poll.
 - **Recording control** — `SetShutter` TLV 0x01 to GP-0072 (`{0x03, 0x01, 0x01, 0x00|0x01}`).
-- **Recording status poll** — `GetStatusValue` TLV 0x13 on GP-0076 every 5 s, requesting status ID 10 (`Encoding`; 0 = idle, 1 = recording). Cached value is exposed via `camera_driver_t.get_recording_status()`.
+- **Recording status poll** — `GetStatusValue` TLV 0x13 on GP-0076 every 5 s. Status ID 10 (`Encoding`; 0 = idle, 1 = recording) is exposed via `camera_driver_t.get_recording_status()`. The same request also reads battery, charging, temperature, card, recording time left, battery present and GPS lock, exposed via `get_telemetry()`.
 - **UTC sync** — `open_gopro_ble_sync_time_all()` sends `SetDateTime` to every connected slot when UTC becomes session-synced (called from `on_utc_acquired`). `SetDateTime` itself is gated on `can_manager_utc_is_session_synced()`, so an NVS-restored boot value cannot push stale time to a camera.
 - **BLE keepalive** — send TLV cmd `0x5B` with value `0x42` (`{0x03, 0x5B, 0x01, 0x42}`) to GP-0074 every 3 s to maintain the link supervision timer and prevent camera auto-sleep.
 
@@ -42,7 +42,7 @@ REQUIRES: bt, nvs_flash, esp_timer, freertos, camera_manager, can_manager, ble_c
 | `include/open_gopro_ble.h` | Public API (lifecycle, discovery, time sync) |
 | `include/open_gopro_ble_spec.h` | All raw protocol constants: GoPro GATT UUIDs, command IDs, GPBS header format, protobuf field tags, response field offsets, poll intervals, retry caps |
 | `open_gopro_ble_internal.h` | Private shared types (`gopro_gatt_handles_t`, `gopro_ble_ctx_t`, `gopro_channel_t`) and internal function declarations |
-| `driver.c` | Per-slot context table, discovery list with UUID filter, `camera_driver_t` vtable, driver registration, `open_gopro_ble_init()` |
+| `driver.c` | Per-camera context table (looked up by MAC, never by slot number), discovery list with UUID filter, `camera_driver_t` vtable, driver registration, `open_gopro_ble_init()` |
 | `pairing.c` | `on_connected` / `on_encrypted` / `on_disconnected` callbacks; explicit MTU exchange (Hero 13 does not initiate one) |
 | `gatt.c` | Full-handle-range service/characteristic discovery, sequential CCCD subscription state machine |
 | `readiness.c` | `GetHardwareInfo` retry loop, hardware-info LV parser, `SetCameraControlStatus(EXTERNAL)` handshake with timeout, drives the post-readiness sequence |
@@ -163,9 +163,9 @@ Written to GP-0072. The driver vtable `start_recording` / `stop_recording` set `
 ### GetStatusValue (TLV 0x13)
 
 ```
-Request:  [0x02, 0x13, 0x0A]   (header len=2, cmd 0x13, status_id 10)
-Response: [cmd_id, status, 0x0A, 0x01, value]
-                            └── id ┘ └─len─┘ └─v─┘
+Request:  [0x0A, 0x13, 0x0A, 0x01, 0x02, 0x06, 0x21, 0x23, 0x44, 0x46, 0x55]
+           header len=10, cmd 0x13, then nine status IDs
+Response: [cmd_id, status, then for each: id, len, value]
 ```
 
 Status ID 10 is `Encoding` (0 = idle, 1 = recording). Polled every 5 s on `query_write` (GP-0076); response arrives on `query_resp_notify` (GP-0077). The poll fires once immediately on start so `cached_status` updates within ~half an MTU latency rather than waiting the full 5 s.
