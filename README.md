@@ -2,11 +2,21 @@
 
 A firmware for the Autosport Labs ESP32-CAN-X2 that allows a RaceCapture trigger multiple GoPro cameras.
 
-When the RaceCapture starts logging, your GoPros start recording. When it stops, they stop. Up to **four cameras at once**, paired over BLE (Hero9 black+) or WiFi (Hero9 Silver and older), with a phone-friendly web UI for setup and over-the-air updates.
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/L6I62CG09H)
+
+
+
+When the RaceCapture starts logging, your GoPros start recording. When it stops, they stop. Up to **four cameras at once**, paired over BLE (Hero7+) or WiFi (Hero6 Silver and older), with a phone-friendly web UI for setup and over-the-air updates.
 
 ---
 
 ## Quick start
+
+### Required Hardware
+* <a href="https://www.autosportlabs.com/product/esp32-can-x2-dual-can-bus-automotive-grade-development-board/" target="_blank">Autosports Labs ESP32-CAN-X2</a>
+* A supported GoPro
+
+
 
 For a brand-new board (one-time provisioning):
 
@@ -14,7 +24,7 @@ For a brand-new board (one-time provisioning):
 2. Open ESP Launchpad pre-configured for this firmware (Chromium-based browser):
 
    <a href="https://espressif.github.io/esp-launchpad/?flashConfigURL=https://firmware-proxy.imdacrocker.workers.dev/launchpad.toml">
-     <img alt="Try it with ESP Launchpad" src="https://espressif.github.io/esp-launchpad/assets/try_with_launchpad.png" width="250" height="70">
+     <img alt="Try it with ESP Launchpad" src="https://espressif.github.io/esp-launchpad/assets/try_with_launchpad-B9lRT94x.png" width="250" height="70">
    </a>
 
 3. Click **Connect** and pick the serial port the board enumerated on.
@@ -34,71 +44,124 @@ Then on your phone or laptop:
 
 To send information from the RaceCapture, you will need to use Lua.  Here is an example script (the IDs `0x600` and `0x602` below are the factory defaults — if you've changed them in **Settings → CAN-BUS Settings** on the web UI, update the script to match):
 
+### If you are on firmware 2.25.0 or higher
+Newer firmware supports getting the UTC directly from the channel, so the lua code to transmit, is quite simple:
+
 ```lua
-local function isLeapYear(year)
-    return (year % 4 == 0 and year % 100 ~= 0) or (year % 400 == 0)
-end
-
--- Days per month lookup (non-leap year)
-local DAYS_IN_MONTH = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
-
-local function daysInMonth(month, year)
-    if month == 2 and isLeapYear(year) then
-        return 29
-    end
-    return DAYS_IN_MONTH[month]
-end
-
-local function dateToEpochMs(year, month, day, hour, minute, second, ms)
-    -- Accumulate full years since epoch
-    local days = 0
-    for y = 1970, year - 1 do
-        days = days + (isLeapYear(y) and 366 or 365)
-    end
-
-    -- Accumulate full months in the current year
-    for m = 1, month - 1 do
-        days = days + daysInMonth(m, year)
-    end
-
-    -- Add remaining days in current month (day is 1-based)
-    days = days + (day - 1)
-
-    -- Convert everything to milliseconds and add sub-second component
-    local totalMs = ((days * 86400) + (hour * 3600) + (minute * 60) + second) * 1000 + ms
-    return totalMs
-end
-
+-- Pack a Unix-epoch millisecond value into 8 little-endian bytes.
+-- Plain arithmetic on purpose: Lua's `bit` library is 32-bit, and a
+-- millisecond epoch needs 41 bits.
 local function packUint64LE(val)
     local b = {}
     for i = 1, 8 do
-        b[i] = math.floor(val % 256)
+        b[i] = val % 256
         val  = math.floor(val / 256)
     end
     return b
 end
 
-function sendUtc()
+-- Controller expects a 64-bit LE Unix epoch in ms on 0x602.
+local function sendUtc()
+    local utc = getChannel("Utc")        -- already epoch-ms UTC
+    if not utc or utc < 1000000000000 then
+        return                            -- no GPS time yet
+    end
+    txCAN(0, 0x602, 0, packUint64LE(math.floor(utc)))
+end
+
+-- Byte 0 non-zero = logging, on 0x600.
+local function sendLogging()
+    txCAN(0, 0x600, 0, {isLogging(), 0, 0, 0, 0, 0, 0, 0})
+end
+
+setTickRate(10)
+local tick = 0
+function onTick()
+    sendLogging()                         -- 10 Hz, drives auto start/stop
+    tick = tick + 1
+    if tick >= 10 then                    -- 1 Hz is plenty for a clock
+        tick = 0
+        sendUtc()
+    end
+end
+```
+### If you are on firmware OLDER than 2.25.0
+Older firmware does not support getting the UTC directly, so you have to convert the getDateTime data array back in to UTC:
+```lua
+-- Days since 1970-01-01 from a civil date. Closed form (Howard Hinnant's
+-- days_from_civil), so no loop over years and no month table.
+local function daysFromCivil(y, m, d)
+    if m <= 2 then y = y - 1 end
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400                   -- year of era  [0, 399]
+    local mp  = (m + 9) % 12                    -- March = 0 ... February = 11
+    local doy = math.floor((153 * mp + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+end
+
+-- Pack a Unix-epoch millisecond value into 8 little-endian bytes.
+-- Plain arithmetic on purpose: Lua's `bit` library is 32-bit, and a
+-- millisecond epoch needs 41 bits.
+local function packUint64LE(val)
+    local b = {}
+    for i = 1, 8 do
+        b[i] = val % 256
+        val  = math.floor(val / 256)
+    end
+    return b
+end
+
+-- Controller expects a 64-bit LE Unix epoch in ms on 0x602.
+local function sendUtc()
     local year, month, day, hour, minute, second, ms = getDateTime()
 
-    if year <= 1970 then
+    -- Before GPS lock this reads back as zeros or 1970. Don't push a
+    -- bogus clock at the cameras.
+    if not year or year < 2000 or month < 1 or month > 12 or day < 1 then
         return
     end
 
-    local epochMs = dateToEpochMs(year, month, day, hour, minute, second, ms)
-    local data    = packUint64LE(epochMs)
+    local days    = daysFromCivil(year, month, day)
+    local epochMs = ((days * 86400) + (hour * 3600) + (minute * 60) + second) * 1000
+                    + (ms or 0)
 
-    txCAN(0, 0x602, 0, data)
+    txCAN(0, 0x602, 0, packUint64LE(epochMs))
 end
 
-setTickRate(50)
+-- Byte 0 non-zero = logging, on 0x600.
+local function sendLogging()
+    txCAN(0, 0x600, 0, {isLogging(), 0, 0, 0, 0, 0, 0, 0})
+end
+
+setTickRate(10)
+local tick = 0
 function onTick()
-    sendUtc()
-    txCAN(0, 0x600, 0, {isLogging(), 0, 0, 0, 0, 0, 0, 0}) -- Send the isLogging
+    sendLogging()                         -- 10 Hz, drives auto start/stop
+    tick = tick + 1
+    if tick >= 10 then                    -- 1 Hz is plenty for a clock
+        tick = 0
+        sendUtc()
+    end
 end
 ```
 
 To see camera status, battery and recording time left on your dash as well, map the camera channels listed in [`docs/racecapture-can-mapping.md`](docs/racecapture-can-mapping.md). The full script, [`SendUTCAndLogging.lua`](SendUTCAndLogging.lua), does the same as the one above, keeps the clock running if RaceCapture loses its GPS lock, and adds a channel that shows whether the controller is still connected.
+
+### Getting telemetry from the cameras, back on the RaceCapture
+
+There is currently an "ESP32 Cameras" preset available, so adding is as simple as opening the CAN mapping tab in the RaceCapture app's setup, clicking PRESETS, and searching for that preset.
+
+If you want to manually add the CAN channels, here are the specifications:
+
+| Channel | Units | Precision | Min Value | Max Value | Rate | CAN ID | Sub ID | Mask | Offset | Length | Source type | Endian |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Cam1Batt` | `%` | 0 | 0 | 255 | 1 Hz | `0x610` | — | 0 | 0 | 1 | unsigned | — |
+| `Cam1Flags` | — | 0 | 0 | 15 | 1 Hz | `0x610` | — | 0 | 1 | 1 | unsigned | — |
+| `Cam1SD` | — | 0 | 0 | 6 | 1 Hz | `0x610` | — | 0 | 2 | 1 | unsigned | — |
+| `Cam1Rec` | — | 0 | 0 | 3 | 5 Hz | `0x610` | — | 0 | 3 | 1 | unsigned | — |
+| `Cam1Mins` | `min` | 0 | 0 | 65535 | 1 Hz | `0x610` | — | 0 | 4 | 2 | unsigned | **little** |
+| `Cam1Bars` | `bars` | 0 | 0 | 255 | 1 Hz | `0x610` | — | 0 | 6 | 1 | unsigned | — |
 
 Full instructions, manual builds, and recovery flows are in [`docs/development.md`](docs/development.md).
 
