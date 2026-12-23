@@ -56,6 +56,10 @@ In the RaceCapture app, load these presets. In each place, press **Presets**, op
 
 Then write the configuration to your RaceCapture.
 
+The dash looks like this:
+
+![The ESP32 Four Camera Dash in the RaceCapture app, showing status, recording time left, battery and GPS for four cameras](assets/dash.png)
+
 > **On RaceCapture firmware older than 2.25.0?** Don't use the Lua preset. Use the script in [Lua setup](docs/racecapture-lua.md#script-for-firmware-older-than-2250) instead.
 >
 > **Already have a Lua script?** The preset replaces it. See [how to combine them](docs/racecapture-lua.md#combining-it-with-your-own-script).
