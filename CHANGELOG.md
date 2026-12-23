@@ -10,6 +10,8 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-23
+
 ### Added
 - **`SendUTCAndLogging.lua` now tells you whether the controller is still there.**
   It creates one RaceCapture channel, `CtrlStatus`: running, shutting down, shut
