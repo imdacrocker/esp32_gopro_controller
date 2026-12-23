@@ -1,315 +1,305 @@
-# RaceCapture CAN mapping — camera telemetry
+# RaceCapture CAN mapping: camera channels
 
-How to decode the controller's camera-telemetry frames in RaceCapture. The
-authoritative frame definition is
-[`design/camera-telemetry.md`](design/camera-telemetry.md) §6.3; this page is
-that layout expressed as channel-mapping values, so the byte offsets don't
-have to be worked out at the car.
+How to read the controller's camera data in RaceCapture: what is on the bus,
+what each value means, and how to get it into your channels.
 
-Field names below are RaceCapture's CAN-channel-mapping terms. They vary a
-little between firmware versions and between the app and the web
-configurator — "Offset" is sometimes "CAN Offset", "Length" sometimes
-"CAN Length" — but the *values* are what matter and those don't change.
+The camera channels are ordinary CAN mappings (§3). A small Lua script adds one
+more channel, `CtrlStatus`, that tells you whether the controller itself is
+still there (§4). Both work side by side on the same bus.
 
----
+The design and the reasons behind it are in
+[`design/can-channel-states.md`](design/can-channel-states.md).
 
-## 1. Which IDs to listen on
-
-One 8-byte frame per camera, transmitted at **1 Hz**, at
-`base + (N − 1)` for camera N. The base is configurable in the controller's
-web UI (**Settings → CAN BUS → Camera Telemetry Base (TX)**); at the default
-base of `0x610`:
-
-| Camera | CAN ID (default) |
-|---|---|
-| 1 | `0x610` |
-| 2 | `0x611` |
-| 3 | `0x612` |
-| 4 | `0x613` |
-
-All standard 11-bit IDs unless you switched the channel to extended. **If you
-change the base, every ID above moves with it** — the block is always four
-consecutive IDs, one per camera slot, whether or not that slot has a camera
-paired.
-
-Frames are sent for **every** slot, including empty ones, which report
-all-unknown. That is deliberate: "camera 3 is not here" should be
-distinguishable from a wiring fault, and an absent frame cannot do that.
-
-**These four frames are now the only thing the controller transmits.** There
-used to be a combined camera-status frame as well (`0x601` by default, 4
-bytes, one per camera, recording state only). It has been removed: byte 3 of
-each telemetry frame carried exactly the same value, so it was pure
-duplication.
-
-**If you have `0x601` mapped, those channels will go silent.** Re-map them
-onto byte 3 of the matching telemetry id — `Cam1Rec` moves from `0x601`
-offset 0 to `0x610` offset 3, `Cam2Rec` from `0x601` offset 1 to `0x611`
-offset 3, and so on. Same values, same meaning (§3). `0x601` itself is now
-unassigned and the controller never sends it; nothing else moved.
+> **Updating from 1.4.0 or earlier? Every camera channel has to be set up
+> again.** The bytes moved and some numbers now mean something else, so an old
+> setup can show believable wrong values, such as "Idle" for a camera that is
+> recording. See §5.
 
 ---
 
-## 2. Channel mappings
+## 1. What the controller sends
 
-Every field here is **unsigned**, with a multiplier of 1, a divider of 1 and an
-adder of 0. The only multi-byte field is `CamNMins`, which is
-**little-endian** — byte 4 is the low byte. Every rate is 1 Hz, which is the
-rate the controller transmits at.
+Five frames, each once a second:
 
-The complete set, at the default base of `0x610`. **If you moved the base,
-shift every CAN ID below by the same amount** — the four IDs always travel
-together, one per camera slot.
+| CAN ID (default) | In decimal | Frame | Length |
+|---|---|---|---|
+| `0x601` | 1537 | Controller status | 1 byte |
+| `0x610` | 1552 | Camera 1 | 8 bytes |
+| `0x611` | 1553 | Camera 2 | 8 bytes |
+| `0x612` | 1554 | Camera 3 | 8 bytes |
+| `0x613` | 1555 | Camera 4 | 8 bytes |
 
-| Channel name | CAN ID | Offset | Length | Endian | Mult | Div | Add | Units | Rate |
-|---|---|---|---|---|---|---|---|---|---|
-| `Cam1Batt` | `0x610` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
-| `Cam1Flags` | `0x610` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam1SD` | `0x610` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam1Rec` | `0x610` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam1Mins` | `0x610` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
-| `Cam1Bars` | `0x610` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
-| `Cam2Batt` | `0x611` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
-| `Cam2Flags` | `0x611` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam2SD` | `0x611` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam2Rec` | `0x611` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam2Mins` | `0x611` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
-| `Cam2Bars` | `0x611` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
-| `Cam3Batt` | `0x612` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
-| `Cam3Flags` | `0x612` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam3SD` | `0x612` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam3Rec` | `0x612` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam3Mins` | `0x612` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
-| `Cam3Bars` | `0x612` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
-| `Cam4Batt` | `0x613` | 0 | 1 | — | 1 | 1 | 0 | `%` | 1 Hz |
-| `Cam4Flags` | `0x613` | 1 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam4SD` | `0x613` | 2 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam4Rec` | `0x613` | 3 | 1 | — | 1 | 1 | 0 | — | 1 Hz |
-| `Cam4Mins` | `0x613` | 4 | 2 | **little** | 1 | 1 | 0 | `min` | 1 Hz |
-| `Cam4Bars` | `0x613` | 6 | 1 | — | 1 | 1 | 0 | `bars` | 1 Hz |
+They are standard 11-bit IDs. Both can be changed in the controller's web UI
+under **Settings → CAN-BUS Settings**. The camera IDs are always four in a row,
+starting at **Camera Telemetry Base (TX)**, so changing the base moves all four.
 
-Byte 7 is reserved and always zero — don't map it; it is where the next field
-will land without needing a new CAN ID.
+Every camera slot sends its frame, including empty ones. That way "no camera
+here" looks different from a wiring fault.
 
-**You probably don't need all twenty-four.** Map only the slots you actually
-run — an empty slot transmits, but it only ever reports all-unknown. Per
-camera, the useful minimum is `Rec` (offset 3), `Batt` (offset 0), `SD`
-(offset 2) and `Flags` (offset 1); those four answer "is it connected, is it
-rolling, has it got card space, is it cooking". `Mins` is nice to have, and
-`Bars` is redundant on anything Hero 5 or newer — those cameras report a real
-percentage, so `Batt` already carries the better reading (§3).
+### Camera frame
 
-**Sample rates** are a suggestion, not a constraint — but there is no longer
-any point logging these faster than the controller sends them, which is
-**1 Hz for everything**. It used to be 5 Hz; the cadence was dropped because
-battery, SD state and remaining minutes only change on the camera's own
-5-second status poll, and nothing on this channel is time-critical. It is
-there so you can see at a glance that a camera is connected, charging and has
-card space.
+The same layout for every camera. Every channel is **signed**.
 
-**If you were logging recording state at 5 Hz to line up against video and
-lap boundaries, that resolution is gone** — the controller now reports it
-once a second. The camera's own footage timestamps remain the precise
-reference for cutting video; this channel tells you *whether* a camera was
-rolling, not the exact frame it started.
+| Byte | Channel | Type | Values |
+|---|---|---|---|
+| 0 | `Status` | signed, 1 byte | -2 to 2 |
+| 1 | `Battery` | signed, 1 byte | -2 to 5 |
+| 2 | `BattPct` | signed, 1 byte | -1 to 100 |
+| 3–4 | `Time` | signed, 2 bytes, little-endian | -2 to 32767 minutes |
+| 5 | `GPS` | signed, 1 byte | -1 to 1 |
+| 6–7 | Unused | – | Always 0 |
 
-### Suggested min/max, if your firmware asks for them
+### Controller status frame
 
-| Channel | Min | Max |
+| Byte | Channel | Type | Values |
+|---|---|---|---|
+| 0 | `State` | unsigned, 1 byte | 1 running, 2 shutting down, 3 shut down |
+
+The script in §4 turns this into the `CtrlStatus` channel. Don't map it directly.
+
+---
+
+## 2. What the values mean
+
+The two negative values mean the same kind of thing on every channel:
+
+- **`-1` = not available.** There is nothing to show.
+- **`-2` = something is missing or wrong:** the camera (`Status`), its battery
+  (`Battery`) or its card (`Time`).
+
+### `Status`
+
+| Value | Suggested dash text | When |
 |---|---|---|
-| `CamNBatt` | 0 | 255 |
-| `CamNFlags` | 0 | 15 |
-| `CamNSD` | 0 | 6 |
-| `CamNRec` | 0 | 3 |
-| `CamNMins` | 0 | 65535 |
-| `CamNBars` | 0 | 255 |
+| `-2` | Disconnected | A camera is assigned but isn't connected yet, or has dropped off |
+| `-1` | Not available | No camera in this slot |
+| `1` | Idle | Connected, not recording |
+| `2` | Recording | Connected and recording |
 
-Set the battery maximum to **255, not 100** — 255 is the "unknown" value and
-clipping it to 100 would turn "no data" into "full battery", which is exactly
-the confusion the wire format is designed to prevent. `101` is a real value on
-this channel too, meaning *charging* (§3), so a maximum of 100 would swallow
-that as well. Same for `CamNBars`: 255, not 3.
+`0` is never sent.
 
----
+### `Battery`
 
-## 3. Decoding the values
+| Value | Suggested dash text |
+|---|---|
+| `-2` | No battery |
+| `-1` | Not available |
+| `0` | Empty |
+| `1` | Low |
+| `2` | Medium |
+| `3` | Full |
+| `4` | Charging |
+| `5` | Overheating |
 
-### Battery percentage (byte 0)
+It shows the most important one: overheating, then no battery, then charging,
+then the level.
 
-`0`–`100` is the percentage. **`255` means unknown** — the camera has not
-reported a battery level (disconnected, or an older model that doesn't answer
-that status). It is not 0%, and it is not an error.
+### `BattPct`
 
-**On a Hero 4 this channel steps in thirds.** That generation has no
-battery-percentage status at all; it reports a coarse 0-3 bar count, and the
-controller converts it — 0/33/67/100 — so one battery channel works for every
-camera. Expect `100 → 67 → 33 → 0`, four values and nothing between: a 33-point
-drop between samples is the conversion, not a sudden discharge. `CamNBars`
-still carries the camera's own level if you want the raw reading.
+`0`–`100` is the percentage. `-1` means there isn't one: no camera, not
+connected, no battery fitted, or a camera that doesn't report a level.
 
-**`101` means charging**, on a camera that reports no percentage of its own.
-Those cameras report charging *instead of* a level, so there is no percentage
-to send while one is plugged in; `101` is one past the top of the range on
-purpose, so it cannot be mistaken for a reading and a gauge clamped to 0–100
-shows full rather than something nonsensical. `255` here now means only what
-it says: no reading at all.
+### `Time`
 
-### Battery bars (byte 6)
-
-`0`–`3`, the camera's own coarse level. **`255` means unknown.**
-
-Two things to expect, neither of which is a fault:
-
-- **It reads 255 whenever the charging bit is set.** The camera reports
-  charging *instead of* a level, not alongside one, so there is genuinely no
-  bar count while it charges. Read the percentage then: the camera's own,
-  where it gives one, or `101` where it does not.
-- **Cameras that report a percentage report bars too.** Hero 5 and newer, and
-  every BLE camera, fill in both, and there `CamNBatt` is the camera's own
-  figure — the bars-to-percentage conversion applies only where the camera
-  reports no percentage at all. The two do not always agree closely, bars
-  being quantised to four steps, so pick one as your primary channel per
-  camera type rather than averaging them.
-
-### Flags (byte 1)
-
-A bitfield. If your RaceCapture firmware supports a bitmask or bit-offset
-mapping, map each bit as its own channel; otherwise log the byte and decode
-in analysis.
-
-| Bit | Mask | Meaning |
+| Value | Suggested dash text | When |
 |---|---|---|
-| 0 | `0x01` | Charging |
-| 1 | `0x02` | Overheating (live) |
-| 2 | `0x04` | Cold (live) |
-| 3 | `0x08` | Overheat latched (sticky) |
-| 4–7 | `0xF0` | Reserved, always zero |
+| `-2` | Card error | Card missing, needs formatting, or swapped |
+| `-1` | Not available | No camera, not connected, or the camera doesn't report it |
+| `0` | Full | Card full, or less than a minute left |
+| `1` or more | Minutes left | |
 
-**Bit 3 is the one to log.** Bits 1 and 2 are live readings and go false the
-moment a camera drops its BLE link — and an overheating camera stops recording
-and drops its link, so the live bit reads false at exactly the sample that
-would have explained the stop. Bit 3 is sticky: once overheating has been
-observed it stays set until the camera itself reports otherwise, and it
-survives the disconnect. If you are trying to answer "why did camera 2 stop
-recording at lap 14", bit 3 is the channel that answers it.
+This is recording time at the camera's **current video settings**, not free
+space. Changing resolution or frame rate changes it, and two cameras with the
+same card can show different numbers.
 
-A camera cooking normally shows bits 1 **and** 3 together (`0x0A`).
+### `GPS`
 
-### SD state (byte 2)
+| Value | Suggested dash text | When |
+|---|---|---|
+| `-1` | Not available | No camera, not connected, or the camera doesn't report GPS |
+| `0` | No GPS lock | |
+| `1` | GPS locked | |
 
-| Value | Meaning |
+This is the camera's own GPS, not RaceCapture's. It tells you whether the
+footage will carry position data.
+
+---
+
+## 3. Map the camera channels
+
+Add these as CAN channels in the RaceCapture setup, on the bus the controller is
+connected to.
+
+Every field has a multiplier of 1, a divider of 1, an adder of 0 and a rate of
+1 Hz. Choose **Signed** as the source type for all of them.
+
+If you moved the base ID, shift every CAN ID below by the same amount.
+
+| Channel name | CAN ID | Offset | Length | Type | Endian | Min | Max | Units |
+|---|---|---|---|---|---|---|---|---|
+| `Cam1Status` | `0x610` | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam1Battery` | `0x610` | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam1BattPct` | `0x610` | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam1Time` | `0x610` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam1GPS` | `0x610` | 5 | 1 | Signed | – | -2 | 1 | – |
+| `Cam2Status` | `0x611` | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam2Battery` | `0x611` | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam2BattPct` | `0x611` | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam2Time` | `0x611` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam2GPS` | `0x611` | 5 | 1 | Signed | – | -2 | 1 | – |
+| `Cam3Status` | `0x612` | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam3Battery` | `0x612` | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam3BattPct` | `0x612` | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam3Time` | `0x612` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam3GPS` | `0x612` | 5 | 1 | Signed | – | -2 | 1 | – |
+| `Cam4Status` | `0x613` | 0 | 1 | Signed | – | -2 | 2 | – |
+| `Cam4Battery` | `0x613` | 1 | 1 | Signed | – | -2 | 5 | – |
+| `Cam4BattPct` | `0x613` | 2 | 1 | Signed | – | -2 | 100 | `%` |
+| `Cam4Time` | `0x613` | 3 | 2 | Signed | **little** | -2 | 32767 | `min` |
+| `Cam4GPS` | `0x613` | 5 | 1 | Signed | – | -2 | 1 | – |
+
+Field names vary a little between RaceCapture versions, for example "Offset" or
+"CAN Offset". The values don't change.
+
+- **Map only the cameras you use.** An empty slot only ever sends `-1`.
+- **Give "low battery" and "low time" alerts a floor of 0.** Otherwise they also
+  fire for `-1` and `-2`.
+- **If your dash can't put text on negative numbers,** map the channel as
+  unsigned and label `255` for `-1` and `254` for `-2`. For `Time` they are
+  `65535` and `65534`. The controller sends the same bytes either way.
+- **The original RaceCapture/Track allows only 10 mappings,** which is enough
+  for two cameras. Published firmware for the Pro MK2, MK3 and Track MK2 allows
+  100.
+- **Mapped channels hold their last value** if the controller loses power. That
+  is what `CtrlStatus` is for (§4).
+
+---
+
+## 4. Add `CtrlStatus` with the Lua script
+
+RaceCapture keeps the last value it received on a CAN channel, and its published
+firmware has **no timeout setting** for them. If the controller loses power, a
+camera can go on showing "Recording" indefinitely.
+
+[`SendUTCAndLogging.lua`](../SendUTCAndLogging.lua) covers that. It sends the
+time and the logging state to the controller, as before, and now also creates
+one channel:
+
+| `CtrlStatus` | Suggested dash text | When |
+|---|---|---|
+| `-2` | Disconnected | Nothing heard from the controller for 5 seconds, or not yet |
+| `1` | Running | |
+| `2` | Shutting down | |
+| `3` | Shut down | Shown for about 7 seconds, then `-2` once the controller is quiet |
+
+**Put `CtrlStatus` on your dash, or give it an alert.** While it is `-2`, ignore
+the camera channels: they are showing old values. The script can't clear them,
+because RaceCapture only lets a script change channels that it made itself.
+
+Things to know:
+
+- **Mapping and Lua don't get in each other's way.** RaceCapture updates the
+  mapped channels from every frame first, then passes Lua a copy.
+- **The clock comes from RaceCapture's `Utc` channel.** Don't change it to
+  `getDateTime()`. That returns the time of the last GPS fix, so the clock sent to
+  the cameras would stop whenever the GPS lock drops.
+- **Don't add `setCANfilter` to the script.** It filters the whole bus, so it can
+  block the mapped channels too.
+- **Changed the IDs or the bus?** Edit `STATUS_ID` for the controller status ID,
+  or `BUS` at the top of the script. `BUS` is `0` for CAN 1 and `1` for CAN 2.
+- **Busy car bus.** Lua's receive queue holds only five frames, shared by
+  everything on that bus. In simulation this was fine up to about 200 other
+  frames a second. From about 300, `CtrlStatus` dropped to `-2` by mistake dozens
+  of times an hour. On a bus like that, put the controller on RaceCapture's
+  second CAN bus. The mapped camera channels aren't affected.
+- **The original RaceCapture/Track has no Lua,** so it can't have `CtrlStatus`.
+
+**Tested on a RaceCapture/Pro MK2** (firmware 2.25.1): the script loads, and
+`CtrlStatus` and all 20 camera channels read correctly with four cameras. The
+change to `-2` after a power loss has only been simulated so far.
+
+---
+
+## 5. Updating from an earlier version
+
+1. **Delete every old camera channel:** `Batt`, `Flags`, `SD`, `Rec`, `Mins` and
+   `Bars` for each camera.
+2. **Delete anything mapped on `0x601`.** Version 1.4.0 and earlier sent the four
+   camera states there. It now carries the controller's own status.
+3. Add the new channels (§3).
+4. Load the script (§4).
+
+What happened to each old channel:
+
+| Old channel | Now |
 |---|---|
-| 0 | Unknown — no data |
-| 1 | OK |
-| 2 | Full |
-| 3 | Removed |
-| 4 | Format error |
-| 5 | Busy |
-| 6 | Swapped |
+| `Rec` | `Status`, **with different numbers**: idle was 2 and is now 1, recording was 3 and is now 2 |
+| `Batt` | `BattPct`. Unknown was 255 and is now `-1`. The special value 101 for charging is gone |
+| `Bars` | `Battery`, values 0 to 3 |
+| `Flags` | Charging is `Battery` 4 and overheating is `Battery` 5. "Too cold" is no longer sent |
+| `SD` | `Time`: full is `0`, any card fault is `-2` |
+| `Mins` | `Time`. Unknown was 65535 and is now `-1` |
 
-Values 0 and 1 are deliberately distinct: 0 is "the camera hasn't said", 1 is
-"the camera says the card is fine".
+---
 
-### Recording state (byte 3)
+## 6. Readings that look wrong but aren't
 
-| Value | Meaning |
+**"Charging" goes away while the camera is still plugged in.** The camera
+reports that it is charging, not that a cable is attached. Once full it reads
+`3`. That can lag: a Hero 9 still said "charging" at 100%. It also goes away
+while the camera is recording: GoPro's Hero 7 manual says the battery doesn't
+charge during a recording and starts again when you stop. Until then `Battery`
+shows the level.
+
+**"Disconnected" together with "Overheating".** The camera got too hot and shut
+itself down. The controller remembers the overheating, so the dash can show why
+the camera stopped. It clears when the camera reconnects and has cooled down.
+
+**A Hero 4's percentage jumps by a third.** That camera only reports bars, so
+`BattPct` steps through 0, 33, 67 and 100. While it charges it reports no level
+at all, so `BattPct` is `-1` and `Battery` is `4`.
+
+**A Hero 4 with no battery says "Charging".** On USB power it claims to be
+charging a battery whether or not one is fitted.
+
+**A Hero 10 Black Bones shows a battery level.** It has no battery, but claims
+one.
+
+What each camera reports:
+
+| Camera | Channels |
 |---|---|
-| 0 | Undefined |
-| 1 | Disconnected |
-| 2 | Idle (connected, not recording) |
-| 3 | Recording |
-
-This is the same encoding the removed `0x601` camera-status frame used, so a
-channel re-pointed from there needs no other change.
-
-### Minutes remaining (bytes 4–5)
-
-**uint16, little-endian** — byte 4 is the low byte. `65535` means unknown.
-
-Two things this is *not*:
-
-- **It is not free space.** It is recordable minutes at the camera's current
-  preset. Changing resolution or framerate moves this number with no change to
-  the card, and two cameras with identical cards will legitimately disagree if
-  their presets differ. A low value means "little recording time", not
-  "nearly full card".
-- **It is not a countdown.** It is refreshed from the camera every 5 seconds
-  and will step rather than tick.
+| Hero 6 and newer (Bluetooth) | All of them. `GPS` depends on the model |
+| Hero 4 Black and Silver | All but `GPS` |
+| Everything else on WiFi: Hero 2, Hero 3, Hero 4 Session, Hero 5 | `Status` only |
 
 ---
 
-## 4. Two readings that look like faults and aren't
+## 7. When the controller shuts down or loses power
 
-**Charging drops to 0 while still plugged in.** The charging bit comes from
-the camera's own charging indicator, so a camera on permanent vehicle power
-reports charging while it tops up and then reports *not* charging once full —
-still plugged in, still powered. The battery percentage sitting at ~100 is the
-corroborating signal. The controller deliberately does not report "a cable is
-attached" (see `camera-telemetry.md` §4.4).
+**Shutdown** (the web UI's SHUTDOWN button, or a `0x603` frame): the controller
+sends three last rounds, about three seconds. In those, `State` is `3`, cameras
+read `-2` on `Status`, empty slots read `-1`, and all other channels are `-1`.
+Then it goes quiet until it is restarted. The camera channels stay on those
+values, which are correct, and `CtrlStatus` goes from `3` to `-2` about five
+seconds later.
 
-**A paired camera reports all-unknown.** Battery `255`, bars `255`, SD `0`,
-minutes `65535`, recording state `1` (disconnected). That's a camera that isn't
-currently connected, or one that doesn't support these statuses at all.
-
-Which cameras report telemetry:
-
-- **BLE cameras** (Hero 6 and newer) — all fields. Verified on hardware:
-  **Hero 9 Black and Hero 7 Black** (`camera-telemetry.md` §4.7).
-- **Hero 4 Black / Silver** over the gpControl HTTP API — bars rather than a
-  percentage, no `cold` flag. **Implemented but not yet hardware-verified**
-  (`gopro-http-status.md` §8).
-- **Hero 3-class and Hero 2** — never. Those cameras have no status endpoint
-  this controller can reach at all, so all-unknown is the permanent and
-  correct reading for them.
+**Power loss:** nothing more is sent. The camera channels keep their last values,
+and `CtrlStatus` changes to `-2` after about five seconds.
 
 ---
 
-## 5. After a shutdown
+## 8. Checking it on the bench
 
-When the controller shuts down (the web UI's SHUTDOWN button, or a `0x603`
-frame), it does **not** simply stop transmitting. On reaching shutdown-complete
-it sends **three all-off ticks — about three seconds — and then goes quiet.**
-Every telemetry frame carries the all-unknown encoding: battery `255`, bars
-`255`, SD `0`, minutes `65535`, recording state `1`.
-
-Those values are fixed, not a final reading of the cameras.
-
-This matters because **a RaceCapture CAN channel holds its last received
-value.** Without the burst, every channel would freeze on whatever the last
-live frame happened to carry — and that frame was not reliably "all off", so a
-camera that had been switched off could keep reading as connected or even
-recording, differently from one shutdown to the next. Nothing synchronises a
-camera's teardown with the transmit tick, and a camera whose shutdown step
-times out can be left reading *recording*.
-
-The burst repeats because a frame can be dropped if the bus is busy at that
-moment; three gives it margin.
-
-**If you want the shutdown itself to show up as a dropout** rather than as
-"all cameras off", set a per-channel stale timeout (RaceCapture's "Stale
-Value"/timeout setting) on these channels — **3 to 5 seconds** against the
-1 Hz cadence. A timeout under ~2 s will now trip on ordinary traffic; if you
-configured one against the old 5 Hz cadence, raise it.
-
-The silence after the burst is permanent until the controller is rebooted, so
-the channels will go stale and stay stale. Both behaviours are correct; the
-burst just means you get a sensible reading whether or not you configured one.
-
----
-
-## 6. Checking it on the bench
-
-If no telemetry appears at all, check in this order:
+If no camera data appears, check in this order:
 
 1. **Is the controller's firmware new enough?** Open
-   `http://10.71.79.1/api/settings/can` — if the `channels` object has no
-   `cam_telemetry_base` entry, the firmware predates this feature. (The web UI
-   and the firmware are separate flash images and can be updated
-   independently, so the camera cards can show telemetry support while the app
-   has none, or the reverse.)
-2. **Is the base where you think it is?** The same endpoint reports the
-   configured `id` and a `span` of 4. Changes to it apply on reboot.
-3. **Is the camera reporting?** `http://10.71.79.1/api/paired-cameras` shows
-   each camera's `telemetry` object with `null` for anything unreported. If it
-   is `null` there, the camera isn't sending it and the CAN side is working
-   correctly by carrying "unknown".
+   `http://10.71.79.1/api/settings/can`. If `channels` has no
+   `controller_status` entry, the firmware predates this layout. The web pages
+   and the firmware are updated separately, so the settings screen alone doesn't
+   prove it.
+2. **Are the IDs what you expect?** The same page lists every configured `id`.
+   Changes apply after a restart.
+3. **Is the camera reporting?** `http://10.71.79.1/api/paired-cameras` shows each
+   camera's `telemetry`, with `null` for anything it hasn't reported. If it is
+   `null` there, `-1` on the bus is correct.

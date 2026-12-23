@@ -125,6 +125,7 @@ static esp_err_t handler_post_datetime(httpd_req_t *req)
 /* Channel keys on the JSON wire — order matches can_channel_id_t. */
 static const char *CHANNEL_JSON_KEYS[CAN_CH_COUNT] = {
     [CAN_CH_LOGGING_CMD]        = "logging_cmd",
+    [CAN_CH_CTRL_STATUS]        = "controller_status",
     [CAN_CH_GPS_UTC]            = "gps_utc",
     [CAN_CH_SHUTDOWN_REQ]       = "shutdown_req",
     [CAN_CH_CAM_TELEMETRY_BASE] = "cam_telemetry_base",

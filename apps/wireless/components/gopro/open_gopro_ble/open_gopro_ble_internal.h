@@ -111,7 +111,7 @@ typedef struct {
      *
      * Written by gopro_status_handle_response() on the NimBLE host task;
      * read by drv_get_telemetry from whichever task is packing a CAN frame
-     * (can_manager's TX timer at 5 Hz) or serving the web UI.  Genuinely
+     * (can_manager's TX timer) or serving the web UI.  Genuinely
      * cross-task, hence _Atomic per field rather than the bare enum write
      * cached_status gets away with.
      *
@@ -129,10 +129,12 @@ typedef struct {
     _Atomic uint8_t  tele_batt_pct;    /* status 70, or CAMERA_BATT_PCT_UNKNOWN */
     _Atomic uint8_t  tele_batt_bars;   /* status 2 level, or CAMERA_BATT_BARS_UNKNOWN */
     atomic_bool      tele_charging;    /* status 2 == 4 */
+    atomic_bool      tele_no_battery;  /* status 1 == 0; false if never reported */
     atomic_bool      tele_overheating; /* status 6 */
     atomic_bool      tele_cold;        /* status 85 */
     _Atomic uint8_t  tele_sd_state;    /* camera_sd_state_t from status 33 */
     _Atomic uint16_t tele_rec_min;     /* status 35, or CAMERA_REC_MIN_UNKNOWN */
+    _Atomic uint8_t  tele_gps;         /* camera_gps_state_t from status 68 */
 
     /*
      * Bitmask of which telemetry statuses this camera has ever reported, for
@@ -171,13 +173,16 @@ typedef struct {
     uint32_t link_epoch;
 } gopro_ble_ctx_t;
 
-/* Bits for tele_seen_mask, in status-ID order. */
+/* Bits for tele_seen_mask.  All eight are now in use: widen the mask before
+ * adding another status. */
 #define GOPRO_TELE_SEEN_BARS        0x01u
 #define GOPRO_TELE_SEEN_OVERHEAT    0x02u
 #define GOPRO_TELE_SEEN_SD          0x04u
 #define GOPRO_TELE_SEEN_REMAINING   0x08u
 #define GOPRO_TELE_SEEN_BATT_PCT    0x10u
 #define GOPRO_TELE_SEEN_COLD        0x20u
+#define GOPRO_TELE_SEEN_PRESENT     0x40u
+#define GOPRO_TELE_SEEN_GPS         0x80u
 
 /* Sentinel for "no connection" */
 #define GOPRO_CONN_NONE  BLE_HS_CONN_HANDLE_NONE

@@ -494,8 +494,15 @@ camera_can_state_t cam_core_get_can_state(int idx)
     }
     unlock();
 
-    return (rs == CAMERA_RECORDING_ACTIVE) ? CAMERA_CAN_STATE_RECORDING
-                                            : CAMERA_CAN_STATE_IDLE;
+    /* A camera that is linked but has not yet said whether it is recording is
+     * not usefully connected, and must not read as idle
+     * (can-channel-states.md §2). */
+    switch (rs) {
+    case CAMERA_RECORDING_ACTIVE: return CAMERA_CAN_STATE_RECORDING;
+    case CAMERA_RECORDING_IDLE:   return CAMERA_CAN_STATE_IDLE;
+    case CAMERA_RECORDING_UNKNOWN:
+    default:                      return CAMERA_CAN_STATE_DISCONNECTED;
+    }
 }
 
 /* All-unknown telemetry: what an absent, unready or telemetry-less slot
@@ -507,11 +514,13 @@ static void telemetry_set_unknown(camera_telemetry_t *out)
     out->batt_pct          = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
     out->batt_bars         = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
     out->charging          = false;
+    out->no_battery        = false;
     out->overheating       = false;
     out->cold              = false;
     out->overheat_latched  = false;
     out->sd_state          = CAMERA_SD_UNKNOWN;
     out->rec_min_remaining = (uint16_t)CAMERA_REC_MIN_UNKNOWN;
+    out->gps               = CAMERA_GPS_UNKNOWN;
 }
 
 void cam_core_get_telemetry(int idx, camera_telemetry_t *out)
@@ -526,9 +535,10 @@ void cam_core_get_telemetry(int idx, camera_telemetry_t *out)
     cam_core_slot_t *sl = s_slots[idx];
     if (sl) {
         /*
-         * Gate the live fields on `ready` exactly as cam_core_get_can_state
-         * does, so a slot reporting DISCONNECTED on the status frame never
-         * also reports a confident battery percentage.
+         * Gate the live fields on `ready`, so an unreachable camera never
+         * reports a confident battery percentage.  The CAN packer applies the
+         * stricter rule of its own: no readings until the recording state is
+         * known.
          *
          * The driver is called with the lock held — permitted, because the
          * vtable contract requires get_telemetry to be non-blocking, and
@@ -543,8 +553,18 @@ void cam_core_get_telemetry(int idx, camera_telemetry_t *out)
             /* Fold the live observation into the sticky flag.  A clean
              * report from the camera is the ONLY thing that clears it — a
              * disconnect must not, or the overheat disappears from the log
-             * at the very sample that explains the stop (§5.3). */
-            sl->overheat_latched = out->overheating;
+             * at the very sample that explains the stop (§5.3).
+             *
+             * "Clean report" needs the camera to have answered at all: right
+             * after a reconnect the driver's cache holds defaults or readings
+             * from before the drop, not news.  A known recording state is the
+             * sign that this session's first status reply has arrived. */
+            if (out->overheating) {
+                sl->overheat_latched = true;
+            } else if (sl->driver->get_recording_status(sl->driver_ctx)
+                       != CAMERA_RECORDING_UNKNOWN) {
+                sl->overheat_latched = false;
+            }
         }
 
         /* Reported whether or not the slot is ready — that is the point. */

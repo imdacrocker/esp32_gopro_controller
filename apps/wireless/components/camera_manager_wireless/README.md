@@ -229,7 +229,7 @@ camera_can_state_t camera_manager_get_slot_can_state(int slot);
 
 `get_slot_info` copies all display-relevant state into `camera_slot_info_t` (used by HTTP handlers). `is_recording` is derived inline: `wifi_status == READY && driver->get_recording_status() == ACTIVE`.
 
-`get_slot_can_state` translates slot state to the four `CAMERA_CAN_STATE_*` values carried in byte 3 of each per-camera CAN telemetry frame (`0x610`-`0x613` by default). Called by `can_manager` when building the payload. It fed the `0x601` camera-status broadcast until that frame was removed — [`camera-telemetry.md`](../../../../docs/design/camera-telemetry.md) §6.6.
+`get_slot_can_state` translates slot state to one of the four `CAMERA_CAN_STATE_*` values. Called by `can_manager` when building each per-camera CAN frame (`0x610`-`0x613` by default), where `telemetry_pack_camera()` turns it into the `Status` channel — [`can-channel-states.md`](../../../../docs/design/can-channel-states.md) §2. A camera that is linked but has not yet said whether it is recording counts as disconnected.
 
 ---
 

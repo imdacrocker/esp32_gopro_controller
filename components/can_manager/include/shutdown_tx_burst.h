@@ -1,5 +1,8 @@
 /*
- * shutdown_tx_burst.h — what a TX tick should transmit, given shutdown state.
+ * shutdown_tx_burst.h — what a TX round should transmit, given shutdown state.
+ *
+ * A "tick" here is one ROUND of frames, one second long: tx_schedule.c calls
+ * this once at the start of each round and spreads the round's frames out.
  *
  * Deliberately free of ESP-IDF includes so it can be compiled and tested on
  * the host (§23.2).  It decides; can_manager.c does the transmitting.
@@ -23,21 +26,20 @@
  * waits when the driver's TX queue is full, so a single final frame can
  * simply be lost; repeating it buys margin.
  *
- * 3, not the 5 this was when the TX timer ran at 5 Hz.  The count is in
- * ticks, so at the 1 Hz cadence 5 would stretch the burst to a 5 s tail
- * after shutdown-complete — and the shutdown screen's REBOOT button can cut
- * it short at any point, so a long tail is a tail that may not be sent.  3 s
- * keeps three chances against a dropped frame while bounding the wait, and
- * the drop risk is itself lower now: a tick queues 4 frames rather than 5
- * into a queue of 16.
+ * 3, not the 5 this was when a round was sent five times a second.  At one
+ * round a second, 5 would stretch the burst to a 5 s tail after
+ * shutdown-complete — and the shutdown screen's REBOOT button can cut it short
+ * at any point, so a long tail is a tail that may not be sent.  3 s keeps
+ * three chances against a dropped frame while bounding the wait, and the drop
+ * risk is itself lower now that frames go out one at a time.
  */
 #define CAN_SHUTDOWN_ALL_OFF_TICKS  3u
 
 typedef enum {
     /* Transmit the live per-slot state, as read from cam_core. */
     CAN_TX_TICK_LIVE = 0,
-    /* Transmit the fixed all-off frames: one per slot, recording state
-     * DISCONNECTED and every telemetry field at its unknown sentinel. */
+    /* Transmit the fixed all-off frames: controller "shut down", assigned
+     * cameras "disconnected", and every reading "not available". */
     CAN_TX_TICK_ALL_OFF,
     /* Transmit nothing.  The burst is spent; the bus stays quiet. */
     CAN_TX_TICK_SILENT,

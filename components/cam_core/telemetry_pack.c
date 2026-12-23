@@ -4,26 +4,24 @@
  * Intentionally free of ESP-IDF includes so this file can be compiled and
  * tested on the host without the full IDF toolchain (§23.2).
  *
- * Wire format: docs/design/camera-telemetry.md §6.3.  One 8-byte frame per
- * camera, identical layout in each, transmitted on base + (slot index):
+ * Wire format: docs/design/can-channel-states.md §1.  One 8-byte frame per
+ * camera, identical layout in each, transmitted on base + (slot index).  Every
+ * channel is signed: -1 = not available, -2 = something is missing or wrong.
  *
- *   byte 0    battery %          0-100, 101 = charging (no percentage from
- *                                this camera), 0xFF = unknown; on a camera
- *                                that reports no percentage of its own,
- *                                derived from byte 6
- *   byte 1    flags              bit0 charging      bit1 overheating
- *                                bit2 cold          bit3 overheat latched
- *                                bits 4-7 reserved, zero
- *   byte 2    SD state           camera_sd_state_t, 0-6
- *   byte 3    recording state    camera_can_state_t, 0-3
- *   byte 4-5  minutes remaining  uint16 LITTLE-endian, 0xFFFF = unknown
- *   byte 6    battery bars       0-3, 0xFF = unknown (also while charging)
- *   byte 7    reserved, zero
+ *   byte 0    Status    -2 disconnected, -1 no camera, 1 idle, 2 recording
+ *   byte 1    Battery   -2 no battery, -1 n/a, 0-3 bars, 4 charging,
+ *                       5 overheating
+ *   byte 2    BattPct   -1 n/a, 0-100
+ *   byte 3-4  Time      int16 LITTLE-endian: -2 card error, -1 n/a, 0 full,
+ *                       otherwise minutes left
+ *   byte 5    GPS       -1 n/a, 0 no lock, 1 locked
+ *   byte 6-7  unused, zero
  *
- * Little-endian on bytes 4-5 matches the existing gps_utc frame and
- * RaceCapture's default for multi-byte channel mapping (§6.7).  Note the
- * contrast with the BLE side, where GoPro's own multi-byte status values are
- * big-endian — the conversion happens at the parser, not here.
+ * Little-endian on bytes 3-4 matches the existing gps_utc frame and
+ * RaceCapture's default for multi-byte channel mapping (camera-telemetry.md
+ * §6.7).  Note the contrast with the BLE side, where GoPro's own multi-byte
+ * status values are big-endian — the conversion happens at the parser, not
+ * here.
  */
 #include <stddef.h>   /* NULL -- camera_types.h does not guarantee it, and the
                       * host-test build has no ESP-IDF headers to drag it in */
@@ -69,6 +67,95 @@ bool telemetry_sd_blocks_recording(camera_sd_state_t sd)
 
 /* ---- Packing -------------------------------------------------------------- */
 
+static int8_t can_status(camera_can_state_t rec_state)
+{
+    switch (rec_state) {
+    case CAMERA_CAN_STATE_RECORDING:    return CAMERA_CAN_STATUS_RECORDING;
+    case CAMERA_CAN_STATE_IDLE:         return CAMERA_CAN_STATUS_IDLE;
+    case CAMERA_CAN_STATE_DISCONNECTED: return CAMERA_CAN_STATUS_DISCONNECTED;
+    case CAMERA_CAN_STATE_UNDEFINED:
+    default:                            return CAMERA_CAN_NOT_AVAILABLE;
+    }
+}
+
+/* One channel can only say one thing, so the order here is the design:
+ * overheating, then no battery, then charging, then bars.  "No battery" has to
+ * beat charging because a Hero 7 on USB power claims to be charging a battery
+ * that isn't there. */
+static int8_t can_battery(const camera_telemetry_t *tele)
+{
+    if (tele->overheating || tele->overheat_latched) {
+        return CAMERA_CAN_BATT_OVERHEATING;
+    }
+    if (tele->no_battery) {
+        return CAMERA_CAN_BATT_MISSING;
+    }
+    if (tele->charging) {
+        return CAMERA_CAN_BATT_CHARGING;
+    }
+    if (tele->batt_bars <= CAMERA_BATT_BARS_MAX) {
+        return (int8_t)tele->batt_bars;
+    }
+    return CAMERA_CAN_NOT_AVAILABLE;
+}
+
+static int8_t can_batt_pct(const camera_telemetry_t *tele)
+{
+    if (tele->no_battery) {
+        /* The camera still sends a number here, and it is 0: a dash would
+         * read that as a flat battery rather than a missing one. */
+        return CAMERA_CAN_NOT_AVAILABLE;
+    }
+
+    uint8_t pct = tele->batt_pct;
+    if (pct == (uint8_t)CAMERA_BATT_PCT_UNKNOWN) {
+        /* Hero 4-class: no status 70 at all, so fill it in from the bars that
+         * generation does report (gopro-http-status.md §6).  Only the CAN
+         * channel is derived — `tele->batt_pct`, and the `battery_pct` the web
+         * API serves from it, still read unknown.  A genuine 0% is untouched,
+         * because 0 is not the sentinel. */
+        pct = telemetry_pct_from_bars(tele->batt_bars);
+    }
+    return (pct <= 100u) ? (int8_t)pct : CAMERA_CAN_NOT_AVAILABLE;
+}
+
+static int16_t can_time(const camera_telemetry_t *tele)
+{
+    /* The card is checked first: a camera with no card also reports 0 minutes,
+     * which on its own would read as "full". */
+    switch (tele->sd_state) {
+    case CAMERA_SD_REMOVED:
+    case CAMERA_SD_FORMAT_ERROR:
+    case CAMERA_SD_SWAPPED:
+        return CAMERA_CAN_TIME_CARD_ERROR;
+    case CAMERA_SD_FULL:
+        return CAMERA_CAN_TIME_FULL;
+    case CAMERA_SD_BUSY:      /* clears by itself, so not an error */
+    case CAMERA_SD_OK:
+    case CAMERA_SD_UNKNOWN:
+    default:
+        break;
+    }
+
+    if (tele->rec_min_remaining == (uint16_t)CAMERA_REC_MIN_UNKNOWN) {
+        return CAMERA_CAN_NOT_AVAILABLE;
+    }
+    if (tele->rec_min_remaining > (uint16_t)CAMERA_REC_MIN_MAX) {
+        return (int16_t)CAMERA_REC_MIN_MAX;
+    }
+    return (int16_t)tele->rec_min_remaining;
+}
+
+static int8_t can_gps(const camera_telemetry_t *tele)
+{
+    switch (tele->gps) {
+    case CAMERA_GPS_LOCKED:  return CAMERA_CAN_GPS_LOCKED;
+    case CAMERA_GPS_NO_LOCK: return CAMERA_CAN_GPS_NO_LOCK;
+    case CAMERA_GPS_UNKNOWN:
+    default:                 return CAMERA_CAN_NOT_AVAILABLE;
+    }
+}
+
 void telemetry_pack_camera(const camera_telemetry_t *tele,
                             camera_can_state_t        rec_state,
                             uint8_t                   out[8])
@@ -77,66 +164,37 @@ void telemetry_pack_camera(const camera_telemetry_t *tele,
         return;
     }
 
-    /*
-     * Start from the all-unknown encoding.  A NULL `tele` therefore still
-     * produces a well-formed frame — carrying the recording state, which the
-     * caller knows independently — rather than leaving whatever was on the
-     * caller's stack to be transmitted.
-     */
-    out[0] = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
-    out[1] = 0u;
-    out[2] = (uint8_t)CAMERA_SD_UNKNOWN;
-    out[3] = (uint8_t)rec_state;
-    out[4] = (uint8_t)(CAMERA_REC_MIN_UNKNOWN & 0xFFu);
-    out[5] = (uint8_t)((CAMERA_REC_MIN_UNKNOWN >> 8) & 0xFFu);
-    out[6] = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
+    const int8_t status  = can_status(rec_state);
+    int8_t       battery = CAMERA_CAN_NOT_AVAILABLE;
+    int8_t       pct     = CAMERA_CAN_NOT_AVAILABLE;
+    int16_t      time    = CAMERA_CAN_NOT_AVAILABLE;
+    int8_t       gps     = CAMERA_CAN_NOT_AVAILABLE;
+
+    if (tele != NULL && (status == CAMERA_CAN_STATUS_IDLE ||
+                         status == CAMERA_CAN_STATUS_RECORDING)) {
+        battery = can_battery(tele);
+        pct     = can_batt_pct(tele);
+        time    = can_time(tele);
+        gps     = can_gps(tele);
+    } else if (tele != NULL && status == CAMERA_CAN_STATUS_DISCONNECTED &&
+               tele->overheat_latched) {
+        /* A camera that is not connected has no readings, even if some are
+         * left over.  The exception is the remembered overheat, because an
+         * overheated camera shuts down and drops off: this is what explains
+         * the "Disconnected" beside it (camera-telemetry.md §5.3). */
+        battery = CAMERA_CAN_BATT_OVERHEATING;
+    }
+
+    const uint16_t time_wire = (uint16_t)time;   /* two's complement */
+
+    out[0] = (uint8_t)status;
+    out[1] = (uint8_t)battery;
+    out[2] = (uint8_t)pct;
+    out[3] = (uint8_t)(time_wire & 0xFFu);
+    out[4] = (uint8_t)(time_wire >> 8);
+    out[5] = (uint8_t)gps;
+    out[6] = 0u;
     out[7] = 0u;
-
-    if (tele == NULL) {
-        return;
-    }
-
-    /* Passed through verbatim where the camera reports one.  No clamping:
-     * the value's range is the camera's business and a silent fix-up here
-     * would hide a parser bug rather than surface it. */
-    out[0] = tele->batt_pct;
-    if (out[0] == (uint8_t)CAMERA_BATT_PCT_UNKNOWN) {
-        /* Hero 4-class: no status 70 at all, so byte 0 is filled in from the
-         * bar level that generation does report (gopro-http-status.md §6).
-         * Only byte 0 is derived — `tele->batt_pct`, and the `battery_pct`
-         * the web API serves from it, still read unknown, so the UI goes on
-         * showing bars as bars.  A genuine 0% is untouched, because 0 is not
-         * the sentinel. */
-        out[0] = telemetry_pct_from_bars(tele->batt_bars);
-
-        if (out[0] == (uint8_t)CAMERA_BATT_PCT_UNKNOWN && tele->charging) {
-            /* Such a camera reports charging INSTEAD of a level (§4.4), so
-             * there is nothing to derive and byte 0 would otherwise read
-             * "no data" for as long as the camera is plugged in — which is
-             * exactly when an operator looks at it.  101 says "charging"
-             * from outside the camera's own 0-100 range, so it can never be
-             * mistaken for a reading.  Still the sentinel when the camera is
-             * simply unreachable: that is not charging, it is nothing. */
-            out[0] = (uint8_t)CAMERA_BATT_PCT_CHARGING;
-        }
-    }
-
-    uint8_t flags = 0u;
-    if (tele->charging)         { flags |= (uint8_t)CAMERA_TELE_FLAG_CHARGING; }
-    if (tele->overheating)      { flags |= (uint8_t)CAMERA_TELE_FLAG_OVERHEATING; }
-    if (tele->cold)             { flags |= (uint8_t)CAMERA_TELE_FLAG_COLD; }
-    if (tele->overheat_latched) { flags |= (uint8_t)CAMERA_TELE_FLAG_OVERHEAT_LATCHED; }
-    out[1] = flags;
-
-    out[2] = (uint8_t)tele->sd_state;
-
-    out[4] = (uint8_t)(tele->rec_min_remaining & 0xFFu);
-    out[5] = (uint8_t)((tele->rec_min_remaining >> 8) & 0xFFu);
-
-    /* Passed through verbatim like byte 0, sentinel included.  Expect this to
-     * read 0xFF whenever the charging bit is set — status 2 reports charging
-     * INSTEAD of a level, so there is no bar count to carry (§4.4). */
-    out[6] = tele->batt_bars;
 }
 
 camera_sd_state_t telemetry_sd_state_from_gopro(uint8_t raw)

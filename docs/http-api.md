@@ -53,7 +53,7 @@ unaffected. See [`design/shutdown.md`](design/shutdown.md).
 | GET | `/api/settings/timezone` | Current UTC offset in whole hours |
 | POST | `/api/settings/timezone` | Set UTC offset (`−12` to `+14`) |
 | POST | `/api/settings/datetime` | Set system time manually (only when no live source has won this boot session) |
-| GET | `/api/settings/can` | Current CAN bus baud rate **and** per-channel identifiers (ide + id) for `logging_cmd` / `cam_status` / `gps_utc` / `shutdown_req` / `cam_telemetry_base`. Each channel also carries a **read-only `span`** — how many consecutive ids it claims from its configured id, `1` for all but the telemetry base, which claims one per camera slot. `POST` ignores it. See `docs/design/can-id-configuration.md` for the full JSON schema and `camera-telemetry.md` §10.1 for `span` |
+| GET | `/api/settings/can` | Current CAN bus baud rate **and** per-channel identifiers (ide + id) for `logging_cmd` / `controller_status` / `gps_utc` / `shutdown_req` / `cam_telemetry_base`. Each channel also carries a **read-only `span`** — how many consecutive ids it claims from its configured id, `1` for all but the telemetry base, which claims one per camera slot. `POST` ignores it. See `docs/design/can-id-configuration.md` for the full JSON schema and `camera-telemetry.md` §10.1 for `span` |
 | POST | `/api/settings/can` | Update any subset of bitrate / channels (atomic — full set re-validated for collisions before persist); persisted to NVS, applied on reboot |
 | GET | `/api/settings/logging-enabled` | Whether the diagnostic log ring is capturing |
 | POST | `/api/settings/logging-enabled` | `{ enabled: bool }` — flip the toggle. ON → OFF additionally clears the ring before responding. Persisted to NVS. |
