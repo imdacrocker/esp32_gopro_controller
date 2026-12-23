@@ -98,6 +98,8 @@ function onTick()
 end
 ```
 
+To see camera status, battery and recording time left on your dash as well, map the camera channels listed in [`docs/racecapture-can-mapping.md`](docs/racecapture-can-mapping.md). The full script, [`SendUTCAndLogging.lua`](SendUTCAndLogging.lua), does the same as the one above, keeps the clock running if RaceCapture loses its GPS lock, and adds a channel that shows whether the controller is still connected.
+
 Full instructions, manual builds, and recovery flows are in [`docs/development.md`](docs/development.md).
 
 ---

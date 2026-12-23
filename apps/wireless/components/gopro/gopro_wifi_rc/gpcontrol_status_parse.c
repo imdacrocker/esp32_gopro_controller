@@ -68,11 +68,13 @@ static void set_unknown(camera_telemetry_t *out)
     out->batt_pct          = (uint8_t)CAMERA_BATT_PCT_UNKNOWN;
     out->batt_bars         = (uint8_t)CAMERA_BATT_BARS_UNKNOWN;
     out->charging          = false;
+    out->no_battery        = false;   /* a Hero 4 always claims a battery */
     out->overheating       = false;
     out->cold              = false;
     out->overheat_latched  = false;   /* owned by cam_core — never set here */
     out->sd_state          = CAMERA_SD_UNKNOWN;
     out->rec_min_remaining = (uint16_t)CAMERA_REC_MIN_UNKNOWN;
+    out->gps               = CAMERA_GPS_UNKNOWN;   /* no GPS before Hero 5 */
 }
 
 /* ---- Parse --------------------------------------------------------------- */

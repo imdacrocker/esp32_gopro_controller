@@ -1217,7 +1217,7 @@ See §8 for the canonical signature. The vtable has six entries: `start_recordin
 
 ### 14.2 CAN Protocol
 
-The IDs and IDE (standard 11-bit vs. extended 29-bit) for all four channels are **user-configurable per channel** from the web UI; see [`can-id-configuration.md`](can-id-configuration.md) for the full data model. The values below are the **factory defaults** and the only IDs referenced in the rest of this document; substitute whatever the operator has configured if those have been changed.
+The IDs and IDE (standard 11-bit vs. extended 29-bit) for every channel are **user-configurable per channel** from the web UI; see [`can-id-configuration.md`](can-id-configuration.md) for the full data model. The values below are the **factory defaults** and the only IDs referenced in the rest of this document; substitute whatever the operator has configured if those have been changed.
 
 RX dispatch matches the full `(id, ide)` tuple — a Standard `0x600` and an Extended `0x600` are distinct frames and reach distinct (or no) handlers.
 
@@ -1227,35 +1227,36 @@ Payload byte 0 is the `isLogging` flag. The manager fires the `can_logging_state
 
 State defaults to `LOGGING_STATE_UNKNOWN` on boot. The first received `0x600` frame transitions out of `UNKNOWN`. If no `0x600` frame is received within 5 seconds at any point during operation, the state reverts to `LOGGING_STATE_UNKNOWN` and the callback is **not** fired with `UNKNOWN` — `UNKNOWN` is only used internally and reflected in `can_manager_get_logging_state()` for the web UI. The 5 s timeout covers RaceCapture power-off, cable fault, and bus-off conditions.
 
-**~~`0x601`~~ — ESP32 → RaceCapture: camera status broadcast — REMOVED**
+**`0x601` (default) — ESP32 → RaceCapture: controller status**
 
-> This frame no longer exists. Its single field — one `CAMERA_CAN_STATE_*` per
-> slot — is carried in **byte 3 of each per-camera telemetry frame**
-> (`0x610`-`0x613` by default), from the same `get_slot_can_state()` call, so
-> `0x601` was pure duplication. See
-> [`camera-telemetry.md`](camera-telemetry.md) §6.6 for the removal and §6.8
-> for the cadence, now 1 Hz rather than the 5 Hz described below. The state
-> values and the translation function are unchanged; only the frame that
-> carried them is gone.
+One byte, once a second: 1 running, 2 shutting down, 3 shut down. It is there so
+that a script on the logger can notice when the controller goes quiet. See
+[`can-channel-states.md`](can-channel-states.md) §6.
 
-Transmitted at 5 Hz (every 200 ms) by a periodic `esp_timer` callback regardless of bus activity. Bytes 0–3 carry `CAMERA_STATE_*` values for Cam 1, Cam 2, Cam 3, Cam 4 respectively (the externally-visible camera numbering is 1-based; the CAN frame's first byte corresponds to the first paired camera):
+> Up to v1.4.0 this ID carried the four camera states, five times a second. That
+> frame was removed because each camera's own frame already carried the same
+> value ([`camera-telemetry.md`](camera-telemetry.md) §6.6).
+
+**`0x610`–`0x613` (default) — ESP32 → RaceCapture: one frame per camera**
+
+Status, battery, battery percentage, recording time left and GPS lock, each once
+a second. The layout and every value are in
+[`can-channel-states.md`](can-channel-states.md) §1–§2.
+
+Internally, a slot's connection and recording state is one of:
 
 ```
-CAMERA_STATE_UNDEFINED    = 0   Slot not configured / no information yet
-CAMERA_STATE_DISCONNECTED = 1   Camera not found or connection lost
-CAMERA_STATE_IDLE         = 2   Connected, not recording
-CAMERA_STATE_RECORDING    = 3   Connected and actively recording
+CAMERA_CAN_STATE_UNDEFINED    = 0   No camera assigned to the slot
+CAMERA_CAN_STATE_DISCONNECTED = 1   Not found, connection lost, or linked but
+                                    recording state not known yet
+CAMERA_CAN_STATE_IDLE         = 2   Connected, not recording
+CAMERA_CAN_STATE_RECORDING    = 3   Connected and actively recording
 ```
 
-Values are unsigned integers mapped directly to RaceCapture direct-CAN channels. The mapping must not be reordered without updating the RaceCapture configuration.
-
-`can_manager` reads the current state for each slot using:
-
-```c
-camera_can_state_t camera_manager_get_slot_can_state(int slot);
-```
-
-This function is defined in `camera_manager` and translates the slot's `wifi_status` and `recording_status` into the appropriate `CAMERA_STATE_*` value, keeping the translation logic co-located with the data it reads. `can_manager` calls it directly when building byte 3 of each telemetry frame — it does not go through `camera_slot_info_t`.
+**These are not the numbers sent on the bus.** `telemetry_pack.c` translates
+them to `-1`, `-2`, `1` and `2`. `can_manager` reads the state with
+`cam_core_get_can_state(slot)`, which keeps the translation from `ready` and the
+driver's recording status next to the data it reads.
 
 **`0x602` — RaceCapture → ESP32: GPS UTC timestamp**
 
@@ -1282,7 +1283,7 @@ When a live UTC source updates the anchor, `can_manager` also calls `settimeofda
 | `last_utc` | `u64` | Most recent best-estimate UTC (ms since epoch) for cross-boot continuity |
 | `bitrate` | `u32` | CAN bus bitrate in bps. Allowed: 50k / 100k / 125k / 250k / 500k / 1M. Applies on next boot. |
 | `ch_logging` | `u32` | Packed channel ID for logging-command RX. Bit 31 = IDE (0=std, 1=ext), bits 0–28 = id. Applies on next boot. |
-| `ch_status` | `u32` | Same packing — camera status TX channel. Applies on next boot. |
+| `ch_status` | `u32` | Same packing — controller status TX channel. Applies on next boot. |
 | `ch_utc` | `u32` | Same packing — GPS UTC RX channel. Applies on next boot. |
 | `ch_shut` | `u32` | Same packing — shutdown request RX channel. Applies on next boot. |
 

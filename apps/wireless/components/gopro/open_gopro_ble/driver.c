@@ -277,7 +277,7 @@ static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
     if (!ctx || !out) return;
 
     /*
-     * Six independent atomic loads, no lock — this runs on can_manager's TX
+     * Independent atomic loads, no lock — this runs on can_manager's TX
      * timer and on the HTTP task, while the writer is the NimBLE host task.
      * Fields are not mutually consistent by design; see the note on the
      * cache fields in open_gopro_ble_internal.h.
@@ -288,10 +288,12 @@ static void drv_get_telemetry(void *arg, camera_telemetry_t *out)
     out->batt_pct          = atomic_load(&ctx->tele_batt_pct);
     out->batt_bars         = atomic_load(&ctx->tele_batt_bars);
     out->charging          = atomic_load(&ctx->tele_charging);
+    out->no_battery        = atomic_load(&ctx->tele_no_battery);
     out->overheating       = atomic_load(&ctx->tele_overheating);
     out->cold              = atomic_load(&ctx->tele_cold);
     out->sd_state          = (camera_sd_state_t)atomic_load(&ctx->tele_sd_state);
     out->rec_min_remaining = atomic_load(&ctx->tele_rec_min);
+    out->gps               = (camera_gps_state_t)atomic_load(&ctx->tele_gps);
 }
 
 static esp_err_t drv_sleep(void *arg)

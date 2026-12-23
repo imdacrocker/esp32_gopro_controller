@@ -67,7 +67,7 @@ Both objects are keyed by **decimal strings**, not integers — `"35"`, not `35`
 | ID | Meaning | Encoding | Maps to | Confidence |
 |---|---|---|---|---|
 | 1 | internal battery present | 0 = none, 1 = present | gates both battery fields | **documented but does not work** on a Hero 4 — reports `1` with the battery physically removed (§8) |
-| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | **range confirmed** — `2` of 3 read from a charged Hero 4 Black (§8); `4 = charging` still untested |
+| 2 | internal battery level | 0–3 bars, **4 = charging** | `batt_bars`, `charging` | **confirmed** — `2` of 3 read from a charged Hero 4 Black (§8), and `4` on USB power, even with the battery out (§8) |
 | 6 | `system_hot` | 0/1 | `overheating` | **confirmed** — named only in the Hero 5 docs, but present in a Hero 4 Black capture (§8) |
 | 33 | SD card | 0 = inserted, 2 = no card | `sd_state` | **confirmed, both values** — see §3.2 and §8 |
 | 35 | remaining video time | seconds at current preset | `rec_min_remaining` | **confirmed seconds** — §8 has the arithmetic |
@@ -133,18 +133,19 @@ Telemetry is a read-only side channel here. It does not participate in control.
 **A Hero 4 has no battery percentage.** Status 70 first appears on Hero 5.
 All a Hero 4 reports is status 2: a level of 0–3 bars.
 
-So bars get a field of their own: `camera_telemetry_t.batt_bars`, carried in
-**frame byte 6**, which `camera-telemetry.md` §6.1 reserved for precisely this
-kind of growth — no new CAN identifier, no channel reconfiguration.
+So bars get a field of their own: `camera_telemetry_t.batt_bars`, sent as values
+0–3 of the frame's `Battery` channel
+([`can-channel-states.md`](can-channel-states.md) §2).
 
-**CAN frame byte 0 is then filled in from byte 6**, by
+**The frame's `BattPct` is then filled in from the bars**, by
 `telemetry_pct_from_bars()`, for any camera that reports no percentage of its
 own: 0/1/2/3 bars become 0/33/67/100 %. Only the CAN frame is derived.
 `camera_telemetry_t.batt_pct`, and the `battery_pct` the web API serves from
 it, stay at the sentinel, so the UI goes on showing a bars badge rather than a
 percentage the camera never gave. A charging camera of this kind reports no
-level to convert, and byte 0 carries **`101`** for it (§6.1). §6.2 is why that
-split, and not the blanket refusal this section used to describe.
+level to convert, so `BattPct` is `-1` and `Battery` says "charging" (§6.1).
+§6.2 is why that split, and not the blanket refusal this section used to
+describe.
 
 ### 6.1 The trap: a charging camera reports no level
 
@@ -159,24 +160,18 @@ behind. Where a camera reports status 70, the percentage is unaffected by
 charging and is the field to read instead — which is the other half of why
 these are two fields and not one.
 
-**On the bus, byte 0 says `101` for this case** (`CAMERA_BATT_PCT_CHARGING`).
-Field-tested behaviour drove it: plug a Hero 4 in and the percentage channel
-went to `255` and stayed there for as long as it was charging — which is
-exactly when someone is looking at it, and is indistinguishable on that channel
-from a camera that has dropped off the bus. `101` is deliberately **not** a
-level: it is one past the top of the camera's range, so it cannot be mistaken
-for a reading, cannot be averaged into one, and a consumer that clamps to
-0–100 degrades to "full" rather than to nonsense. It says only what the camera
-said — *charging* — on the channel someone is already watching. `batt_bars`
-and flag bit 0 are unchanged, so a consumer that wants the distinction without
-the marker still has it.
+**On the bus, `Battery` says so itself**: its value 4 is "charging". `BattPct`
+is `-1`, because there is no percentage to show. An earlier version of the frame
+sent a special percentage of `101` for this case, because its charging flag was
+in a separate byte that few people mapped. With "charging" in the main battery
+channel that marker had no job left, and it was removed.
 
 The BLE path previously discarded the bar level outright for this reason
 (§4.4). It now carries it too: with somewhere honest to put it, throwing the
 reading away was the worse of the two options, and both transports reporting
 the same shape is what keeps the CAN frame and the UI transport-agnostic.
 
-### 6.2 Why byte 0 is derived, when it originally was not
+### 6.2 Why the percentage is derived, when it originally was not
 
 The first version of this design refused the mapping outright. The whole
 telemetry design is built on the rule that a value must never be fabricated
@@ -184,8 +179,8 @@ telemetry design is built on the rule that a value must never be fabricated
 number on a dash gets believed), and a log reading "35 %" when the camera only
 ever said "one bar" is exactly that failure.
 
-**Bench testing with a Hero 4 reversed it.** The honest version of byte 0 is a
-channel that reads `255` forever for a whole camera generation: a gauge that
+**Bench testing with a Hero 4 reversed it.** The honest version of the percentage is a
+channel that reads "unknown" forever for a whole camera generation: a gauge that
 never moves and a logged channel that has to be masked per camera — the same
 "no data" the sentinel exists to signal, with none of the usefulness. A
 percentage that steps in thirds is coarse, but it moves when the battery moves,
@@ -194,19 +189,19 @@ works across every generation.
 
 What keeps it from being the failure the original rule was guarding against:
 
-- **The steps are visible as steps.** Byte 0 takes four values only — 0, 33,
+- **The steps are visible as steps.** `BattPct` takes four values only — 0, 33,
   67, 100 — so a log that drops 33 points in one sample is showing the
   quantisation, not a sudden discharge. **This is accepted, not a defect**: the
   alternative on these cameras was no reading at all.
-- **Byte 6 still carries the camera's own level**, untouched, so a consumer
+- **`Battery` still carries the camera's own level**, untouched, so a consumer
   that wants the raw reading has it and the derivation is reversible by
   inspection.
 - **Nothing is derived where there is nothing to derive from.** Bars unknown
-  means byte 0 is not a level: `101` for a charging camera (§6.1) and the
-  `0xFF` sentinel for one that is simply unreachable. Bars above `3` (GoPro's
+  means `BattPct` is `-1`, whether the camera is charging (§6.1) or simply
+  unreachable. Bars above `3` (GoPro's
   `4` is charging, not a fifth bar) are rejected rather than scaled.
-- **A camera's own percentage always wins.** Byte 0 is only filled in where it
-  was already the sentinel, so a genuine `0 %` is never mistaken for "no
+- **A camera's own percentage always wins.** `BattPct` is only filled in where
+  it was already the sentinel, so a genuine `0 %` is never mistaken for "no
   reading" and overwritten.
 - **Only the bus sees it.** `/api/cameras` and the web UI are unchanged — the
   percentage field there is still the camera's own or `null`.
@@ -341,6 +336,14 @@ wrong direction.
 
 #### What the readable payloads showed
 
+> **Correction, 2026-12-22.** The conclusions about a missing battery below are
+> wrong. The `0` bars came from a **flat battery that was fitted but not
+> charging**: the camera was powered through a special adapter in place of the
+> battery BacPac, which does not charge the battery. Tested again with the
+> battery really out and the camera on USB, a Hero 4 Black reports **charging**
+> (status 2 = `4`), not 0 bars. What does hold is that status 1 always claims a
+> battery, so a missing one can't be detected on this camera.
+
 Two captures over USB from a Hero 4 Black, both parsed and cached on the first
 poll after boot. The pair is more useful than either alone, because the only
 difference between them is the battery and the card.
@@ -391,31 +394,26 @@ and §6's argument for a bars field was necessary rather than theoretical.
 
 Still outstanding, and all of it needs a Hero 4 Black or Silver on the bench:
 
-1. **The charging sentinel (§6.1) — partly observed.** Plugging a Hero 4 in
-   drove the percentage channel to `255`, which is what status 2 reporting `4`
-   produces: `batt_bars` to its sentinel, no level to derive from. That is the
-   behaviour §6.1 describes, and it is why byte 0 now carries `101` there
-   instead. **What has not been read back off the same frame is flag bit 0 and
-   byte 6** — a `255` percentage alone is also what a camera that has gone
-   quiet produces, so confirm the charging bit asserts before trusting `101`
-   to appear. It needs USB power attached — see the warning under "A
-   camera-side lock-up" below before trying it.
+1. ~~The charging sentinel (§6.1).~~ **Seen on 2026-12-22**: a Hero 4 Black on
+   USB power reported charging through the web API. Not yet seen on the CAN
+   frame, where `Battery` should read `4`. It needs USB power attached — see the
+   warning under "A camera-side lock-up" below before trying it.
 2. Against a capture with a charged battery, confirm the three inferred encodings in §3.1: status
-   2's bar values and its `4 = charging` sentinel; status 33's `0 = inserted` /
+   2's bar values; status 33's `0 = inserted` /
    `2 = no card`; and that status 35 is **seconds** — cross-check the reported
    minutes against the camera's own on-screen remaining time.
-3. Pull the SD card → `sd_state` reads `removed` on CAN and on the card.
-4. Apply USB power → `charging` asserts, `batt_bars` goes to `0xFF` while it
-   does, and byte 0 reads `101` (§6.1). That is the designed behaviour, not a
-   regression.
+3. Pull the SD card → `Time` reads `-2` on CAN, and the camera card in the web
+   UI says the SD card is missing.
+4. Apply USB power → `Battery` reads `4` and `BattPct` reads `-1` (§6.1). That is
+   the designed behaviour, not a regression.
 5. **Keepalives undisturbed.** Four cameras paired; watch for any WoL retry or
    disconnect correlating with the poll cadence. This is the regression §7.1
    exists to prevent, and §8.1 is the open question about it.
 6. **Log ring not flooded.** Download the log after ~10 minutes of polling; at
    the default level the per-request HTTP trace must be absent.
-7. **CAN frame** at `base + (N−1)`: byte 0 is `0xFF` (a Hero 4 has no
-   percentage), byte 6 carries bars, byte 2 the SD enum, bytes 4–5 the minutes
-   little-endian.
+7. **CAN frame** at `base + (N−1)`: byte 1 carries the bars, byte 2 the
+   percentage derived from them, bytes 3–4 the minutes little-endian, and byte 5
+   (`GPS`) is `-1`.
 8. **Negative check.** A Hero 3-class camera on the same AP must issue no HTTP
    at all — the predicate excludes it, and a GET there would burn the full TCP
    SYN-retry window for nothing.

@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "can_manager.c"
         "shutdown_tx_burst.c"
+        "tx_schedule.c"
     INCLUDE_DIRS
         "include"
     REQUIRES

@@ -286,36 +286,38 @@ and means the existing `auto_control` flag retains its current meaning
 During `SHUTTING_DOWN` the TX timer keeps transmitting live state, so the bus
 sees slots transition to `DISCONNECTED` as their drivers tear down. On
 reaching `SHUTDOWN_COMPLETE` it transmits a short burst of deliberate all-off
-frames — `CAN_SHUTDOWN_ALL_OFF_TICKS` (3) ticks, ≈ 3 s — and only then goes
-quiet for good.
+frames — `CAN_SHUTDOWN_ALL_OFF_TICKS` (3) full rounds, ≈ 3 s — and only then
+goes quiet for good. In those rounds the controller status frame says "shut
+down" (3), every assigned camera reads disconnected, and every empty slot still
+reads "no camera" ([`can-channel-states.md`](can-channel-states.md)).
 
-**The tick count tracks the TX cadence.** It was 5 ticks ≈ 1 s when the timer
+**The count is in rounds, one second each.** It was 5 ticks ≈ 1 s when the timer
 ran at 5 Hz; the cadence is now 1 Hz
 ([`camera-telemetry.md`](camera-telemetry.md) §6.8), so 5 would have meant a
 5 s tail, and the shutdown screen's REBOOT button can truncate the burst at
 any point. 3 keeps three chances against a dropped frame while bounding the
-tail. The drop risk it defends against is also lower now: a tick queues 4
-frames rather than 5, into a queue of 16.
+tail. The drop risk it defends against is also lower now: frames are queued one
+at a time, 200 ms apart, into a queue of 16.
 
 ```c
 static void tx_timer_cb(void *arg) {
     if (!s_can_tx_enabled) return;              /* bus-off: transmit nothing */
 
-    static can_shutdown_burst_t s_burst;
-    const can_tx_tick_action_t action = can_shutdown_burst_tick(
-        &s_burst, shutdown_manager_get_state() == SHUTDOWN_STATE_COMPLETE);
-    if (action == CAN_TX_TICK_SILENT) return;
-    const bool all_off = (action == CAN_TX_TICK_ALL_OFF);
-    /* ...one transmit path, payloads fixed when all_off... */
+    static can_tx_schedule_t s_schedule;
+    const shutdown_state_t shutdown = shutdown_manager_get_state();
+    const can_tx_step_t    step     = can_tx_schedule_next(
+        &s_schedule, shutdown == SHUTDOWN_STATE_SHUTTING_DOWN,
+                     shutdown == SHUTDOWN_STATE_COMPLETE);
+    if (step.kind == CAN_TX_FRAME_NONE) return;
+    /* ...send the one frame `step` names, payload fixed when step.all_off... */
 }
 ```
 
-The all-off payloads are **fixed, not read from `cam_core`**: each telemetry
-frame is `telemetry_pack_camera(NULL, CAMERA_CAN_STATE_DISCONNECTED, buf)` —
-passing `NULL` is the supported way to ask for the canonical absent-slot
-encoding, so the burst needs no wire format of its own. (The 4-byte cam-status
-frame this section also used to fill was removed; see
-[`camera-telemetry.md`](camera-telemetry.md) §6.6.)
+The all-off readings are **fixed, not read from `cam_core`**: each telemetry
+frame is packed with `NULL` for the readings, which is the supported way to ask
+for "nothing available", so the burst needs no wire format of its own. The one
+thing still read from `cam_core` is whether a camera is assigned to the slot. An
+assigned camera is sent as disconnected whatever its driver still says.
 
 **This revises what this section originally said, which was wrong.** The
 original text waived the final frame outright:
@@ -339,26 +341,28 @@ flakey from one shutdown to the next:
    per-slot states" were never the same thing as "all off".
 3. **Telemetry frames were outside this section's scope entirely.** It was
    written before the per-camera telemetry block existed (added later, commit
-   `f1f5732`) and reasons only about `0x601`, which has itself since been
-   removed. Those frames freeze too — a
+   `f1f5732`) and reasons only about the old camera-status frame on `0x601`,
+   which has itself since been removed. Those frames freeze too — a
    battery stuck at 2 bars forever on a camera that is switched off.
 
-The remaining premise — that the observer treats CAN silence on the telemetry
-channel as the shutdown indicator — needs a per-channel stale timeout
-configured in RaceCapture, which cannot be assumed; a channel without one holds
-its last received value indefinitely. Burst-then-quiet serves both kinds of
-consumer: a last-value channel settles on all-off, and a channel with a stale
-timeout still sees the silence that follows. Hence *burst*, not "transmit
-all-off indefinitely".
+The remaining premise — that the observer treats CAN silence as the shutdown
+indicator — does not hold for channels mapped directly in RaceCapture. Its
+published firmware has no stale timeout for CAN channels, so they hold their
+last received value indefinitely. (Earlier versions of this section assumed such
+a setting existed.) A Lua script can do it, by watching for the controller
+status frame ([`can-channel-states.md`](can-channel-states.md) §6).
+Burst-then-quiet serves both: a mapped channel settles on all-off, and a script
+still sees the silence that follows. Hence *burst*, not "transmit all-off
+indefinitely".
 
-Why a burst of five rather than one frame: `twai_node_transmit(s_node, frame, 0)`
+Why a burst of several rounds rather than one frame: `twai_node_transmit(s_node, frame, 0)`
 is non-blocking and **drops** the frame when the driver's TX queue is full
 (the caller logs and moves on). A single final frame can simply be lost.
 
-Two properties the implementation has to keep, both covered by
+Properties the implementation has to keep, the first two covered by
 `tests/host/test_shutdown_tx_burst.c`:
 
-- **The burst counts frames put on the wire, not ticks elapsed.** The decision
+- **The burst counts rounds put on the wire, not time elapsed.** The decision
   call sits *below* the bus-off gate, so ticks suppressed during bus-off /
   recovery cannot consume it.
 - **Arming is edge-triggered on entering `SHUTDOWN_COMPLETE`.** Repeated
@@ -368,8 +372,13 @@ Two properties the implementation has to keep, both covered by
   burst is dropped on leaving, so an all-off frame can never be queued behind
   live state.
 
-The decision lives in `components/can_manager/shutdown_tx_burst.{c,h}`, kept
-free of ESP-IDF includes so it is testable on the host (§23.2 of the
+- **Every round is complete.** What a round carries is decided at its start, so
+  the burst is always three full rounds even when shutdown finishes partway
+  through one (`tests/host/test_tx_schedule.c`).
+
+The decision lives in `components/can_manager/shutdown_tx_burst.{c,h}`, and
+which frame goes out on which tick in `tx_schedule.{c,h}`. Both are kept
+free of ESP-IDF includes so they are testable on the host (§23.2 of the
 camera-manager design).
 
 ---

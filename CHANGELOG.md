@@ -10,7 +10,22 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
 
 ## [Unreleased]
 
+### Added
+- **`SendUTCAndLogging.lua` now tells you whether the controller is still there.**
+  It creates one RaceCapture channel, `CtrlStatus`: running, shutting down, shut
+  down, or disconnected after five seconds of silence. RaceCapture keeps showing
+  the last camera values it received if the controller loses power, even
+  "Recording", so check this channel before trusting them. The camera channels
+  themselves are ordinary CAN mappings. Tested on a RaceCapture/Pro MK2.
+- **The controller now reads whether a camera has a battery fitted and whether
+  its GPS has a lock**, on Bluetooth cameras. Hero 7 and Hero 9 report a missing
+  battery correctly. A Hero 4 and a Hero 10 Black Bones always claim to have one.
+
 ### Fixed
+- **`SendUTCAndLogging.lua` sent a stopped clock when RaceCapture lost its GPS
+  lock.** It used the time of the last GPS fix, so the controller's clock stood
+  still and a camera connecting later would have been set to the wrong time. It
+  now uses RaceCapture's own running clock.
 - **Removing a camera could break control of the ones listed after it.** The
   controller keeps a private record for each camera — its connection, its
   recording state — and looked that record up by the camera's position in the
@@ -24,23 +39,28 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   Both Bluetooth cameras and the older ones controlled over WiFi were affected.
 
 ### Changed
-- **The separate camera-status CAN frame is gone; its one value now rides in
-  the per-camera telemetry frames.** The controller used to send a small frame
-  on `0x601` carrying nothing but whether each camera was recording, alongside
-  one frame per camera that already carried the same value in byte 3 — the
-  second copy came from the same reading at the same moment, so the extra
-  frame told nobody anything the others did not. It has been removed. Every
-  camera's recording state is now read from byte 3 of its own frame, where it
-  sits next to that camera's battery, card and temperature readings instead of
-  in a separate message you have to line up against them.
-  **If you have `0x601` mapped in RaceCapture those channels will go quiet**
-  and need re-pointing: a camera's recording state moves from `0x601` byte *N*
-  to byte 3 of that camera's own id — camera 1 to `0x610`, camera 2 to `0x611`,
-  and so on, with the same four values meaning the same four things.
-  `docs/racecapture-can-mapping.md` §1 spells the move out row by row. Nothing
-  else moved, and `0x601` is now left unused rather than handed to another
-  channel, so a bus that was already set up keeps every other id it had. The
-  CAN settings screen loses the "Camera Status (TX)" row along with the frame.
+- **BREAKING: the camera data on the CAN bus has a new, simpler layout. All
+  camera channels in RaceCapture have to be set up again.** Each camera still
+  sends one frame on the same ID, and it now carries five channels you can read
+  at a glance:
+  `Status` (disconnected, no camera, idle, recording), `Battery` (no battery, 0
+  to 3 bars, charging, overheating), `BattPct`, `Time` (minutes of recording
+  left, full, or card error) and `GPS` (whether the camera has a GPS lock).
+  Negative numbers mean the same thing everywhere: `-1` is "not available", and
+  `-2` is "missing or wrong". So a slot with no camera now looks different from
+  a camera that isn't connected.
+  **Delete the old channels first.** Some numbers were reused: "recording" was 3
+  and is now 2, which used to mean "idle". An old setup can show believable
+  wrong values. The exact card fault and the "too cold" warning are no longer on
+  the bus. The web page still shows them.
+  `docs/racecapture-can-mapping.md` has the new channels and a table of what each
+  old one became.
+- **`0x601` now carries the controller's own status** (running, shutting down,
+  shut down) instead of the four camera states, which moved into each camera's
+  own frame. It is there so that a RaceCapture script can notice when the
+  controller goes quiet. Delete any channels you had mapped on `0x601`. The CAN
+  settings screen shows it as "Controller Status (TX)", and if you had moved
+  that ID, your setting is kept.
 - **Camera data now goes out once a second instead of five times a second.**
   The controller was transmitting camera readings at 5 Hz even though the
   cameras themselves are only asked for those readings every five seconds, so
@@ -52,12 +72,11 @@ sections below. Each release section corresponds to a `vX.Y.Z` tag on `main`.
   **This does not slow down recording.** Starting and stopping cameras is
   driven the other way, by the logging command the controller *receives*, and
   that is acted on the moment the frame arrives, with no waiting on any timer.
-  Two things to know if you tuned RaceCapture around the old rate: recording
-  state is now reported once a second rather than five times a second, so if
-  you were using it to find the exact moment a camera started, use the camera's
-  own footage timestamps instead; and a per-channel stale timeout, if you set
-  one, now wants 3–5 seconds rather than a couple — anything under about two
-  will trip on ordinary traffic.
+  If you were using the recording state to find the exact moment a camera
+  started, use the camera's own footage timestamps instead: it is now reported
+  once a second rather than five times.
+  The frames are also spread over the second rather than sent together, because
+  RaceCapture's script receive queue only holds five.
   The all-off announcement sent at shutdown has been shortened from five
   repeats to three to suit the slower cadence, so it still finishes in about
   three seconds rather than stretching to five.

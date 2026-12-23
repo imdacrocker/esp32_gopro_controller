@@ -9,7 +9,7 @@
  * properties of that burst are easy to break silently:
  *
  *  1. The burst is bounded.  "All off, forever" would destroy the silence that
- *     an observer with a stale timeout relies on as the shutdown indicator.
+ *     a script watching for the controller status frame relies on.
  *
  *  2. Arming is edge-triggered.  Repeated shutdown requests leave the state at
  *     COMPLETE (§6.1 — they are no-ops); if that re-armed the burst, the bus

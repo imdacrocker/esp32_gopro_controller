@@ -285,7 +285,8 @@ bool cam_core_is_recording(int idx);
  *   not registered                                       → UNDEFINED
  *   registered but !ready                                → DISCONNECTED
  *   ready & driver reports ACTIVE                        → RECORDING
- *   ready & driver reports IDLE/UNKNOWN, or no driver    → IDLE  */
+ *   ready & driver reports IDLE                          → IDLE
+ *   ready & driver reports UNKNOWN, or no driver         → DISCONNECTED  */
 camera_can_state_t cam_core_get_can_state(int idx);
 
 /*
@@ -295,7 +296,7 @@ camera_can_state_t cam_core_get_can_state(int idx);
  * Always writes *out — a NULL `out` is the only no-op.  An out-of-range or
  * unregistered index, a slot that is not ready, a slot with no driver, and a
  * driver that does not implement get_telemetry all yield the all-unknown
- * encoding (0xFF battery, 0xFFFF minutes, SD unknown, flags clear), so an
+ * encoding (0xFF battery, 0xFFFF minutes, SD and GPS unknown, flags clear), so an
  * absent camera can never be mistaken for one reading 0%.
  *
  * `overheat_latched` is the one exception: it reflects the slot's sticky
@@ -303,7 +304,8 @@ camera_can_state_t cam_core_get_can_state(int idx);
  * the log after the camera has dropped off the bus.
  *
  * Side effect: folds a live overheating observation into that sticky flag.
- * Called at a steady 5 Hz from can_manager's TX timer.  Safe from any task.
+ * Called once a second per slot from can_manager's TX timer.  Safe from any
+ * task.
  */
 void cam_core_get_telemetry(int idx, camera_telemetry_t *out);
 

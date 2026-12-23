@@ -1,36 +1,5 @@
-local function isLeapYear(year)
-    return (year % 4 == 0 and year % 100 ~= 0) or (year % 400 == 0)
-end
-
--- Days per month lookup (non-leap year)
-local DAYS_IN_MONTH = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
-
-local function daysInMonth(month, year)
-    if month == 2 and isLeapYear(year) then
-        return 29
-    end
-    return DAYS_IN_MONTH[month]
-end
-
-local function dateToEpochMs(year, month, day, hour, minute, second, ms)
-    -- Accumulate full years since epoch
-    local days = 0
-    for y = 1970, year - 1 do
-        days = days + (isLeapYear(y) and 366 or 365)
-    end
-
-    -- Accumulate full months in the current year
-    for m = 1, month - 1 do
-        days = days + daysInMonth(m, year)
-    end
-
-    -- Add remaining days in current month (day is 1-based)
-    days = days + (day - 1)
-
-    -- Convert everything to milliseconds and add sub-second component
-    local totalMs = ((days * 86400) + (hour * 3600) + (minute * 60) + second) * 1000 + ms
-    return totalMs
-end
+-- RaceCapture CAN bus the controller is on: 0 = CAN 1, 1 = CAN 2
+local BUS = 0
 
 local function packUint64LE(val)
     local b = {}
@@ -42,20 +11,50 @@ local function packUint64LE(val)
 end
 
 function sendUtc()
-    local year, month, day, hour, minute, second, ms = getDateTime()
-
-    if year <= 1970 then
-        return
+    -- Milliseconds since 1970, UTC. Not getDateTime(): that returns the time of the
+    -- last GPS fix, so it stands still whenever the GPS lock is lost.
+    local utc = getChannel("Utc")
+    if not utc or utc < 1000000000000 then
+        return                             -- no GPS time yet
     end
-
-    local epochMs = dateToEpochMs(year, month, day, hour, minute, second, ms)
-    local data    = packUint64LE(epochMs)
-
-    txCAN(0, 0x602, 0, data)
+    txCAN(BUS, 0x602, 0, packUint64LE(math.floor(utc)))
 end
+
+-- Controller status, received from the ESP32 on 0x601 once a second and published
+-- as one channel, CtrlStatus:
+--   1 running, 2 shutting down, 3 shut down, -2 nothing heard for 5 seconds
+-- The camera channels (0x610-0x613) are not handled here. Map them as ordinary
+-- CAN channels: docs/racecapture-can-mapping.md
+local STATUS_ID, LOST_MS = 0x601, 5000
+local statusCh, lastSeen = nil, nil
+
+local function addStatusChannel()
+    statusCh = addChannel("CtrlStatus", 1, 0, -2, 3)
+    setChannel(statusCh, -2)
+end
+
+local function readStatus()
+    for _ = 1, 10 do                       -- a limit, in case the bus is busy
+        local id, ext, d = rxCAN(BUS, 0)   -- 0 = don't wait
+        if id == nil then break end
+        if id == STATUS_ID then
+            lastSeen = getUptime()
+            setChannel(statusCh, d[1])
+        end
+    end
+    if lastSeen and getUptime() - lastSeen > LOST_MS then
+        setChannel(statusCh, -2)
+        lastSeen = nil
+    end
+end
+
+-- pcall: three errors in a row stop the whole script, and a status readout must
+-- never take the recording command down with it.
+pcall(addStatusChannel)
 
 setTickRate(50)
 function onTick()
     sendUtc()
-    txCAN(0, 0x600, 0, {isLogging(), 0, 0, 0, 0, 0, 0, 0}) -- Send the isLogging
+    txCAN(BUS, 0x600, 0, {isLogging(), 0, 0, 0, 0, 0, 0, 0}) -- Send the isLogging
+    pcall(readStatus)
 end

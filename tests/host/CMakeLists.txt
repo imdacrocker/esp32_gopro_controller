@@ -93,6 +93,11 @@ add_host_test(test_shutdown_tx_burst
     "${CMAKE_CURRENT_SOURCE_DIR}/test_shutdown_tx_burst.c"
     "${CAN_MGR_DIR}/shutdown_tx_burst.c")
 
+add_host_test(test_tx_schedule
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_tx_schedule.c"
+    "${CAN_MGR_DIR}/tx_schedule.c"
+    "${CAN_MGR_DIR}/shutdown_tx_burst.c")
+
 add_host_test(test_gatt_write_queue
     "${CMAKE_CURRENT_SOURCE_DIR}/test_gatt_write_queue.c"
     "${BLE_CORE_DIR}/gatt_write_queue.c")

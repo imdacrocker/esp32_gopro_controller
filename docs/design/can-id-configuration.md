@@ -8,15 +8,19 @@ from the web UI, alongside their standard-vs-extended (IDE) type. Companion to
 [`camera-manager.md`](camera-manager.md) §14, [`shutdown.md`](shutdown.md), and
 [`web-ui.md`](web-ui.md).
 
-> **The channel set has changed twice since this was written.** It describes
+> **The channel set has changed since this was written.** It describes
 > four channels, `cam_status` (`0x601`, TX) among them.
 > [`camera-telemetry.md`](camera-telemetry.md) §6.2 added a fifth,
 > `cam_telemetry_base` (`0x610`, TX), which owns a *block* of ids rather than
 > one; §6.6 then **removed `cam_status` entirely**, byte 3 of every telemetry
-> frame having carried the same value. The live set is
-> **`logging_cmd` (RX, `0x600`), `gps_utc` (RX, `0x602`),
-> `shutdown_req` (RX, `0x603`), `cam_telemetry_base` (TX, `0x610`-`0x613`)**,
-> and `0x601` is unassigned. Mentions of `cam_status` and of "four channels"
+> frame having carried the same value.
+> [`can-channel-states.md`](can-channel-states.md) §6 then put `0x601` back to
+> use for the controller's own status, `controller_status`. The live set is
+> **`logging_cmd` (RX, `0x600`), `controller_status` (TX, `0x601`),
+> `gps_utc` (RX, `0x602`), `shutdown_req` (RX, `0x603`),
+> `cam_telemetry_base` (TX, `0x610`-`0x613`)**. `controller_status` reuses the
+> old `ch_status` key, so a controller whose `0x601` was moved keeps its
+> address. Mentions of `cam_status` and of "four channels"
 > below are left as written, because the mechanism they describe — packed NVS
 > keys, merged validation, apply-on-reboot — is unchanged and still correct.
 > [`can_manager/README.md`](../../components/can_manager/README.md) is the
@@ -122,7 +126,7 @@ notable deviation:
                             │   keys:               │
                             │     bitrate           │
                             │     ch_logging        │
-                            │     ch_status (gone) │
+                            │     ch_status         │
                             │     ch_utc            │
                             │     ch_shut           │
                             └───────────────────────┘
@@ -172,7 +176,7 @@ static can_channel_t s_channels[CAN_CH_COUNT];
 |---|---|---|---|---|---|
 | `bitrate` (existing) | `u32` | — | — | bps | 1000000 |
 | `ch_logging` | `u32` | IDE flag | reserved 0 | id | `0x00000600` |
-| ~~`ch_status`~~ | `u32` | IDE flag | reserved 0 | id | ~~`0x00000601`~~ — removed, see the banner above |
+| `ch_status` | `u32` | IDE flag | reserved 0 | id | `0x00000601` — now the controller status channel, see the banner above |
 | `ch_utc` | `u32` | IDE flag | reserved 0 | id | `0x00000602` |
 | `ch_shut` | `u32` | IDE flag | reserved 0 | id | `0x00000603` |
 

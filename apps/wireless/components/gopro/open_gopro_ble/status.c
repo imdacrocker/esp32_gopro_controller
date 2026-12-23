@@ -25,35 +25,39 @@ static const char *TAG = "gopro_ble/status";
 static void band_bridge_signal(uint8_t value);
 
 /*
- * GetStatusValue request payload (9 bytes):
- *   [0] 0x08     GPBS header (general, len=8)
+ * GetStatusValue request payload (11 bytes):
+ *   [0] 0x0A     GPBS header (general, len=10)
  *   [1] 0x13     cmd_id = GetStatusValue
  *   [2] 0x0A     Encoding            — recording flag (pre-existing)
- *   [3] 0x02     InternalBatteryBars — charging bit only (§4.4)
- *   [4] 0x06     Overheating
- *   [5] 0x21     PrimaryStorage      — SD health
- *   [6] 0x23     RemainingVideoTime  — 4 B BE seconds
- *   [7] 0x46     InternalBatteryPct
- *   [8] 0x55     Cold
+ *   [3] 0x01     InternalBatteryPresent
+ *   [4] 0x02     InternalBatteryBars — level, or charging (§4.4)
+ *   [5] 0x06     Overheating
+ *   [6] 0x21     PrimaryStorage      — SD health
+ *   [7] 0x23     RemainingVideoTime  — 4 B BE seconds
+ *   [8] 0x44     GpsStatus           — the camera's own GPS lock
+ *   [9] 0x46     InternalBatteryPct
+ *   [10] 0x55    Cold
  *
- * One request for all seven rather than seven requests: the camera answers
+ * One request for all nine rather than nine requests: the camera answers
  * with whichever entries it knows, so this costs no extra round trips and
  * degrades by omission on older generations.
  *
  * The request fits the 20-byte payload of even an unnegotiated 23-byte MTU.
- * The *response* does not — seven entries plus the TLV header run to about
- * 26 bytes — so unlike the single-status response this one may arrive
+ * The *response* does not — nine entries plus the TLV header run to about
+ * 32 bytes — so unlike the single-status response this one may arrive
  * fragmented across GPBS continuation packets.  query.c already reassembles
  * those, which is why the parser below sees one contiguous body.
  */
-static const uint8_t k_get_status_pkt[9] = {
-    0x08u,
+static const uint8_t k_get_status_pkt[11] = {
+    0x0Au,
     GOPRO_QUERY_GET_STATUS_VALUE,
     GOPRO_STATUS_ID_ENCODING_ACTIVE,
+    GOPRO_STATUS_ID_BATTERY_PRESENT,
     GOPRO_STATUS_ID_BATTERY_BARS,
     GOPRO_STATUS_ID_OVERHEATING,
     GOPRO_STATUS_ID_PRIMARY_STORAGE,
     GOPRO_STATUS_ID_REMAINING_VIDEO,
+    GOPRO_STATUS_ID_GPS_LOCK,
     GOPRO_STATUS_ID_BATTERY_PERCENT,
     GOPRO_STATUS_ID_COLD,
 };
@@ -138,10 +142,12 @@ void gopro_telemetry_reset(gopro_ble_ctx_t *ctx)
     atomic_store(&ctx->tele_batt_pct,    (uint8_t)CAMERA_BATT_PCT_UNKNOWN);
     atomic_store(&ctx->tele_batt_bars,   (uint8_t)CAMERA_BATT_BARS_UNKNOWN);
     atomic_store(&ctx->tele_charging,    false);
+    atomic_store(&ctx->tele_no_battery,  false);
     atomic_store(&ctx->tele_overheating, false);
     atomic_store(&ctx->tele_cold,        false);
     atomic_store(&ctx->tele_sd_state,    (uint8_t)CAMERA_SD_UNKNOWN);
     atomic_store(&ctx->tele_rec_min,     (uint16_t)CAMERA_REC_MIN_UNKNOWN);
+    atomic_store(&ctx->tele_gps,         (uint8_t)CAMERA_GPS_UNKNOWN);
     atomic_store(&ctx->tele_seen_mask,   (uint8_t)0u);
 }
 
@@ -227,6 +233,17 @@ void gopro_status_handle_response(gopro_ble_ctx_t *ctx,
             }
             atomic_store(&ctx->tele_batt_pct, pct);
 
+        } else if (id == GOPRO_STATUS_ID_BATTERY_PRESENT && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_PRESENT, "battery present");
+            /* Only an explicit 0 counts.  A Hero 10 Bones reports 1 with no
+             * battery at all (can-channel-states.md §2), so a 1 proves
+             * nothing. */
+            bool missing = (body[pos] == 0);
+            if (missing != atomic_exchange(&ctx->tele_no_battery, missing)) {
+                ESP_LOGI(TAG, "slot %d: battery → %s",
+                         ctx->slot, missing ? "missing" : "fitted");
+            }
+
         } else if (id == GOPRO_STATUS_ID_BATTERY_BARS && len >= 1) {
             note_seen(ctx, GOPRO_TELE_SEEN_BARS, "battery bars/charging");
             /*
@@ -272,6 +289,15 @@ void gopro_status_handle_response(gopro_ble_ctx_t *ctx,
             } else {
                 ESP_LOGW(TAG, "slot %d: RemainingVideoTime len=%u unusable",
                          ctx->slot, (unsigned)len);
+            }
+
+        } else if (id == GOPRO_STATUS_ID_GPS_LOCK && len >= 1) {
+            note_seen(ctx, GOPRO_TELE_SEEN_GPS, "GPS lock");
+            uint8_t gps = (body[pos] != 0) ? (uint8_t)CAMERA_GPS_LOCKED
+                                           : (uint8_t)CAMERA_GPS_NO_LOCK;
+            if (gps != atomic_exchange(&ctx->tele_gps, gps)) {
+                ESP_LOGI(TAG, "slot %d: GPS → %s", ctx->slot,
+                         gps == (uint8_t)CAMERA_GPS_LOCKED ? "locked" : "no lock");
             }
 
         } else if (id == GOPRO_STATUS_ID_OVERHEATING && len >= 1) {

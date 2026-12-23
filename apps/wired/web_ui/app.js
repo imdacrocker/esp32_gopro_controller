@@ -189,8 +189,8 @@ function buildTimezoneDropdown() {
  * than single ids — see camera-telemetry.md §6.4.
  */
 
-const CAN_CHANNEL_KEYS = ['logging_cmd', 'gps_utc', 'shutdown_req',
-                          'cam_telemetry_base'];
+const CAN_CHANNEL_KEYS = ['logging_cmd', 'controller_status', 'gps_utc',
+                          'shutdown_req', 'cam_telemetry_base'];
 
 /* How many consecutive ids each channel claims, keyed as above.  Filled from
  * the server's reported `span` on every render — deliberately NOT hardcoded,
@@ -468,11 +468,10 @@ document.getElementById('can-reset-btn').addEventListener('click', () => {
     /* Defaults mirror the firmware's CHANNEL_DEFAULTS — see can_manager.c. */
     const body = {
         channels: {
-            logging_cmd:  { ide: 'std', id: 0x600 },
-            /* 0x601 is absent on purpose — the camera-status frame that
-             * used it was removed (camera-telemetry.md §6.6). */
-            gps_utc:      { ide: 'std', id: 0x602 },
-            shutdown_req: { ide: 'std', id: 0x603 },
+            logging_cmd:       { ide: 'std', id: 0x600 },
+            controller_status: { ide: 'std', id: 0x601 },
+            gps_utc:           { ide: 'std', id: 0x602 },
+            shutdown_req:      { ide: 'std', id: 0x603 },
             /* 0x610, not 0x604 — leaves 0x604-0x60F free for future scalar
              * channels so the block can grow (§6.2). */
             cam_telemetry_base: { ide: 'std', id: 0x610 },

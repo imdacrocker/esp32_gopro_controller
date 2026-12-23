@@ -281,10 +281,12 @@ static const uint8_t k_gopro_keepalive_pkt[4] = {
  * than erroring, so requesting all of these is safe on every generation; the
  * parser simply never sees the entries an older camera lacks.
  */
+#define GOPRO_STATUS_ID_BATTERY_PRESENT   0x01u  /* 1 B: bool */
 #define GOPRO_STATUS_ID_BATTERY_BARS      0x02u  /* 1 B: 0-3 bars, 4 = charging */
 #define GOPRO_STATUS_ID_OVERHEATING       0x06u  /* 1 B: bool */
 #define GOPRO_STATUS_ID_PRIMARY_STORAGE   0x21u  /* 1 B: SD enum, see below */
 #define GOPRO_STATUS_ID_REMAINING_VIDEO   0x23u  /* 4 B BE: seconds */
+#define GOPRO_STATUS_ID_GPS_LOCK          0x44u  /* 1 B: bool */
 #define GOPRO_STATUS_ID_BATTERY_PERCENT   0x46u  /* 1 B: 0-100 */
 #define GOPRO_STATUS_ID_COLD              0x55u  /* 1 B: bool */
 
